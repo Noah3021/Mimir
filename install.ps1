@@ -66,6 +66,13 @@ Write-Host "  Source: $downloadUrl"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 $tmpFile = Join-Path $InstallDir "mimir.exe.download"
+
+# Windows PowerShell 5.1's Invoke-WebRequest renders a live progress bar by
+# default, and that rendering is slow enough to turn a few-second download
+# into several minutes (worse over remote desktop / slow consoles). Turning
+# it off switches to a fast code path with no visible progress.
+$previousProgressPreference = $ProgressPreference
+$ProgressPreference = "SilentlyContinue"
 try {
     Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpFile -UseBasicParsing
 } catch {
@@ -74,6 +81,8 @@ try {
     Write-Host "Check your network connection, or confirm that the Release actually has a $AssetName asset:" -ForegroundColor Yellow
     Write-Host "  https://github.com/$RepoOwner/$RepoName/releases"
     exit 1
+} finally {
+    $ProgressPreference = $previousProgressPreference
 }
 
 # Only replace the existing mimir.exe after the download has fully
