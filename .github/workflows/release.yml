@@ -96,7 +96,11 @@ jobs:
           & $exe --version
           if ($LASTEXITCODE -ne 0) { throw "mimir.exe --version 失败" }
           & $exe doctor --offline
-          # doctor --offline 在没有配置文件时也应该能跑完（提示需要配置），不要求退出码为 0
+          # doctor --offline 在没有配置文件时会报告"发现问题"并以非零退出码退出，这是预期行为
+          # （本地验证时也遇到过），不代表打包或运行本身有问题，所以这里不检查它的退出码。
+          # 注意：pwsh 的 run 步骤默认用脚本最后一条命令的退出码作为整个 step 的退出码，
+          # 所以必须显式 exit 0，否则 doctor 的非零退出码会被当成 step 失败。
+          exit 0
 
       - name: 重命名并上传到 Release
         run: |
