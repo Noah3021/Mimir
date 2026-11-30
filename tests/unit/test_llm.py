@@ -65,6 +65,33 @@ def test_openai_responses_api():
     assert m.use_responses_api is True
 
 
+def test_openai_reasoning_content_off_by_default():
+    """reasoning_content 开关默认关闭：不是 _ReasoningContentPassback 的实例。"""
+    from langchain_openai import ChatOpenAI
+
+    m = create_llm(mc("openai"))
+    assert type(m) is ChatOpenAI
+
+
+def test_openai_reasoning_content_on():
+    """开关打开后混入 _ReasoningContentPassback，且只回传当前轮次的 reasoning_content。"""
+    m = create_llm(mc("openai", reasoning_content=True))
+    assert isinstance(m, llm._ReasoningContentPassback)
+    messages = [
+        HumanMessage("q1"),
+        AIMessage("a1", additional_kwargs={"reasoning_content": "旧一轮的推理"}),
+        HumanMessage("q2"),
+        AIMessage("", additional_kwargs={"reasoning_content": "本轮的推理"},
+                  tool_calls=[{"name": "t", "args": {}, "id": "c1", "type": "tool_call"}]),
+        ToolMessage("结果", tool_call_id="c1"),
+    ]
+    payload = m._get_request_payload(messages)
+    assistants = [d for d in payload["messages"] if d.get("role") == "assistant"]
+    assert len(assistants) == 2
+    assert assistants[0].get("reasoning_content") != "旧一轮的推理"
+    assert assistants[1].get("reasoning_content") == "本轮的推理"
+
+
 # ---------------- DeepSeek ----------------
 def test_deepseek_default_param_off():
     m = create_llm(mc("deepseek", base_url="https://example.invalid/v1", temperature=0.3))

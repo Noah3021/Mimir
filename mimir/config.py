@@ -21,7 +21,7 @@ _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-?([^}]*))?\}")
 _SCALAR_PATTERN = re.compile(r"^(?:-?\d+(?:\.\d+)?|true|false|True|False)$")
 
 _MODEL_KNOWN_KEYS = {"base_url", "api_key", "model", "temperature", "timeout", "max_retries", "description",
-                     "provider", "reasoning", "max_tokens", "context_window"}
+                     "provider", "reasoning", "reasoning_content", "max_tokens", "context_window"}
 
 PROVIDERS = ("openai", "deepseek", "anthropic")
 REASONING_LEVELS = ("off", "low", "medium", "high", "xhigh")
@@ -80,6 +80,9 @@ class ModelConfig:
     description: str = ""
     provider: str = "openai"         # openai | deepseek | anthropic
     reasoning: str = "off"           # off | low | medium | high | xhigh
+    reasoning_content: bool = False  # provider=openai 时，是否回传 reasoning_content 思考过程
+                                      # （百炼/硅基流动等中转的 DeepSeek、Qwen、Kimi、GLM 等常见）；
+                                      # 与 provider 无关的独立开关，默认关闭
     max_tokens: int | None = None    # 最大输出 token（anthropic 不含思考预算）
     context_window: int | None = None  # 上下文窗口 token 数；None = 使用 agent.context.window
     extra: dict[str, Any] = field(default_factory=dict)  # 透传给模型类的其他参数
@@ -221,6 +224,7 @@ def _parse_model(name: str, raw: Any) -> ModelConfig:
         name=name,
         provider=provider,
         reasoning=normalize_reasoning(raw.get("reasoning"), f"models.{name}.reasoning"),
+        reasoning_content=bool(raw.get("reasoning_content", False)),
         max_tokens=_to_number(raw.get("max_tokens"), int, None, f"models.{name}.max_tokens"),
         context_window=_to_number(raw.get("context_window"), int, None, f"models.{name}.context_window"),
         model=str(raw.get("model") or "").strip(),

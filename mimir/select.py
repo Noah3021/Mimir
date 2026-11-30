@@ -1,0 +1,330 @@
+"""方向键选择组件：mimir init 向导用的单选 / 多选列表，以及 Step 3 的模型勾选+配置一体化界面。
+
+每次调用临时起一个短生命周期的 prompt_toolkit.Application(full_screen=False)，渲染方式和
+按键约定参考 tui.py 里危险操作确认框的那一套（❯ 选中标记、↑↓ 移动、Enter 确认，多选额外
+支持空格勾选），但不依赖会话里的 FixedInputUI（没有后台线程、没有输入框 buffer），用完即退出。
+
+非 tty / 测试环境：调用方可以传入 choice_fn / multi_choice_fn / picker_fn 代替真实的
+Application，测试里直接返回约定好的结果，不用真的起界面。也可以用 app_input / app_output
+注入真实的 prompt_toolkit 输入输出（和 tui.py 测试里用的 create_pipe_input / DummyOutput
+一致），驱动真实的按键逻辑做集成测试。
+"""
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from prompt_toolkit.application import Application
+from prompt_toolkit.formatted_text import StyleAndTextTuples
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.layout import HSplit, Layout, Window
+from prompt_toolkit.layout.controls import FormattedTextControl
+from prompt_toolkit.layout.dimension import Dimension
+from prompt_toolkit.styles import Style
+
+from .config import REASONING_LEVELS
+
+STYLE = Style.from_dict({
+    "select-title": "bold",
+    "select-choice": "#bcbcbc",
+    "select-choice-selected": "bold #00afff",
+    "select-dim": "#7a7a7a",
+})
+
+ChoiceFn = Callable[[str, list[str]], int]
+MultiChoiceFn = Callable[[str, list[str]], list[int]]
+
+DEFAULT_REASONING_CONTENT_KEYWORDS = ("deepseek", "qwen", "kimi", "glm")
+
+
+@dataclass
+class Option:
+    """单选 / 多选列表里的一项：label 用于显示，value 是调用方想拿回的任意数据（不参与渲染）。"""
+
+    label: str
+    value: Any = None
+
+
+class Cancelled(KeyboardInterrupt):
+    """选择过程中按 Esc / Ctrl+C 取消。继承 KeyboardInterrupt，和 Prompter 遇到中断时的处理方式一致。"""
+
+
+def _labels(options: Sequence[str | Option]) -> list[str]:
+    return [o.label if isinstance(o, Option) else str(o) for o in options]
+
+
+def _run(title: str, labels: list[str], *, multi: bool, checked: set[int], start: int = 0,
+         app_input: Any = None, app_output: Any = None) -> tuple[int, set[int]]:
+    if not labels:
+        raise ValueError("选项列表不能为空")
+    state = {"idx": start % len(labels), "cancelled": False}
+
+    def fragments() -> StyleAndTextTuples:
+        out: StyleAndTextTuples = [("class:select-title", title), ("", "\n\n")]
+        for i, label in enumerate(labels):
+            sel = i == state["idx"]
+            mark = "❯ " if sel else "  "
+            box = ("[✓] " if i in checked else "[ ] ") if multi else ""
+            style = "class:select-choice-selected" if sel else "class:select-choice"
+            out.append((style, f"{mark}{box}{label}\n"))
+        hint = "↑↓ 移动 · 空格 勾选/取消 · Enter 确认" if multi else "↑↓ 选择 · Enter 确认"
+        out.append(("", "\n"))
+        out.append(("class:select-dim", hint))
+        return out
+
+    kb = KeyBindings()
+
+    @kb.add("up", eager=True)
+    def _(event):
+        state["idx"] = (state["idx"] - 1) % len(labels)
+
+    @kb.add("down", eager=True)
+    def _(event):
+        state["idx"] = (state["idx"] + 1) % len(labels)
+
+    if multi:
+        @kb.add("space", eager=True)
+        def _(event):
+            checked.symmetric_difference_update({state["idx"]})
+
+    @kb.add("enter", eager=True)
+    def _(event):
+        event.app.exit(result=True)
+
+    @kb.add("c-c", eager=True)
+    @kb.add("escape", eager=True)
+    def _(event):
+        state["cancelled"] = True
+        event.app.exit(result=False)
+
+    window = Window(FormattedTextControl(fragments), height=Dimension(min=len(labels) + 3))
+    app: Application = Application(
+        layout=Layout(HSplit([window])), key_bindings=kb, style=STYLE,
+        full_screen=False, mouse_support=False, erase_when_done=True,
+        input=app_input, output=app_output,
+    )
+    app.run()
+    if state["cancelled"]:
+        raise Cancelled
+    return state["idx"], checked
+
+
+def arrow_select(title: str, options: Sequence[str | Option], *, default: int = 0,
+                  choice_fn: ChoiceFn | None = None, app_input: Any = None, app_output: Any = None) -> int:
+    """单选：方向键 + Enter，返回选中项的下标（0-based）。
+
+    choice_fn(title, labels) -> index：非 tty / 测试环境注入，跳过真实的 Application；
+    返回的下标超出范围时报错，便于测试脚本写错时尽早发现。
+    """
+    labels = _labels(options)
+    if choice_fn is not None:
+        idx = choice_fn(title, labels)
+        if not 0 <= idx < len(labels):
+            raise ValueError(f"choice_fn 返回的下标超出范围：{idx}（共 {len(labels)} 项）")
+        return idx
+    idx, _ = _run(title, labels, multi=False, checked=set(), start=default,
+                  app_input=app_input, app_output=app_output)
+    return idx
+
+
+def arrow_multiselect(title: str, options: Sequence[str | Option], *, preselected: Sequence[int] = (),
+                      multi_choice_fn: MultiChoiceFn | None = None, app_input: Any = None,
+                      app_output: Any = None) -> list[int]:
+    """多选：方向键移动、空格勾选/取消、Enter 确认，返回选中下标列表（按原顺序排好）。"""
+    labels = _labels(options)
+    if multi_choice_fn is not None:
+        idxs = multi_choice_fn(title, labels)
+        for idx in idxs:
+            if not 0 <= idx < len(labels):
+                raise ValueError(f"multi_choice_fn 返回的下标超出范围：{idx}（共 {len(labels)} 项）")
+        return sorted(set(idxs))
+    _, checked = _run(title, labels, multi=True, checked=set(preselected),
+                      app_input=app_input, app_output=app_output)
+    return sorted(checked)
+
+
+# ==================== Step 3：模型勾选 + 推理强度 + reasoning_content + 原地测试 ====================
+
+TestFn = Callable[[str, str, bool], None]  # (model_id, reasoning, reasoning_content) -> 失败时抛出异常
+PickerFn = Callable[[str, list[str]], "list[ModelRow]"]
+
+
+@dataclass
+class ModelRow:
+    """model_picker 的一行：一个模型及其推理设置、测试结果。"""
+
+    model_id: str
+    checked: bool = False
+    reasoning: str = "off"
+    reasoning_content: bool = False
+    tested: str | None = None  # None=未测试；"ok:<耗时>s"；"error:<简短错误信息>"
+
+
+def _needs_reasoning_content(model_id: str, keywords: Sequence[str]) -> bool:
+    """模型名/ID（不区分大小写）命中任一关键词时，才展示 reasoning_content 开关。"""
+    low = model_id.lower()
+    return any(kw in low for kw in keywords)
+
+
+def _visible_lines(rows: list[ModelRow], keywords: Sequence[str]) -> list[tuple[int, str]]:
+    """展开成 (行所属模型下标, 行类型) 的扁平列表；只有勾选的模型才展开子行。"""
+    lines: list[tuple[int, str]] = []
+    for i, row in enumerate(rows):
+        lines.append((i, "model"))
+        if row.checked:
+            lines.append((i, "reasoning"))
+            if _needs_reasoning_content(row.model_id, keywords):
+                lines.append((i, "reasoning_content"))
+            lines.append((i, "test"))
+    return lines
+
+
+def _test_label(tested: str | None) -> str:
+    if tested is None:
+        return "测试模型"
+    if tested.startswith("ok:"):
+        return f"✓ 可用（{tested[3:]}）"
+    return f"✗ 连接失败：{tested[len('error:'):]}"
+
+
+def model_picker(title: str, model_ids: Sequence[str], *, test_fn: TestFn,
+                  reasoning_content_keywords: Sequence[str] = DEFAULT_REASONING_CONTENT_KEYWORDS,
+                  preselected: Sequence[int] = (), picker_fn: PickerFn | None = None,
+                  app_input: Any = None, app_output: Any = None) -> list[ModelRow]:
+    """获取模型列表后的勾选 + 推理强度 + (条件性) reasoning_content + 原地测试一体化界面。
+
+    只有勾选的模型才展开"推理 / [reasoning_content] / 测试模型"这几行：
+      - ↑↓ 在所有可见行间移动；空格在"模型名"这一行勾选/取消（展开或收起子行）；
+      - ←→ 在"推理"行按 REASONING_LEVELS 循环切换，在"reasoning_content"行切换 开/关；
+      - Enter 在"测试模型"这一行调用 test_fn，结果原地显示；失败后光标留在该行，再按一次
+        Enter 即是重测；
+      - Tab 结束选择，返回所有勾选的 ModelRow（按原始顺序）；Esc / Ctrl+C 取消（抛 Cancelled）。
+
+    reasoning_content 这一行只在模型名/ID（不区分大小写）命中 reasoning_content_keywords
+    任一关键词时才出现，默认关键词见 DEFAULT_REASONING_CONTENT_KEYWORDS。
+
+    picker_fn(title, model_ids) -> list[ModelRow]：非 tty / 测试环境注入，跳过真实的
+    Application，直接返回约定好的最终状态，用于单元测试。
+    """
+    model_ids = list(model_ids)
+    if not model_ids:
+        raise ValueError("模型列表不能为空")
+    if picker_fn is not None:
+        return picker_fn(title, model_ids)
+
+    rows = [ModelRow(model_id=m, checked=i in preselected) for i, m in enumerate(model_ids)]
+    state = {"cursor": 0, "cancelled": False}
+
+    def visible() -> list[tuple[int, str]]:
+        return _visible_lines(rows, reasoning_content_keywords)
+
+    def clamp_cursor() -> None:
+        n = len(visible())
+        state["cursor"] = max(0, min(state["cursor"], n - 1)) if n else 0
+
+    def fragments() -> StyleAndTextTuples:
+        lines = visible()
+        out: StyleAndTextTuples = [("class:select-title", title), ("", "\n\n")]
+        for pos, (ridx, kind) in enumerate(lines):
+            row = rows[ridx]
+            sel = pos == state["cursor"]
+            mark = "❯ " if sel else "  "
+            style = "class:select-choice-selected" if sel else "class:select-choice"
+            if kind == "model":
+                box = "[✓] " if row.checked else "[ ] "
+                out.append((style, f"{mark}{box}{row.model_id}\n"))
+            elif kind == "reasoning":
+                out.append((style, f"{mark}    推理 ◂ {row.reasoning} ▸\n"))
+            elif kind == "reasoning_content":
+                onoff = "开" if row.reasoning_content else "关"
+                out.append((style, f"{mark}    思考内容(reasoning_content) ◂ {onoff} ▸\n"))
+            else:  # test
+                out.append((style, f"{mark}    【 {_test_label(row.tested)} 】\n"))
+        checked_n = sum(1 for r in rows if r.checked)
+        out.append(("", "\n"))
+        out.append(("class:select-dim", f"已勾选 {checked_n} 个 · ↑↓ 移动 · 空格 勾选/取消 · "
+                                        "←→ 调整 · Enter 测试该模型 · Tab 完成选择"))
+        return out
+
+    kb = KeyBindings()
+
+    @kb.add("up", eager=True)
+    def _(event):
+        lines = visible()
+        if lines:
+            state["cursor"] = (state["cursor"] - 1) % len(lines)
+
+    @kb.add("down", eager=True)
+    def _(event):
+        lines = visible()
+        if lines:
+            state["cursor"] = (state["cursor"] + 1) % len(lines)
+
+    @kb.add("space", eager=True)
+    def _(event):
+        lines = visible()
+        ridx, kind = lines[state["cursor"]]
+        if kind == "model":
+            rows[ridx].checked = not rows[ridx].checked
+            clamp_cursor()
+
+    @kb.add("left", eager=True)
+    def _(event):
+        lines = visible()
+        ridx, kind = lines[state["cursor"]]
+        row = rows[ridx]
+        if kind == "reasoning":
+            i = REASONING_LEVELS.index(row.reasoning)
+            row.reasoning = REASONING_LEVELS[(i - 1) % len(REASONING_LEVELS)]
+        elif kind == "reasoning_content":
+            row.reasoning_content = not row.reasoning_content
+
+    @kb.add("right", eager=True)
+    def _(event):
+        lines = visible()
+        ridx, kind = lines[state["cursor"]]
+        row = rows[ridx]
+        if kind == "reasoning":
+            i = REASONING_LEVELS.index(row.reasoning)
+            row.reasoning = REASONING_LEVELS[(i + 1) % len(REASONING_LEVELS)]
+        elif kind == "reasoning_content":
+            row.reasoning_content = not row.reasoning_content
+
+    @kb.add("enter", eager=True)
+    def _(event):
+        lines = visible()
+        ridx, kind = lines[state["cursor"]]
+        if kind != "test":
+            return
+        row = rows[ridx]
+        start = time.perf_counter()
+        try:
+            test_fn(row.model_id, row.reasoning, row.reasoning_content)
+        except Exception as e:  # noqa: BLE001 —— 测试失败原因原样显示给用户，不区分异常类型
+            msg = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+            row.tested = f"error:{msg[:200]}"
+        else:
+            row.tested = f"ok:{time.perf_counter() - start:.1f}s"
+
+    @kb.add("tab", eager=True)
+    def _(event):
+        event.app.exit(result=True)
+
+    @kb.add("c-c", eager=True)
+    @kb.add("escape", eager=True)
+    def _(event):
+        state["cancelled"] = True
+        event.app.exit(result=False)
+
+    window = Window(FormattedTextControl(fragments), height=lambda: Dimension(min=len(visible()) + 4))
+    app: Application = Application(
+        layout=Layout(HSplit([window])), key_bindings=kb, style=STYLE,
+        full_screen=False, mouse_support=False, erase_when_done=True,
+        input=app_input, output=app_output,
+    )
+    app.run()
+    if state["cancelled"]:
+        raise Cancelled
+    return [r for r in rows if r.checked]

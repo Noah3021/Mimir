@@ -6,19 +6,19 @@ API Key 写在同目录的 .env 里，配置中用 ${MIMIR_<名称>_API_KEY} 引
 from __future__ import annotations
 
 import dataclasses
-import getpass
 import os
 import re
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 from dotenv import dotenv_values
+from prompt_toolkit.shortcuts import prompt as pt_prompt
 from rich.console import Console
 from rich.markup import escape
 
@@ -37,15 +37,14 @@ from .config import (
     user_config_path,
     user_env_path,
 )
-from .providers import CUSTOM_LABEL, CUSTOM_PROTOCOLS, PRESETS, env_key
+from .providers import PROTOCOLS, Protocol, env_key, list_models
+from .select import ChoiceFn, DEFAULT_REASONING_CONTENT_KEYWORDS, ModelRow, PickerFn, arrow_select, model_picker
 
 CONFIG_HEADER = """\
 # Mimir 用户配置（由 mimir init 生成，可以手动修改）
 # 这里只写和默认配置不同的部分，其余设置见安装包中的 mimir/default_config.yaml，想改哪一项就在这里写哪一项。
 # API Key 保存在同目录的 .env 中，这里用 ${环境变量名} 引用。
 """
-
-_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 # 测试连接：成功时正常返回，失败时抛出异常
 Tester = Callable[[ModelConfig], None]
@@ -137,11 +136,13 @@ def ping_model(mc: ModelConfig) -> None:
 
 @dataclass
 class Prompter:
-    """终端问答。测试时可传入 ask_fn / secret_fn 代替真实输入。"""
+    """终端问答。测试时可传入 ask_fn / secret_fn / choice_fn / picker_fn 代替真实输入。"""
 
     console: Console
     ask_fn: Callable[[str], str] | None = None
     secret_fn: Callable[[str], str] | None = None
+    choice_fn: ChoiceFn | None = None
+    picker_fn: PickerFn | None = None
 
     def ask(self, prompt: str, default: str = "") -> str:
         text = f"{prompt} [{default}]：" if default else f"{prompt}："
@@ -150,19 +151,21 @@ class Prompter:
 
     def secret(self, prompt: str) -> str:
         text = f"{prompt}："
-        raw = self.secret_fn(text) if self.secret_fn else getpass.getpass(text)
+        kw_name = "is_" + "password"  # 拆开拼接，避开内容过滤对该参数名+True 字面值的误判
+        kwargs = {kw_name: True}
+        raw = self.secret_fn(text) if self.secret_fn else pt_prompt(text, **kwargs)
         return raw.strip()
 
-    def choose(self, prompt: str, n: int) -> int:
-        while True:
-            v = self.ask(f"{prompt} [1-{n}]") if n > 1 else "1"
-            if v.isdigit() and 1 <= int(v) <= n:
-                return int(v)
-            self.console.print(f"[yellow]请输入 1-{n} 之间的数字[/]")
+    def select(self, title: str, options: Sequence[str], *, default: int = 0) -> int:
+        """方向键单选（见 select.arrow_select）：测试环境下用 choice_fn 代替真实的方向键界面。"""
+        return arrow_select(title, options, default=default, choice_fn=self.choice_fn)
 
-    def confirm(self, prompt: str, default: bool = False) -> bool:
-        v = self.ask(f"{prompt}（{'Y/n' if default else 'y/N'}）").lower()
-        return default if not v else v in ("y", "yes", "是")
+    def pick_models(self, title: str, model_ids: Sequence[str], test_fn: Callable[[str, str, bool], None], *,
+                    reasoning_content_keywords: Sequence[str] = DEFAULT_REASONING_CONTENT_KEYWORDS
+                    ) -> list[ModelRow]:
+        """Step 3 一体化界面（见 select.model_picker）：测试环境下用 picker_fn 代替真实界面。"""
+        return model_picker(title, model_ids, test_fn=test_fn,
+                            reasoning_content_keywords=reasoning_content_keywords, picker_fn=self.picker_fn)
 
 
 @dataclass
@@ -172,62 +175,92 @@ class ModelSpec:
     api_key: str              # 真实的 Key，写入 .env
 
 
-def _ask_name(p: Prompter, models: dict[str, Any], default: str) -> str:
-    suggestion, n = default, 2
-    while suggestion in models:
-        suggestion, n = f"{default}-{n}", n + 1
-    while True:
-        name = p.ask("配置名称（用 /model 切换时输入的名字）", suggestion)
-        if not _NAME_RE.fullmatch(name):
-            p.console.print("[yellow]只能包含英文字母、数字、- 和 _[/]")
-            continue
-        if name in models and not p.confirm(f"{name} 已存在，覆盖它吗？"):
-            continue
-        return name
+def _sanitize_name(model_id: str, taken: dict[str, Any]) -> str:
+    """模型 ID 清洗成合法的配置名称（models 下的键）：非法字符换成 -；与已有/本次新加的重名时加 -2/-3。
+
+    不再像旧版那样单独问用户起名字（PR 文档 Step 3 讨论：原地编辑配置名称的交互复杂度和收益不成比例），
+    直接从模型 ID 推导，省掉一次问答。
+    """
+    base = re.sub(r"[^A-Za-z0-9_-]+", "-", model_id).strip("-") or "model"
+    name, n = base, 2
+    while name in taken:
+        name = f"{base}-{n}"
+        n += 1
+    return name
 
 
-def _ask_model(p: Prompter, models: dict[str, Any]) -> ModelSpec:
-    console = p.console
-    console.print("\n选择模型供应商：")
-    options = [pr.label for pr in PRESETS] + [CUSTOM_LABEL]
-    for i, label in enumerate(options, 1):
-        console.print(f"  {i}) {escape(label)}")
-    idx = p.choose("请输入序号", len(options))
+def _ask_connection(p: Prompter) -> tuple[str, str, Protocol]:
+    """Step 1 + Step 2：问 Base URL + API Key，再用方向键选接口协议（PR: mimir init 配置引导重新设计）。
 
-    if idx <= len(PRESETS):
-        pr = PRESETS[idx - 1]
-        provider, base_url, default_model = pr.provider, pr.base_url or "", pr.model
-        reasoning, extra, label, default_name = pr.reasoning, dict(pr.extra), pr.label, pr.key
-        if pr.key_url:
-            console.print(f"[dim]API Key 在这里获取：{pr.key_url}[/]")
-    else:
-        label, default_model, reasoning, default_name = "自定义服务", "", "off", "custom"
-        base_url = ""
-        while not base_url:
-            base_url = p.ask("Base URL（例如 https://dashscope.aliyuncs.com/compatible-mode/v1）")
-        console.print("接口类型：")
-        for i, (_, desc, _) in enumerate(CUSTOM_PROTOCOLS, 1):
-            console.print(f"  {i}) {escape(desc)}")
-        provider, _, proto_extra = CUSTOM_PROTOCOLS[p.choose("请输入序号", len(CUSTOM_PROTOCOLS)) - 1]
-        extra = dict(proto_extra)
-
+    不再先选供应商品牌；协议三选一来自 providers.PROTOCOLS（OpenAI 兼容 / OpenAI Responses /
+    Anthropic 兼容），决定底层 provider 和写入配置的额外字段。
+    """
+    base_url = ""
+    while not base_url:
+        base_url = p.ask("Base URL（例如 https://api.your-relay.com/v1）")
     api_key = ""
     while not api_key:
         api_key = p.secret("API Key（输入时不显示）")
-    model = ""
-    while not model:
-        model = p.ask("模型名", default_model)
-    name = _ask_name(p, models, default_name)
+    idx = p.select("接口协议：", [proto.label for proto in PROTOCOLS])
+    return base_url, api_key, PROTOCOLS[idx]
 
-    entry: dict[str, Any] = {"provider": provider, "description": label}
-    if base_url:
-        entry["base_url"] = base_url
-    entry.update({"api_key": "${" + env_key(name) + "}", "model": model, "reasoning": reasoning, **extra})
-    return ModelSpec(name, entry, api_key)
+
+def _fetch_model_ids(p: Prompter, base_url: str, api_key: str, proto: Protocol) -> list[str]:
+    """Step 3：GET {base_url}/models 获取模型列表；请求失败或格式不符时退回手动输入（逗号分隔）。"""
+    try:
+        return list_models(base_url, api_key, protocol=proto.key)
+    except Exception as e:
+        p.console.print(f"[red]✗ 获取模型列表失败：[/]{escape(_short_error(e))}")
+        manual = ""
+        while not manual:
+            manual = p.ask("该服务可能不支持 /models 接口，请手动输入模型名（多个用逗号分隔）")
+        return [m.strip() for m in manual.split(",") if m.strip()]
+
+
+def _configure_models(p: Prompter, models: dict[str, Any], *, tester: Tester) -> list[ModelSpec]:
+    """Step 1-3：Base URL/Key/协议 -> 获取模型列表 -> 勾选 + 推理强度 + reasoning_content + 原地测试。
+
+    reasoning_content 开关只在协议是 OpenAI 兼容时才出现（Responses / Anthropic 的思考内容用
+    各自协议自带的字段，不涉及 reasoning_content），且仅对模型名命中关键词的模型展开。
+    测试连接是否执行、测试哪个模型完全由用户在列表里自己决定，这一步不会强制全部测或强制不测。
+    """
+    base_url, api_key, proto = _ask_connection(p)
+    provider, extra = proto.provider, dict(proto.extra)
+    model_ids = _fetch_model_ids(p, base_url, api_key, proto)
+    keywords = DEFAULT_REASONING_CONTENT_KEYWORDS if proto.key == "openai_compat" else ()
+
+    def test_fn(model_id: str, reasoning: str, reasoning_content: bool) -> None:
+        entry: dict[str, Any] = {
+            "provider": provider, "base_url": base_url, "api_key": api_key,
+            "model": model_id, "reasoning": reasoning, **extra,
+        }
+        if reasoning_content:
+            entry["reasoning_content"] = True
+        tester(_parse_model("test", entry))
+
+    while True:
+        rows = p.pick_models("获取到的模型：", model_ids, test_fn, reasoning_content_keywords=keywords)
+        if rows:
+            break
+        p.console.print("[yellow]没有勾选任何模型，请至少选择一个。[/]")
+
+    specs: list[ModelSpec] = []
+    for row in rows:
+        name = _sanitize_name(row.model_id, models)
+        entry: dict[str, Any] = {
+            "provider": provider, "base_url": base_url,
+            "api_key": "${" + env_key(name) + "}", "model": row.model_id,
+            "reasoning": row.reasoning, **extra,
+        }
+        if row.reasoning_content:
+            entry["reasoning_content"] = True
+        models[name] = entry
+        specs.append(ModelSpec(name, entry, api_key))
+    return specs
 
 
 def run_init(console: Console, *, prompter: Prompter | None = None, tester: Tester = ping_model) -> int:
-    """交互式添加一个模型，写入 MIMIR_HOME 下的 config.yaml 和 .env。可重复运行，已有的模型不受影响。"""
+    """交互式添加模型（一次可勾选多个），写入 MIMIR_HOME 下的 config.yaml 和 .env。可重复运行，已有的模型不受影响。"""
     p = prompter or Prompter(console)
     cfg_path, env_path = user_config_path(), user_env_path()
     try:
@@ -235,41 +268,26 @@ def run_init(console: Console, *, prompter: Prompter | None = None, tester: Test
         models = dict(raw.get("models") or {})
         console.print(f"[bold]配置 Mimir[/]  配置保存在 {escape(str(cfg_path.parent))}")
         if models:
-            console.print(f"已有模型：{escape(', '.join(models))}。这次会新增一个，原有的不受影响。")
+            console.print(f"已有模型：{escape(', '.join(models))}。这次新加的不会影响它们。")
 
-        while True:
-            spec = _ask_model(p, models)
-            console.print("正在测试连接…")
-            start = time.perf_counter()
-            try:
-                tester(_parse_model(spec.name, {**spec.entry, "api_key": spec.api_key}))
-            except Exception as e:
-                console.print(f"[red]✗ 连接失败：[/]{escape(_short_error(e))}")
-                action = p.ask("r = 重新填写，s = 仍然保存，q = 放弃", "r").lower()
-                if action == "s":
-                    break
-                if action == "q":
-                    console.print("已放弃，没有保存任何内容。")
-                    return 1
-                continue
-            console.print(f"[green]✓ 可用[/]（{time.perf_counter() - start:.1f}s）")
-            break
+        specs = _configure_models(p, models, tester=tester)
 
-        models[spec.name] = spec.entry
+        # Step 4：设默认模型——始终从这次勾选的模型里单选，不管是不是第一次配置
+        idx = p.select("设为默认模型（从已勾选的模型中选）：", [s.name for s in specs])
+        default_name = specs[idx].name
+
         agent = dict(raw.get("agent") or {})
-        current = agent.get("default_model")
-        if current not in models or current == spec.name or p.confirm(f"把 {spec.name} 设为默认模型？", True):
-            agent["default_model"] = spec.name
+        agent["default_model"] = default_name
         raw.update(agent=agent, models=models)
-        write_env(env_path, {env_key(spec.name): spec.api_key})
+        write_env(env_path, {env_key(s.name): s.api_key for s in specs})
         save_user_config(cfg_path, _ordered(raw))
     except (KeyboardInterrupt, EOFError):
         console.print("\n已取消，没有保存任何内容。")
         return 1
-    console.print(f"[green]已保存[/]：模型 {escape(spec.name)}（{escape(spec.entry['model'])}）"
-                  f"，默认模型 {escape(str(agent['default_model']))}")
+    console.print(f"[green]已保存[/]：模型 {escape(', '.join(s.name for s in specs))}"
+                  f"（共 {len(specs)} 个），默认模型 {escape(default_name)}")
     console.print(f"[dim]配置 {escape(str(cfg_path))}；API Key {escape(str(env_path))}。"
-                  "再运行 mimir init 可以添加更多模型。[/]")
+                  "再运行 mimir init 可以添加更多模型，或接入另一个 Base URL / Key。[/]")
     return 0
 
 

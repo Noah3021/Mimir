@@ -1,60 +1,61 @@
-"""供应商预设：`mimir init` 让用户选择的几家模型服务。
+"""接口协议：`mimir init` 向导用的选项。
 
-每个预设决定底层用哪种接口（provider）、默认的 Base URL 和模型名，以及推理参数怎么传。
-用户通常只需要填 API Key；选“自定义服务”时再自己填 Base URL 和接口类型。
+mimir init 重新设计后，向导不再让用户先选供应商品牌、也不提供官方 Base URL 快捷方式——
+Base URL 一律手动填写，用户只需要在 PROTOCOLS 里选一种接口协议：
 
-注意：默认模型名会随各家发布新模型而过时，发版前请对照官网确认。只需要改这一个文件。
+  - OpenAI 兼容：Chat Completions，默认，绝大多数服务和中转站
+  - OpenAI Responses：OpenAI Responses API（use_responses_api）
+  - Anthropic 兼容：Anthropic Messages API（Claude 中转）
+
+三者分别对应 llm.py 里 openai / openai（Responses 模式）/ anthropic 三个构造函数；key 字段供
+其他判断逻辑使用（例如模型名含 deepseek/qwen/kimi/glm 时，是否展示 reasoning_content 开关，
+只在 OpenAI 兼容协议下生效）。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
+
 
 @dataclass(frozen=True)
-class Preset:
-    key: str                  # 写入配置时的默认模型名称（/model 切换时用），也用于环境变量名
-    label: str                # 菜单里显示的名字
-    provider: str             # 底层接口：openai | deepseek | anthropic
-    base_url: str | None      # None = 使用 SDK 的官方地址；自定义服务由用户填写
-    model: str                # 默认模型名，用户可在向导里改
-    reasoning: str = "medium"
-    key_url: str = ""         # 在哪里申请 API Key（提示用户）
+class Protocol:
+    key: str                  # 内部标识：openai_compat | responses | anthropic
+    label: str                # 菜单里显示的名字，不带括号说明
+    provider: str             # 底层接口：对应 llm.py 的 openai | anthropic 构造函数
     extra: dict[str, Any] = field(default_factory=dict)  # 额外写入模型配置的字段
 
 
-PRESETS: list[Preset] = [
-    Preset(
-        key="openai", label="OpenAI（GPT）", provider="openai", base_url=None, model="gpt-5",
-        key_url="https://platform.openai.com/api-keys",
-        extra={"use_responses_api": True, "reasoning_summary": "auto"},
-    ),
-    Preset(
-        key="claude", label="Claude（Anthropic）", provider="anthropic", base_url=None, model="claude-sonnet-5-5",
-        key_url="https://console.anthropic.com/settings/keys",
-        extra={"max_tokens": 8192},
-    ),
-    Preset(
-        key="deepseek", label="DeepSeek", provider="deepseek", base_url="https://api.deepseek.com",
-        model="deepseek-chat", reasoning="off", key_url="https://platform.deepseek.com/api_keys",
-        extra={"thinking_param": "thinking"},
-    ),
-    Preset(
-        key="gemini", label="Gemini（Google）", provider="openai",
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/", model="gemini-2.5-flash",
-        key_url="https://aistudio.google.com/apikey",
-    ),
+PROTOCOLS: list[Protocol] = [
+    Protocol(key="openai_compat", label="OpenAI 兼容", provider="openai"),
+    Protocol(key="responses", label="OpenAI Responses", provider="openai",
+             extra={"use_responses_api": True, "reasoning_summary": "auto"}),
+    Protocol(key="anthropic", label="Anthropic 兼容", provider="anthropic", extra={"max_tokens": 8192}),
 ]
 
-CUSTOM_LABEL = "自定义服务（阿里云百炼、OpenRouter、硅基流动、Ollama 等）"
 
-# 自定义服务可选的接口类型：(provider, 菜单说明, 写入配置的额外字段)
-CUSTOM_PROTOCOLS: list[tuple[str, str, dict[str, Any]]] = [
-    ("openai", "OpenAI 兼容（绝大多数服务）", {}),
-    ("deepseek", "DeepSeek 兼容（能显示 reasoning_content 思考过程，如百炼上的 DeepSeek / Qwen）",
-     {"thinking_param": "enable_thinking"}),
-    ("anthropic", "Anthropic 兼容（Claude 中转）", {"max_tokens": 8192}),
-]
+def list_models(base_url: str, api_key: str, *, protocol: str = "openai_compat", timeout: float = 15.0) -> list[str]:
+    """请求 {base_url}/models，返回模型 ID 列表（Step 3：获取模型列表 + 勾选）。
+
+    OpenAI 兼容 / OpenAI Responses 协议：GET /models，Authorization: Bearer <key>，
+    响应 {"data": [{"id": "..."}, ...]}（OpenAI 官方和绝大多数中转站一致）。
+    Anthropic 兼容协议：GET /models，x-api-key: <key>，响应同样是 {"data": [{"id": "..."}, ...]}
+    （Anthropic 官方 Models API 的格式）。
+
+    请求失败、超时，或响应不是预期的 JSON 结构时抛出异常（httpx.HTTPError 或 ValueError），
+    调用方应捕获后退回手动输入模型名。
+    """
+    url = base_url.rstrip("/") + "/models"
+    headers = {"x-api-key": api_key} if protocol == "anthropic" else {"Authorization": f"Bearer {api_key}"}
+    resp = httpx.get(url, headers=headers, timeout=timeout)
+    resp.raise_for_status()
+    body = resp.json()
+    try:
+        items = body["data"]
+        return [str(item["id"]) for item in items]
+    except (KeyError, TypeError) as e:
+        raise ValueError(f"/models 响应格式不符合预期：{body!r}") from e
 
 
 def env_key(name: str) -> str:

@@ -109,6 +109,19 @@ def test_model_context_window_and_extra_passthrough(cfg_dir, workspace):
     assert m.extra == {"use_responses_api": True}
 
 
+def test_reasoning_content_defaults_off_and_not_in_extra(cfg_dir, workspace):
+    m = load(cfg_dir, BASE, workspace).models["m1"]
+    assert m.reasoning_content is False
+    assert m.extra == {}
+
+
+def test_reasoning_content_can_be_enabled(cfg_dir, workspace):
+    text = BASE + "    reasoning_content: true\n"
+    m = load(cfg_dir, text, workspace).models["m1"]
+    assert m.reasoning_content is True
+    assert m.extra == {}  # 已知字段，不会漏进 extra
+
+
 def test_legacy_max_history_messages_ignored(cfg_dir, workspace):
     s = load(cfg_dir, BASE.replace("agent:\n", "agent:\n  max_history_messages: 10\n"), workspace)
     assert s.agent.context.window == 128_000

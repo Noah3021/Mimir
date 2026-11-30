@@ -1,8 +1,11 @@
 """根据模型配置创建 LangChain 聊天模型，并统一三类接口的推理（思考）参数。
 
 provider：
-- openai    : ChatOpenAI。use_responses_api=true 时传 reasoning={effort, summary}，否则传 reasoning_effort
-- deepseek  : ChatDeepSeek（OpenAI 兼容接口，能解析 reasoning_content）。推理只区分开/关，由 thinking_param 控制
+- openai    : ChatOpenAI。use_responses_api=true 时传 reasoning={effort, summary}，否则传 reasoning_effort。
+              mc.reasoning_content=true 时额外回传 reasoning_content 思考过程（百炼/硅基流动等中转的
+              DeepSeek、Qwen、Kimi、GLM 等常见），与 provider 无关，默认关闭
+- deepseek  : ChatDeepSeek（OpenAI 兼容接口，能解析 reasoning_content）。推理只区分开/关，由 thinking_param 控制。
+              沿用旧版行为，始终回传 reasoning_content（历史上这是唯一支持回传的 provider）
 - anthropic : ChatAnthropic。thinking={type: enabled, budget_tokens}，按推理强度映射思考预算
 """
 from __future__ import annotations
@@ -43,6 +46,42 @@ def create_llm(mc: ModelConfig, *, streaming: bool = True, reasoning: str | None
         ) from e
 
 
+# ---------------- reasoning_content 回传（跨 provider 复用） ----------------
+class _ReasoningContentPassback:
+    """在本轮工具调用循环中，把 assistant 消息的 reasoning_content 回传给接口。
+
+    思考模式下调用工具时，同一轮内后续请求需要带上之前的 reasoning_content；之前轮次的不回传
+    （旧版接口带上会报错，新版会忽略）。混入 ChatOpenAI / ChatDeepSeek 均可使用，只依赖父类的
+    _get_request_payload / _convert_input。
+    """
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        try:
+            src = self._convert_input(input_).to_messages()
+            dst = payload.get("messages") or []
+            if len(src) == len(dst):
+                last_human = max((i for i, m in enumerate(src) if isinstance(m, HumanMessage)), default=-1)
+                for m, d in zip(src[last_human + 1:], dst[last_human + 1:], strict=True):
+                    if isinstance(m, AIMessage) and isinstance(d, dict) and d.get("role") == "assistant":
+                        rc = m.additional_kwargs.get("reasoning_content")
+                        if rc:
+                            d.setdefault("reasoning_content", rc)
+        except Exception:  # 回传失败不影响请求本身
+            logger.debug("回传 reasoning_content 失败", exc_info=True)
+        return payload
+
+
+@lru_cache(maxsize=1)
+def _openai_reasoning_class():
+    from langchain_openai import ChatOpenAI
+
+    class ChatOpenAIWithReasoning(_ReasoningContentPassback, ChatOpenAI):
+        """OpenAI 兼容接口下回传 reasoning_content；由 mc.reasoning_content 开关控制是否使用。"""
+
+    return ChatOpenAIWithReasoning
+
+
 # ---------------- OpenAI（GPT） ----------------
 def _build_openai(mc: ModelConfig, level: str, streaming: bool) -> BaseChatModel:
     from langchain_openai import ChatOpenAI
@@ -63,7 +102,8 @@ def _build_openai(mc: ModelConfig, level: str, streaming: bool) -> BaseChatModel
     if mc.max_tokens:
         kw["max_tokens"] = mc.max_tokens
     kw.update(extra)
-    return ChatOpenAI(**kw)
+    cls = _openai_reasoning_class() if mc.reasoning_content else ChatOpenAI
+    return cls(**kw)
 
 
 # ---------------- DeepSeek ----------------
@@ -71,28 +111,8 @@ def _build_openai(mc: ModelConfig, level: str, streaming: bool) -> BaseChatModel
 def _deepseek_class():
     from langchain_deepseek import ChatDeepSeek
 
-    class ChatDeepSeekWithReasoning(ChatDeepSeek):
-        """在本轮工具调用循环中，把 assistant 消息的 reasoning_content 回传给接口。
-
-        DeepSeek 思考模式下调用工具时，同一轮内后续请求需要带上之前的 reasoning_content；
-        之前轮次的不回传（旧版接口带上会报错，新版会忽略）。
-        """
-
-        def _get_request_payload(self, input_, *, stop=None, **kwargs):
-            payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-            try:
-                src = self._convert_input(input_).to_messages()
-                dst = payload.get("messages") or []
-                if len(src) == len(dst):
-                    last_human = max((i for i, m in enumerate(src) if isinstance(m, HumanMessage)), default=-1)
-                    for m, d in zip(src[last_human + 1:], dst[last_human + 1:], strict=True):
-                        if isinstance(m, AIMessage) and isinstance(d, dict) and d.get("role") == "assistant":
-                            rc = m.additional_kwargs.get("reasoning_content")
-                            if rc:
-                                d.setdefault("reasoning_content", rc)
-            except Exception:  # 回传失败不影响请求本身
-                logger.debug("回传 reasoning_content 失败", exc_info=True)
-            return payload
+    class ChatDeepSeekWithReasoning(_ReasoningContentPassback, ChatDeepSeek):
+        """沿用旧版行为：provider=deepseek 始终回传 reasoning_content（见 _ReasoningContentPassback）。"""
 
     return ChatDeepSeekWithReasoning
 
