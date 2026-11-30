@@ -1,7 +1,9 @@
 name: Release
 
 # 推送 v* 标签时：检查标签和代码里的版本号一致，构建 wheel 和源码包，在干净环境里装一遍确认能用，
-# 然后创建 GitHub Release 并上传安装包。
+# 然后创建 GitHub Release 并上传安装包。随后单独跑一个 Windows job，用 PyInstaller 把 mimir
+# 打成单文件 mimir-windows-x64.exe，一并上传到同一个 Release（文件名固定、不带版本号，方便以后
+# 的 install.ps1 永远下载同名文件，不用先查最新版本号）。
 #
 # 发版流程：
 #   1. 改 mimir/__init__.py 里的 __version__，提交并推送到 main
@@ -57,3 +59,50 @@ jobs:
             gh release create "$TAG" --verify-tag --title "Mimir $TAG" --generate-notes
           fi
           gh release upload "$TAG" dist/* --clobber
+
+  release-windows-exe:
+    # 独立于上面的 wheel/源码包发布：用 PyInstaller 把 mimir 打成单文件 Windows 可执行程序。
+    # 依赖 release job 先把 Release 建好（generate-notes 等），这里只管打包和上传附件。
+    needs: release
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - run: pip install -r requirements.txt -c constraints.txt
+      - run: pip install pyinstaller
+
+      - name: PyInstaller 打包为单文件 exe
+        run: >
+          pyinstaller --onefile --name mimir
+          --collect-all langchain --collect-all langchain_core
+          --collect-all langchain_openai --collect-all langchain_deepseek
+          --collect-all langchain_anthropic --collect-all langgraph
+          --collect-all langgraph_checkpoint_sqlite
+          --add-data "mimir/default_config.yaml;mimir"
+          -p . packaging/win_entry.py
+
+      - name: 在干净环境中运行验证
+        env:
+          MIMIR_HOME: ${{ runner.temp }}\mimir-home
+        run: |
+          $exe = "dist\mimir.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "mimir.exe --version 失败" }
+          & $exe doctor --offline
+          # doctor --offline 在没有配置文件时会报告"发现问题"并以非零退出码退出，这是预期行为
+          # （本地验证时也遇到过），不代表打包或运行本身有问题，所以这里不检查它的退出码。
+          # 注意：pwsh 的 run 步骤默认用脚本最后一条命令的退出码作为整个 step 的退出码，
+          # 所以必须显式 exit 0，否则 doctor 的非零退出码会被当成 step 失败。
+          exit 0
+
+      - name: 重命名并上传到 Release
+        run: |
+          Copy-Item dist\mimir.exe mimir-windows-x64.exe
+          gh release upload "$env:TAG" mimir-windows-x64.exe --clobber

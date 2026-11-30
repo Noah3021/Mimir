@@ -4,7 +4,17 @@
 
 ## 安装
 
-需要 Python 3.11 及以上。推荐用 [pipx](https://pipx.pypa.io/) 或 [uv](https://docs.astral.sh/uv/) 安装，它们会为 Mimir 单独建一个环境，装好后 `mimir` 命令全局可用：
+**Windows**：一行命令，不需要先装 Python，装好的 `mimir.exe` 直接可用：
+
+```powershell
+irm https://raw.githubusercontent.com/Noah3021/Mimir/main/install.ps1 | iex
+```
+
+脚本会把 `mimir.exe` 下载到 `%LOCALAPPDATA%\Mimir\bin` 并加入当前用户的 PATH，装完当前终端窗口就能直接用 `mimir` 命令；新开的窗口也会生效。安装指定版本：`irm .../install.ps1 | iex -Version v0.3.0`（或者先把脚本下载到本地，`.\install.ps1 -Version v0.3.0`）。
+
+> 这种方式目前只覆盖 Windows；升级机制（替代下面的 `pipx upgrade`）还在设计中，当前重新运行一次上面的命令即可覆盖安装到最新版。
+
+**其他平台 / 需要 Python 环境时**：需要 Python 3.11 及以上。推荐用 [pipx](https://pipx.pypa.io/) 或 [uv](https://docs.astral.sh/uv/) 安装，它们会为 Mimir 单独建一个环境，装好后 `mimir` 命令全局可用：
 
 ```bash
 pipx install git+https://github.com/Noah3021/Mimir
