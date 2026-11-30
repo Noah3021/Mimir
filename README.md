@@ -202,7 +202,6 @@ Mimir/
 
 - **新增工具**：在 `mimir/tools/` 下用 `@tool` 编写，并在 `tools/__init__.py` 的 `build_tools` 中注册。
 - **新增模型**：运行 `mimir init`，或在 `~/.mimir/config.yaml` 的 `models` 下加一项，无需改代码。
-- **新增供应商预设**：在 `mimir/providers.py` 的 `PRESETS` 中加一项。
 
 ## 许可证
 
