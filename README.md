@@ -31,21 +31,32 @@ pipx install git+https://github.com/Noah3021/Mimir
 $ mimir
 还没有配置模型，先完成首次配置。
 
-选择模型供应商：
-  1) OpenAI（GPT）
-  2) Claude（Anthropic）
-  3) DeepSeek
-  4) Gemini（Google）
-  5) 自定义服务（阿里云百炼、OpenRouter、硅基流动、Ollama 等）
-请输入序号 [1-5]：3
-API Key（输入时不显示）：
-模型名 [deepseek-chat]：
-配置名称（用 /model 切换时输入的名字） [deepseek]：
-正在测试连接…
-✓ 可用（0.8s）
+配置 Mimir  配置保存在 ~/.mimir
+
+Base URL（例如 https://api.your-relay.com/v1）：https://api.deepseek.com
+API Key（输入时不显示）：**********
+接口协议：
+❯ OpenAI 兼容
+  OpenAI Responses
+  Anthropic 兼容
+
+获取到的模型：
+❯ [✓] deepseek-chat
+      推理 ◂ off ▸
+      思考内容(reasoning_content) ◂ 关 ▸
+      【 ✓ 可用（0.8s） 】
+  [ ] deepseek-reasoner
+已勾选 1 个 · ↑↓ 移动 · 空格 勾选/取消 · ←→ 调整 · Enter 测试该模型 · Tab 完成选择
+
+设为默认模型（从已勾选的模型中选）：
+❯ deepseek-chat
+
+已保存：模型 deepseek-chat（共 1 个），默认模型 deepseek-chat
 ```
 
-- 常见供应商的 Base URL 已经填好，通常只需要填 API Key；选“自定义服务”时再填 Base URL 和接口类型。
+- Base URL 需要手动填写，不再先选供应商品牌；填完 Key 后用方向键选接口协议（OpenAI 兼容 / OpenAI Responses / Anthropic 兼容），决定底层怎么调用。
+- 协议选好后会自动拉取该服务的模型列表（`GET /models`）：`↑↓` 移动、空格勾选一个或多个模型，每个模型可用 `←→` 单独调整推理强度；模型名命中 DeepSeek/Qwen/Kimi/GLM 等关键词时还能开关思考内容（reasoning_content）回传；按 `Enter` 原地测试连接，`Tab` 完成选择。服务不支持 `/models` 时会提示手动输入模型名（逗号分隔）。
+- 配置名称（`models` 下的键）由模型 ID 自动生成，不用再单独起名字。
 - 想再加一个模型，运行 `mimir init`，原有的模型不受影响。用 `/model <名称>` 在对话中切换。
 - 遇到问题运行 `mimir doctor`，它会检查配置文件、每个模型能否连通，以及 git 等可选工具。
 
@@ -99,7 +110,7 @@ API Key（输入时不显示）：
 | `/clear` | 清屏 |
 | `/exit` 或 `退出` | 退出 |
 
-输入时 `Esc+Enter` 换行，`Ctrl+C` 中断当前回答。
+输入时 `Esc+Enter` 换行，`Esc` 中断当前回答，`Shift+Tab` 开关危险操作确认（和 `/approve` 等价，仅在空闲时可切换），连按两次 `Ctrl+C` 退出。
 
 ## 配置说明
 
@@ -183,6 +194,8 @@ python -m pytest                           # 测试（全部离线，不需要 A
 Mimir/
 ├── main.py                  # 源码启动入口
 ├── pyproject.toml           # 打包配置（包名 mimir-agent，命令 mimir）
+├── install.ps1              # Windows 一行命令安装脚本
+├── packaging/win_entry.py   # PyInstaller 单文件打包的入口脚本
 ├── .env.example             # 手动配置 API Key 的示例
 ├── requirements*.txt / constraints.txt
 └── mimir/
@@ -190,7 +203,8 @@ Mimir/
     ├── __main__.py          # 支持 python -m mimir
     ├── default_config.yaml  # 默认配置（不含模型和密钥）
     ├── config.py            # 配置加载：默认配置 + 用户配置合并、环境变量插值
-    ├── providers.py         # 供应商预设（mimir init 的选项）
+    ├── providers.py         # 接口协议（OpenAI 兼容 / Responses / Anthropic）、获取模型列表
+    ├── select.py            # 方向键单选/多选组件，mimir init 的模型勾选+配置一体化界面
     ├── onboarding.py        # mimir init / --import / doctor
     ├── llm.py               # 模型创建
     ├── usage.py             # token 用量统计
@@ -203,8 +217,10 @@ Mimir/
     ├── approval.py          # 确认策略
     ├── memory.py            # SQLite 会话持久化
     ├── transcript.py        # 明文 JSONL 对话记录
+    ├── turn.py              # 执行一轮对话，把 LangGraph 过程转换成事件交给界面
     ├── agent.py             # 运行时组装
-    ├── cli.py               # 富文本 CLI 与命令入口
+    ├── cli.py               # 富文本 CLI（逐行输出）与命令入口
+    ├── tui.py               # 输入框固定在底部的交互界面
     └── tools/               # 工具（basic / filesystem / shell）
 ```
 
