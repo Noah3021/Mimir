@@ -18,7 +18,9 @@ grep 有两种后端：ripgrep（`rg --json`）和 Python 实现。两者都把�
 """
 from __future__ import annotations
 
+import functools
 import logging
+import re
 import shutil
 import sys
 from collections.abc import Callable, Iterable
@@ -182,9 +184,203 @@ def ignored_dirs(root: Path, dirs: Iterable[Path]) -> set[Path]:
 # glob 匹配（任务 3）
 # ======================================================================
 
+# 花括号展开后的模式数上限：防止 `{a,b}` 连写几十组时组合数爆炸、耗尽内存
+MAX_BRACE_EXPANSIONS = 1000
+
+
+def _class_end(s: str, i: int) -> int:
+    """s[i] 是 `[` 时，返回配对的 `]` 的下标；没有配对（按字面量处理）时返回 -1。
+
+    规则和常见 glob 一致：开头的 `!` / `^` 表示取反，紧跟在开头（或取反符号之后）的 `]` 是字面量。
+    """
+    j = i + 1
+    if j < len(s) and s[j] in "!^":
+        j += 1
+    if j < len(s) and s[j] == "]":
+        j += 1
+    k = s.find("]", j)
+    return k
+
+
+def _brace_end(s: str, i: int) -> int:
+    """s[i] 是 `{` 时，返回配对的 `}` 的下标（支持嵌套，跳过字符类）；没有配对时返回 -1。"""
+    depth = 0
+    j = i
+    while j < len(s):
+        c = s[j]
+        if c == "[":
+            k = _class_end(s, j)
+            if k != -1:
+                j = k + 1
+                continue
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return -1
+
+
+def _split_top_level(body: str) -> list[str]:
+    """按不在嵌套花括号、字符类里的逗号切分花括号内部。"""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    j = 0
+    while j < len(body):
+        c = body[j]
+        if c == "[":
+            k = _class_end(body, j)
+            if k != -1:
+                j = k + 1
+                continue
+        elif c == "{":
+            if _brace_end(body, j) != -1:  # 未配对的 { 是字面量，不计入深度
+                depth += 1
+        elif c == "}" and depth > 0:
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append(body[start:j])
+            start = j + 1
+        j += 1
+    parts.append(body[start:])
+    return parts
+
+
 def expand_braces(pattern: str) -> list[str]:
-    """展开花括号：`*.{yaml,yml}` → [`*.yaml`, `*.yml`]。支持多组和嵌套；没有花括号时返回 [pattern]。"""
-    raise NotImplementedError
+    """展开花括号：`*.{yaml,yml}` → [`*.yaml`, `*.yml`]。支持多组和嵌套；没有花括号时返回 [pattern]。
+
+    - 多组按笛卡尔积展开：`{a,b}{c,d}` → ac、ad、bc、bd；嵌套：`{a,{b,c}}` → a、b、c；
+    - 空选项合法：`{,x}y` → y、xy；只有一项的 `{a}` 展开成 a（与 ripgrep 的 globset 一致）；
+    - 没有配对的 `{`、`}` 按字面量保留；字符类里的 `{` `,` 不参与展开（`[{]` 匹配字面量 `{`）；
+    - 结果去重、保持顺序。展开后超过 MAX_BRACE_EXPANSIONS 个时抛 ValueError。
+    """
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "[":
+            k = _class_end(pattern, i)
+            if k != -1:
+                i = k + 1
+                continue
+        elif c == "{":
+            end = _brace_end(pattern, i)
+            if end != -1:
+                prefix, body, suffix = pattern[:i], pattern[i + 1:end], pattern[end + 1:]
+                options: list[str] = []
+                for opt in _split_top_level(body):
+                    options.extend(expand_braces(opt))
+                rests = expand_braces(suffix)
+                if len(options) * len(rests) > MAX_BRACE_EXPANSIONS:
+                    raise ValueError(f"花括号展开后的模式超过 {MAX_BRACE_EXPANSIONS} 个，请简化 pattern")
+                return list(dict.fromkeys(prefix + o + r for o in options for r in rests))
+        i += 1
+    return [pattern]
+
+
+def _split_segments(pattern: str) -> list[str]:
+    """按 `/` 切分路径段，字符类里的 `/` 不切（这样的字符类匹配不到任何东西，但不能拆坏）。"""
+    segs: list[str] = []
+    start = 0
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "[":
+            k = _class_end(pattern, i)
+            if k != -1:
+                i = k + 1
+                continue
+        elif c == "/":
+            segs.append(pattern[start:i])
+            start = i + 1
+        i += 1
+    segs.append(pattern[start:])
+    return segs
+
+
+def _class_regex(body: str) -> str | None:
+    """把字符类内部（不含两侧方括号）翻译成正则；永远不匹配 `/`。范围写反等非法写法返回 None。"""
+    negate = body[:1] in ("!", "^")
+    if negate:
+        body = body[1:]
+    out: list[str] = []
+    for idx, ch in enumerate(body):
+        # 处在中间的 - 是范围符号，原样保留；其余字符一律转义，避免 \ ^ [ 等在正则里有特殊含义
+        out.append("-" if ch == "-" and 0 < idx < len(body) - 1 else re.escape(ch))
+    inner = "".join(out)
+    rx = f"[^/{inner}]" if negate else f"(?!/)[{inner}]"
+    try:
+        re.compile(rx)
+    except re.error:
+        return None
+    return rx
+
+
+def _segment_regex(seg: str) -> str:
+    """单个路径段（不含 `/`、不是单独的 `**`）翻译成正则：`*` `?` 不跨 `/`。"""
+    out: list[str] = []
+    i = 0
+    while i < len(seg):
+        c = seg[i]
+        if c == "*":
+            out.append("[^/]*")   # 段内的 `**`（如 a**b）就是两个 *，效果相同
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "[":
+            k = _class_end(seg, i)
+            rx = _class_regex(seg[i + 1:k]) if k != -1 else None
+            if rx is not None:
+                out.append(rx)
+                i = k + 1
+                continue
+            out.append(re.escape(c))  # 没有配对或写法非法：`[` 按字面量
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return "".join(out)
+
+
+def _single_pattern_regex(pattern: str) -> str:
+    """不含花括号的单个模式翻译成正则（用于 fullmatch）。"""
+    segs = _split_segments(pattern)
+    # 连续的 `**` 段等价于一个
+    collapsed: list[str] = []
+    for s in segs:
+        if s == "**" and collapsed and collapsed[-1] == "**":
+            continue
+        collapsed.append(s)
+    if collapsed == ["**"]:
+        return ".*"
+    out = ""
+    last = len(collapsed) - 1
+    for idx, s in enumerate(collapsed):
+        if s == "**":
+            if idx == 0:
+                out += "(?:.*/)?"          # 开头：零层或多层目录前缀
+            elif idx == last:
+                out += "/.*"               # 结尾：该目录下的所有内容
+            else:
+                out += "/(?:.*/)?"         # 中间：a/**/b 匹配 a/b、a/x/b、a/x/y/b
+        else:
+            if idx > 0 and collapsed[idx - 1] != "**":
+                out += "/"
+            out += _segment_regex(s)
+    return out
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    """把 pattern 编译成正则并缓存：glob 工具会对成千上万个路径调用同一个 pattern。"""
+    alts = [_single_pattern_regex(p) for p in expand_braces(pattern)]
+    return re.compile("(?s)" + "|".join(f"(?:{a})" for a in alts))
+
+
+def _strip_dot_slash(pattern: str) -> str:
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
+    return pattern
 
 
 def glob_match(pattern: str, path: str, *, match_basename: bool = False) -> bool:
@@ -195,8 +391,16 @@ def glob_match(pattern: str, path: str, *, match_basename: bool = False) -> bool
     match_basename：pattern 里不含 `/` 时只和文件名比较（grep 的 glob 过滤参数用这个，
     和 rg --glob 的行为一致）；glob 工具不开，`*.py` 只匹配 path 根下的文件。
     不能用 fnmatch（`*` 会跨过 `/`）或 Path.match（不支持递归的 `**`）。
+
+    细节：pattern 开头的 `./` 会去掉；反斜杠不是转义符（Windows 用户可能写反斜杠路径，
+    而 rg 在 Windows 上也不把它当转义），字面量的特殊字符用字符类表示，如 `[*]`、`[{]`；
+    字符类支持 `[abc]`、`[a-z]`、`[!abc]` / `[^abc]`，永远不匹配 `/`；没有配对的 `[` 按字面量。
+    花括号展开后超过 MAX_BRACE_EXPANSIONS 个模式时抛 ValueError。
     """
-    raise NotImplementedError
+    pattern = _strip_dot_slash(pattern)
+    if match_basename and "/" not in pattern:
+        path = path.rsplit("/", 1)[-1]
+    return _compile_glob(pattern).fullmatch(path) is not None
 
 
 # ======================================================================
