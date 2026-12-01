@@ -4,7 +4,6 @@ rg 相关的用例在找不到 rg 时跳过；CI 的 Ubuntu 任务装了 rg，Wi
 """
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -18,7 +17,6 @@ import pytest
 from mimir.tools import search
 from mimir.tools._common import ToolResult
 from mimir.tools.context import ToolContext
-from mimir.tools.filesystem import SKIP_DIRS
 from mimir.tools.search import (
     FILE_TYPES,
     GrepLine,
@@ -35,38 +33,6 @@ from mimir.tools.search import (
 RG = shutil.which("rg")
 needs_rg = pytest.mark.skipif(RG is None, reason="没有安装 ripgrep")
 BACKENDS = ["python", pytest.param("rg", marks=needs_rg)]
-
-
-# ---------- 并行开发期间的替身（合并 list_files / glob_match 后删掉） ----------
-
-def _walk_files(root, sub, *, rg_path=None, respect_gitignore=True, timeout=30):
-    out = []
-    for dirpath, dirnames, filenames in os.walk(sub):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-        out += [Path(dirpath, n).resolve() for n in filenames]
-    return sorted(out, key=lambda p: p.relative_to(root).as_posix())
-
-
-def _simple_glob_match(pattern, path, *, match_basename=False):
-    alts = [pattern]
-    m = re.search(r"\{([^{}]*)\}", pattern)
-    if m:
-        alts = [pattern[:m.start()] + a + pattern[m.end():] for a in m.group(1).split(",")]
-    target = path.rsplit("/", 1)[-1] if match_basename and "/" not in pattern else path
-    return any(fnmatch.fnmatchcase(target, a) for a in alts)
-
-
-@pytest.fixture(autouse=True)
-def _stub_unmerged(monkeypatch, tmp_path):
-    """list_files / glob_match 由其他任务并行实现；还没实现时换成简单的替身。合并后这个 fixture 自动失效，可以删掉。"""
-    try:
-        search.list_files(tmp_path, tmp_path, rg_path=None)
-    except NotImplementedError:
-        monkeypatch.setattr(search, "list_files", _walk_files)
-    try:
-        search.glob_match("*.py", "a.py", match_basename=True)
-    except NotImplementedError:
-        monkeypatch.setattr(search, "glob_match", _simple_glob_match)
 
 
 # ---------- 公共工具 ----------
@@ -499,3 +465,18 @@ def test_file_types_well_formed():
     assert 20 <= len(FILE_TYPES) <= 30
     for exts in FILE_TYPES.values():
         assert exts and all(e.startswith(".") for e in exts)
+
+
+# ---------- 合并后补充 ----------
+
+def test_glob_brace_explosion_is_expected_failure(grep, workspace):
+    (workspace / "a.py").write_text("x\n", encoding="utf-8")
+    out = grep.tool.invoke({"pattern": "x", "glob": "{a,b}" * 12})
+    assert isinstance(out, ToolResult) and out.is_error and "花括号" in out.text
+
+
+def test_glob_backslash_treated_as_slash(grep, workspace):
+    (workspace / "sub").mkdir()
+    (workspace / "sub" / "a.py").write_text("hit\n", encoding="utf-8")
+    (workspace / "b.py").write_text("hit\n", encoding="utf-8")
+    assert grep(pattern="hit", glob=r"sub\*.py").splitlines() == ["sub/a.py"]

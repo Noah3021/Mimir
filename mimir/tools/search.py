@@ -1129,6 +1129,13 @@ def build_search_tools(
             if key not in FILE_TYPES:
                 return fail(f"不支持的文件类型 {type}，可选：{_TYPE_NAMES}；其他类型请改用 glob 参数，如 *.ext")
             extensions = FILE_TYPES[key]
+        # 和 glob 工具一致：反斜杠当作 /；花括号展开过多属于可预期的失败，提前检查，两种后端都覆盖到
+        glob = glob.strip().replace("\\", "/")
+        if glob:
+            try:
+                expand_braces(glob)
+            except ValueError as e:
+                return fail(str(e))
         opts = GrepOptions(
             pattern=pattern,
             output_mode=output_mode,
@@ -1136,7 +1143,7 @@ def build_search_tools(
             multiline=bool(multiline),
             context=max(0, min(int(context), 10)),
             max_results=max(1, min(int(max_results), 1000)),
-            glob=glob.strip(),
+            glob=glob,
             extensions=extensions,
         )
         if target.is_file():
