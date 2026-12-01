@@ -7,6 +7,7 @@ from ..config import ToolsConfig
 from .basic import build_basic_tools
 from .context import ToolContext
 from .filesystem import build_filesystem_tools
+from .search import build_search_tools, find_ripgrep
 from .shell import build_shell_tools
 
 
@@ -14,9 +15,12 @@ def build_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTo
     # 不传 ctx 时（测试里常见）也新建一份共享给所有工具，保证 FileTracker 等检查照常生效
     if ctx is None:
         ctx = ToolContext()
+    # ripgrep 只查找一次：工具描述和后端选择在 AgentRuntime 的生命周期内都不变
+    ctx.rg_path = find_ripgrep(cfg.search_ripgrep)
     tools: list[BaseTool] = [
         *build_basic_tools(),
         *build_filesystem_tools(cfg, ctx),
+        *build_search_tools(cfg, ctx),
         *build_shell_tools(cfg),
     ]
     disabled = set(cfg.disabled)
