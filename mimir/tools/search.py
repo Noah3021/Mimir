@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import re
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -32,7 +34,7 @@ from langchain_core.tools import BaseTool
 
 from ..config import ToolsConfig
 from .context import ToolContext
-from .filesystem import PathOutsideWorkspace
+from .filesystem import SKIP_DIRS, PathOutsideWorkspace
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +136,38 @@ def rel_path(root: Path, p: Path) -> str:
 # 文件列表、gitignore 判断（任务 2、任务 7）
 # ======================================================================
 
+class _BackendFailed(Exception):
+    """文件列表后端运行失败（不是超时）：list_files 捕获后换下一个后端。"""
+
+
+def _run_listing(argv: list[str], cwd: Path, *, timeout: float,
+                 stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    """运行 rg / git 子进程。启动失败（程序不存在、没有权限）抛 _BackendFailed；超时抛 TimeoutExpired。"""
+    try:
+        return subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, timeout=timeout,
+                              stdin=None if stdin is not None else subprocess.DEVNULL)
+    except OSError as e:
+        raise _BackendFailed(f"{argv[0]} 无法运行：{e}") from e
+
+
+def _split_nul(data: bytes) -> list[str]:
+    """拆分 NUL 分隔的路径列表。
+
+    用 os.fsdecode 而不是 shell.py 的 _decode：rg 和 git 输出的是文件系统原始字节（Windows 上是
+    UTF-8，Linux 上可能是任意字节），fsdecode 在 Linux 上用 surrogateescape，非 UTF-8 的文件名也能
+    原样还原成可以打开的路径；_decode 会把整段输出按本地编码重新解码，中文路径可能变成乱码。
+    """
+    return [os.fsdecode(x) for x in data.split(b"\0") if x]
+
+
+def _sorted_unique(root: Path, paths: Iterable[Path]) -> list[Path]:
+    """去重并按相对 root 的 POSIX 路径排序。"""
+    seen: dict[str, Path] = {}
+    for p in paths:
+        seen.setdefault(rel_path(root, p), p)
+    return [seen[k] for k in sorted(seen)]
+
+
 def list_files(
     root: Path,
     sub: Path,
@@ -148,26 +182,72 @@ def list_files(
     为假时直接用 os.walk。三种后端都始终跳过 .git/，都包含以 . 开头的隐藏文件。
     返回值按 POSIX 相对路径排序，保证结果确定；调用方需要别的顺序（如按 mtime）时自己再排。
     后端子进程超过 timeout 秒时抛 subprocess.TimeoutExpired，由调用方决定怎么提示。
+
+    返回的路径是 sub 拼上后端给出的相对路径，不再逐个 resolve：成千上万个文件逐个 resolve
+    在 Windows 上很慢，而且会把指向工作目录外的符号链接解析到外面去。
+    已知的后端差异（都可以接受）：已被 git 跟踪、但又匹配 .gitignore 的文件，git 后端会列出、
+    rg 不会；rg 还认 .ignore / .rgignore，git 不认；os.walk 完全不认 .gitignore。
     """
-    raise NotImplementedError
+    if respect_gitignore:
+        if rg_path is not None:
+            try:
+                return _list_files_rg(rg_path, root, sub, timeout=timeout)
+            except _BackendFailed as e:
+                logger.warning("ripgrep 列文件失败，改用 git / 内置实现：%s", e)
+        files = _list_files_git(root, sub, timeout=timeout)
+        if files is not None:
+            return files
+    return _list_files_walk(root, sub)
 
 
 def _list_files_rg(rg_path: Path, root: Path, sub: Path, *, timeout: float) -> list[Path]:
-    """`rg --files --hidden --glob '!.git'`。"""
-    raise NotImplementedError
+    """`rg --files --hidden --glob '!.git'`。
+
+    --no-config：不读用户的 RIPGREP_CONFIG_PATH，避免个人配置改变结果；--null + --path-separator /：
+    路径里有空格、换行也能正确拆分，Windows 上也输出 /。
+    退出码 0 有文件、1 没有文件；2 是出错：有输出时（通常是个别目录没有权限）照常使用，
+    没有任何输出时视为后端失败。
+    """
+    argv = [str(rg_path), "--files", "--hidden", "--glob", "!.git", "--no-config", "--no-messages",
+            "--null", "--path-separator", "/"]
+    proc = _run_listing(argv, sub, timeout=timeout)
+    if proc.returncode not in (0, 1) and not proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise _BackendFailed(f"rg 退出码 {proc.returncode}：{err}")
+    return _sorted_unique(root, (sub / r for r in _split_nul(proc.stdout)))
 
 
 def _list_files_git(root: Path, sub: Path, *, timeout: float) -> list[Path] | None:
     """`git ls-files --cached --others --exclude-standard`；root 不是 git 仓库或没有 git 时返回 None。
 
     要过滤掉已删除但仍在索引里的文件（--cached 会列出它们）。
+    在 sub 目录下运行：ls-files 只列当前目录以下的文件，输出的路径也相对当前目录。
+    只保留磁盘上确实是文件的项，这一步同时去掉了已删除的文件、子模块（索引里是目录）
+    和未跟踪的嵌套仓库（--others 输出成以 / 结尾的目录）。冲突中的文件会按暂存区编号重复出现，要去重。
     """
-    raise NotImplementedError
+    argv = ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    try:
+        proc = _run_listing(argv, sub, timeout=timeout)
+    except _BackendFailed:
+        return None
+    if proc.returncode != 0:  # 128：不是 git 仓库（或 safe.directory 拒绝）等
+        return None
+    files = (sub / r for r in _split_nul(proc.stdout) if not r.endswith("/"))
+    return _sorted_unique(root, (f for f in files if f.is_file()))
 
 
 def _list_files_walk(root: Path, sub: Path) -> list[Path]:
-    """os.walk + SKIP_DIRS。不认 .gitignore。"""
-    raise NotImplementedError
+    """os.walk + SKIP_DIRS。不认 .gitignore。
+
+    SKIP_DIRS 只裁剪 sub 下面的子目录：调用方明确要求在 node_modules 里找时照常列出。
+    读不了的目录（没有权限）静默跳过，和 rg 的 --no-messages 一致。
+    """
+    out: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(sub):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        base = Path(dirpath)
+        out.extend(base / name for name in filenames)
+    return _sorted_unique(root, out)
 
 
 def ignored_dirs(root: Path, dirs: Iterable[Path]) -> set[Path]:
@@ -176,8 +256,25 @@ def ignored_dirs(root: Path, dirs: Iterable[Path]) -> set[Path]:
     root 是 git 仓库时，把 dirs 一次性交给 `git check-ignore --stdin` 判断；不是 git 仓库、
     或者 git 不可用时返回空集合（不做标注）。不能用“目录下没有文件出现在文件列表里”来推断，
     那样会把空目录误标成已忽略（需求文档第 4.8 节）。
+
+    check-ignore 会对路径做 lstat，所以只对目录生效的规则（`build/`）不用在路径后面加 `/`；
+    目录里有已被跟踪的文件时它不算“被忽略”，会正常展开，这正是想要的。
+    不在 root 下的目录（只读放行目录）和 .git 本身不参与判断。超时、出错都按“不标注”处理。
     """
-    raise NotImplementedError
+    by_rel: dict[str, Path] = {}
+    for d in dirs:
+        if d.is_relative_to(root) and d != root and d.name != ".git":
+            by_rel[d.relative_to(root).as_posix()] = d
+    if not by_rel:
+        return set()
+    data = b"".join(os.fsencode(r) + b"\0" for r in by_rel)
+    try:
+        proc = _run_listing(["git", "check-ignore", "--stdin", "-z"], root, timeout=SEARCH_TIMEOUT, stdin=data)
+    except (_BackendFailed, subprocess.TimeoutExpired):
+        return set()
+    if proc.returncode != 0:  # 1：都没被忽略；128：不是 git 仓库或出错
+        return set()
+    return {by_rel[r] for r in _split_nul(proc.stdout) if r in by_rel}
 
 
 # ======================================================================
