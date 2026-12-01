@@ -30,9 +30,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from langchain_core.tools import BaseTool
+from typing import Annotated
+
+from langchain_core.tools import BaseTool, tool
+from pydantic import Field
 
 from ..config import ToolsConfig
+from ._common import fail, set_meta, truncate_output
 from .context import ToolContext
 from .filesystem import SKIP_DIRS, PathOutsideWorkspace
 
@@ -594,8 +598,61 @@ def build_search_tools(
 
     extra_read_dirs 的含义与 build_filesystem_tools 相同（阶段 3 传入 tools.shell.output_dir）。
     """
-    tools: list[BaseTool] = []
-    # 任务 5 / 6 在这里加 grep，任务 4 加 glob。每个工具都要：
+    tools: list[BaseTool] = [_build_glob_tool(cfg, ctx, extra_read_dirs)]
+    # 任务 5 / 6 在这里加 grep。每个工具都要：
     #   - 用 filesystem._expected_failures_as_result 包一层 func（PathOutsideWorkspace 转成“错误：”）；
     #   - set_meta(tool, read_only=True)。
     return tools
+
+
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:  # 列出之后被删掉了：排到最后
+        return 0.0
+
+
+def _build_glob_tool(cfg: ToolsConfig, ctx: ToolContext | None, extra_read_dirs: Iterable[Path]) -> BaseTool:
+    """glob 工具（需求文档第 4.5 节）：list_files → glob_match 过滤 → 按 mtime 从新到旧。"""
+    # 在函数内导入：filesystem.py 的 list_directory 在函数内导入本模块，两边都放顶层会循环导入
+    from .filesystem import _expected_failures_as_result
+
+    root = cfg.workspace.resolve()
+    limit = cfg.max_output_chars
+    read_dirs = [Path(d).expanduser().resolve() for d in extra_read_dirs]
+    rg_path = ctx.rg_path if ctx is not None else None
+
+    @tool
+    def glob(
+        pattern: Annotated[str, Field(description="glob 模式，相对 path 匹配，如 **/*.py、mimir/**/test_*.py、*.{yaml,yml}；*.py 只匹配 path 这一层，递归请用 **/*.py")],  # noqa: E501
+        path: Annotated[str, Field(description="在哪个目录下查找（相对工作目录），默认为工作目录本身")] = ".",
+        max_results: Annotated[int, Field(description="最多返回多少个结果")] = DEFAULT_MAX_RESULTS,
+    ) -> str:
+        """按文件名模式查找文件，结果按修改时间从新到旧排列，每行一个相对路径。遵守 .gitignore，跳过 .git/。按内容搜索请用 grep。"""  # noqa: E501
+        # Windows 上模型可能写反斜杠路径；glob 里反斜杠不是转义符（见 glob_match），统一换成 /
+        pat = pattern.strip().replace("\\", "/")
+        if not pat:
+            return fail("pattern 不能为空，例如 **/*.py")
+        sub = resolve_read_path(root, path, read_dirs)
+        if not sub.is_dir():
+            return fail(f"{path} 不是目录或不存在；查找某个文件请用 read_file，或把 path 设为它所在的目录")
+        max_n = max(1, int(max_results))
+        try:
+            files = list_files(root, sub, rg_path=rg_path)
+        except subprocess.TimeoutExpired:
+            return fail(f"列出 {rel_path(root, sub)} 下的文件超时（{SEARCH_TIMEOUT} 秒），请缩小 path")
+        try:
+            matched = [f for f in files if glob_match(pat, f.relative_to(sub).as_posix())]
+        except ValueError as e:  # 花括号展开后模式过多
+            return fail(str(e))
+        if not matched:
+            return f"在 {rel_path(root, sub)} 下没有找到匹配 {pat} 的文件"
+        keyed = sorted(((_mtime(f), rel_path(root, f)) for f in matched), key=lambda x: (-x[0], x[1]))
+        lines = [r for _, r in keyed[:max_n]]
+        if len(keyed) > max_n:
+            lines.append(f"…（共 {len(keyed)} 个结果，只显示最近修改的 {max_n} 个，请缩小 pattern 或 path）")
+        return truncate_output("\n".join(lines), limit, keep="head")
+
+    glob.func = _expected_failures_as_result(glob.func)
+    set_meta(glob, read_only=True)
+    return glob
