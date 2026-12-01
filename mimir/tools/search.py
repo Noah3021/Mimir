@@ -234,7 +234,10 @@ class GrepOptions:
     multiline: bool = False
     context: int = 0
     max_results: int = DEFAULT_MAX_RESULTS
-    globs: list[str] = field(default_factory=list)   # 文件名过滤，已合并 glob 参数和 type 映射出的扩展名
+    # 文件过滤：glob 和 extensions 要同时满足（AND）。注意 rg 的多个 --glob 之间是 OR，
+    # 不能把两者都转成 --glob 传给 rg；extensions 可以用 --type-add / --type 传。
+    glob: str = ""                      # grep 的 glob 参数，按 glob_match(..., match_basename=True) 的语义
+    extensions: tuple[str, ...] = ()    # type 参数映射出的扩展名（含点，如 ".py"）；空表示不按类型过滤
 
 
 @dataclass
@@ -244,8 +247,11 @@ class GrepOutcome:
     error: str | None = None   # 可预期的失败（如正则语法错误），已是给模型看的文字，不含“错误：”前缀
 
 
-def grep_python(files: list[Path], opts: GrepOptions, *, timeout: float = SEARCH_TIMEOUT) -> GrepOutcome:
-    """Python 后端：在给定的文件列表里搜索（文件列表由调用方用 list_files 获取并按 opts.globs 过滤）。
+def grep_python(root: Path, files: list[Path], opts: GrepOptions, *,
+                timeout: float = SEARCH_TIMEOUT) -> GrepOutcome:
+    """Python 后端：在 files（调用方用 list_files 获取的绝对路径）里搜索。
+
+    按 opts.glob（相对 root 的路径用 glob_match 判断）和 opts.extensions 过滤文件，两个条件同时满足。
 
     跳过二进制文件和超过 MAX_FILE_BYTES 的文件；正则用 re.compile 编译，失败时返回 error。
     """
