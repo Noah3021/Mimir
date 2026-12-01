@@ -498,30 +498,31 @@ class AgentCLI:
 
     # ---------- 危险操作确认 ----------
     def _format_args(self, tool: str, args: dict):
+        meta = next((t.metadata for t in self.rt.tools if t.name == tool), None) or {}
+        preview = meta.get("preview")
+        if preview is not None:
+            try:
+                text = preview(args)
+            except Exception as e:
+                text = f"预览生成失败：{type(e).__name__}: {e}"
+            title_suffix = ""
+            if tool in ("write_file", "edit_file", "multi_edit") and args.get("path"):
+                title_suffix = f"：{args['path']}"
+            lines = (text or "").splitlines()
+            # 只有 unified diff 格式的预览（_unified_diff 生成，以 "--- "/"+++ " 文件头开头）才按
+            # 行首的 -/+ 做红绿着色；write_file 对新建文件/追加展示的是原始内容而不是 diff，内容
+            # 本身以 - 或 + 开头时（如 YAML 列表、Markdown 列表）不应被误判为删除/新增行。
+            is_diff = len(lines) >= 2 and lines[0].startswith("--- ") and lines[1].startswith("+++ ")
+            diff = Text()
+            for line in clip_lines(text or "", 80).splitlines():
+                style = None
+                if is_diff:
+                    style = "red" if line.startswith("-") and not line.startswith("---") else \
+                            "green" if line.startswith("+") and not line.startswith("+++") else None
+                diff.append(line + "\n", style=style)
+            return Group(Text(f"{tool}{title_suffix}", style="bold"), diff) if lines else Text("（无内容）")
         if tool == "run_shell":
             return Group(Text("命令：", style="bold"), Syntax(str(args.get("command", "")), "bash", word_wrap=True))
-        if tool == "write_file":
-            path = str(args.get("path", ""))
-            mode = "追加到" if args.get("append") else "写入（覆盖）"
-            content = clip_lines(str(args.get("content", "")))
-            try:
-                lexer = Syntax.guess_lexer(path, content)
-            except Exception:
-                lexer = "text"
-            return Group(
-                Text(f"{mode}：{path}", style="bold"),
-                Syntax(content, lexer, line_numbers=True, word_wrap=True),
-            )
-        if tool == "edit_file":
-            old = clip_lines(str(args.get("old_text", "")), 20)
-            new = clip_lines(str(args.get("new_text", "")), 20)
-            diff = Text()
-            for line in old.splitlines():
-                diff.append(f"- {line}\n", style="red")
-            for line in new.splitlines():
-                diff.append(f"+ {line}\n", style="green")
-            title = f"修改：{args.get('path', '')}" + ("（全部替换）" if args.get("replace_all") else "")
-            return Group(Text(title, style="bold"), diff)
         return Text(clip_lines(json.dumps(args, ensure_ascii=False, indent=2, default=str)))
 
     def approval_panel(self, value: dict) -> Panel:
@@ -619,7 +620,7 @@ class AgentCLI:
         s = self._resolve_session(arg)
         if s is None:
             return
-        self.rt.thread_id = s.thread_id
+        self.rt.resume_session(s.thread_id)
         self.console.print(f"[green]已恢复会话[/] {s.thread_id}：{escape(s.title)}")
         self.show_history(limit=10)
 
@@ -752,13 +753,15 @@ class AgentCLI:
     def cmd_tools(self, _: str) -> None:
         table = Table(title="可用工具", title_justify="left")
         table.add_column("名称", style="cyan")
+        table.add_column("只读")
         table.add_column("需确认")
         table.add_column("说明")
         for t in self.rt.tools:
             need = "是" if t.name in self.rt.approval.required else ""
             if t.name in self.rt.approval.session_allowed:
                 need = "已始终允许"
-            table.add_row(t.name, need, (t.description or "").strip().splitlines()[0])
+            read_only = "是" if (t.metadata or {}).get("read_only") else ""
+            table.add_row(t.name, read_only, need, (t.description or "").strip().splitlines()[0])
         self.console.print(table)
         if not self.rt.approval.enabled:
             self.console.print("[yellow]注意：危险操作确认已关闭[/]")
@@ -944,7 +947,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.resume or args.cont:
             sessions = runtime.store.find(args.resume) if args.resume else runtime.store.list(1)
             if len(sessions) == 1:
-                runtime.thread_id = sessions[0].thread_id
+                runtime.resume_session(sessions[0].thread_id)
             else:
                 console.print("[yellow]未找到唯一匹配的会话，已开始新会话[/]")
         if args.prompt:

@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from langchain_core.tools import BaseTool, tool
 from pydantic import Field
 
+from ._common import set_meta
+
 _WEEKDAYS = "一二三四五六日"
 
 _BIN_OPS = {
@@ -92,4 +94,6 @@ def build_basic_tools() -> list[BaseTool]:
             result = int(result)
         return f"{expression} = {result}"
 
+    set_meta(get_current_time, read_only=True)
+    set_meta(calculator, read_only=True)
     return [get_current_time, calculator]

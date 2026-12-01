@@ -91,6 +91,21 @@ def test_help_lists_commands(app, cmd):
         assert c in text
 
 
+def test_tools_command_shows_read_only_column(app):
+    """需求文档 1.6 节：/tools 表格加“只读”列（read_file 只读，write_file 不是）。"""
+    app.handle_command("/tools")
+    text = out(app)
+    assert "只读" in text
+    lines = text.splitlines()
+    read_line = next(line for line in lines if "read_file" in line)
+    write_line = next(line for line in lines if "write_file" in line)
+    cols_read = [c.strip() for c in read_line.split("│")]
+    cols_write = [c.strip() for c in write_line.split("│")]
+    assert "是" in cols_read
+    # write_file 所在行的“只读”列不应为“是”（写工具不是只读）
+    assert cols_write[2] != "是" if len(cols_write) > 2 else True
+
+
 @pytest.mark.parametrize("cmd", ["/tools", "/config", "/usage", "/model", "/think", "/sessions", "/history"])
 def test_info_commands_do_not_fail(app, cmd):
     app.handle_command(cmd)
@@ -248,3 +263,91 @@ def test_module_entrypoint(flag):
 
 def test_cli_module_imports():
     assert callable(cli_mod.main)
+
+
+# ---------------- 阶段 1：FileTracker 随会话切换清空、审批预览 ----------------
+def _read_into_tracker(app, workspace):
+    (workspace / "a.txt").write_text("v1\n", encoding="utf-8")
+    read = next(t for t in app.rt.tools if t.name == "read_file")
+    read.invoke({"path": "a.txt"})
+    assert app.rt.tool_ctx.files.is_tracked((workspace / "a.txt").resolve())
+
+
+def test_new_session_clears_file_tracker(app, workspace):
+    _read_into_tracker(app, workspace)
+    app.handle_command("/new")
+    assert not app.rt.tool_ctx.files.is_tracked((workspace / "a.txt").resolve())
+
+
+def test_resume_clears_file_tracker(app, workspace):
+    app.run_turn("第一个会话")
+    first = app.rt.thread_id
+    app.handle_command("/new")
+    _read_into_tracker(app, workspace)
+    app.handle_command(f"/resume {first}")
+    assert app.rt.thread_id == first
+    assert not app.rt.tool_ctx.files.is_tracked((workspace / "a.txt").resolve())
+
+
+def test_model_switch_keeps_file_tracker(app, workspace):
+    """/model 切换不清空登记（需求文档第 3.4 节）。"""
+    _read_into_tracker(app, workspace)
+    app.handle_command("/model m2")
+    assert app.rt.tool_ctx.files.is_tracked((workspace / "a.txt").resolve())
+
+
+def test_continue_flag_resumes_via_resume_session(config_file, workspace, monkeypatch, capsys):
+    """--continue 必须走 AgentRuntime.resume_session，而不是直接给 thread_id 赋值。"""
+    assert main(["-c", str(config_file), "-w", str(workspace), "-p", "第一轮"]) == 0
+    seen = []
+    real = AgentRuntime.resume_session
+    monkeypatch.setattr(AgentRuntime, "resume_session", lambda self, tid: (seen.append(tid), real(self, tid)))
+    assert main(["-c", str(config_file), "-w", str(workspace), "--continue", "-p", "第二轮"]) == 0
+    assert len(seen) == 1
+
+
+def _render(app, renderable) -> str:
+    app.console.print(renderable)
+    return out(app)
+
+
+def test_approval_panel_shows_edit_diff(app, workspace):
+    (workspace / "e.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    next(t for t in app.rt.tools if t.name == "read_file").invoke({"path": "e.py"})
+    text = _render(app, app.approval_panel(
+        {"tool": "edit_file", "args": {"path": "e.py", "old_text": "y = 2", "new_text": "y = 3"}}))
+    assert "edit_file：e.py" in text
+    assert "-y = 2" in text and "+y = 3" in text and "@@" in text
+
+
+def test_approval_panel_shows_expected_failure(app, workspace):
+    """预览算出来会失败时，审批框提示“预计会失败”，用户仍可放行。"""
+    (workspace / "e.py").write_text("x = 1\n", encoding="utf-8")
+    text = _render(app, app.approval_panel(
+        {"tool": "edit_file", "args": {"path": "e.py", "old_text": "x = 1", "new_text": "x = 2"}}))
+    assert "预计会失败" in text and "请先用 read_file 读取" in text
+
+
+def test_approval_panel_preview_exception_is_reported(app, monkeypatch):
+    t = next(t for t in app.rt.tools if t.name == "write_file")
+
+    def broken(args):
+        raise RuntimeError("预览坏了")
+
+    monkeypatch.setitem(t.metadata, "preview", broken)
+    text = _render(app, app.approval_panel({"tool": "write_file", "args": {"path": "a.txt", "content": "x"}}))
+    assert "预览生成失败：RuntimeError: 预览坏了" in text
+
+
+def test_approval_panel_new_file_content_not_colored_as_diff(app):
+    """新建文件时展示的是原始内容，以 - 开头的行（YAML 列表）不能按 diff 着色。"""
+    panel = app.approval_panel({"tool": "write_file", "args": {"path": "n.yaml", "content": "- a\n- b\n"}})
+    group = panel.renderable
+    body = group.renderables[1]
+    assert "新建 n.yaml（2 行）" in body.plain and "- a" in body.plain
+    assert all(span.style != "red" for span in body.spans)
+
+
+def test_approval_panel_run_shell_unchanged(app):
+    text = _render(app, app.approval_panel({"tool": "run_shell", "args": {"command": "echo hi"}}))
+    assert "命令：" in text and "echo hi" in text

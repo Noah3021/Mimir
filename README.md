@@ -133,7 +133,7 @@ models:
   - `agent.context`：上下文窗口管理，见下文“上下文管理”。
   - `agent.project`：项目说明文件和 git 状态，见下文“项目说明（MIMIR.md）”。
 - `models`：任意多个模型，`provider` 可选 `openai`（含 Gemini 及其他 OpenAI 兼容接口）/ `deepseek` / `anthropic`；值可用 `${ENV}` / `${ENV:默认值}` 引用环境变量；`context_window` 可单独设置窗口大小；额外字段（如 `use_responses_api`、`extra_body`）原样传给对应的模型类。
-- `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、Shell 超时与黑名单。
+- `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、Shell 超时与黑名单。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
 - `memory`：SQLite 数据库路径；`transcripts` 明文对话记录的开关与目录。
 - `cli` / `logging`：流式输出、显示工具调用/推理过程、输入历史、日志文件。
 
@@ -168,13 +168,16 @@ API Key 依次从当前目录的 `.env`、`~/.mimir/.env` 读取，系统环境�
 | `get_current_time` | 当前时间（可指定时区） | |
 | `calculator` | 安全的数学表达式计算 | |
 | `list_directory` | 列目录 | |
-| `read_file` | 读文件（带行号、分段） | |
+| `read_file` | 读文件（带行号、分段；长行截断，截断时提示下一段的起始行） | |
 | `search_files` | 按文件名/内容搜索 | |
-| `write_file` | 写文件 | ✓ |
-| `edit_file` | 精确替换文本 | ✓ |
+| `write_file` | 新建、覆盖或追加（保留原文件的编码和换行风格） | ✓ |
+| `edit_file` | 精确替换一处文本 | ✓ |
+| `multi_edit` | 同一文件按顺序替换多处，任一处失败则整体不写 | ✓ |
 | `run_shell` | 执行命令 | ✓ |
 
-文件工具只能访问工作目录内的路径。确认时可输入 `y` 允许、`n` 拒绝、`a` 本次运行始终允许，或直接输入意见（拒绝并反馈给助手）。
+文件工具只能访问工作目录内的路径。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
+
+确认写文件时，确认框里显示的是改动的 diff（新建文件显示前 40 行）；如果预计会失败（比如原文对不上），会直接提示原因。确认时可输入 `y` 允许、`n` 拒绝、`a` 本次运行始终允许，或直接输入意见（拒绝并反馈给助手）。`/tools` 列出所有工具、是否只读、是否需要确认。
 
 ## 从源码运行（开发）
 
@@ -221,12 +224,12 @@ Mimir/
     ├── agent.py             # 运行时组装
     ├── cli.py               # 富文本 CLI（逐行输出）与命令入口
     ├── tui.py               # 输入框固定在底部的交互界面
-    └── tools/               # 工具（basic / filesystem / shell）
+    └── tools/               # 工具（basic / filesystem / shell）；_common 结果类型与截断，context 运行时上下文，file_tracker 读取登记
 ```
 
 ## 扩展
 
-- **新增工具**：在 `mimir/tools/` 下用 `@tool` 编写，并在 `tools/__init__.py` 的 `build_tools` 中注册。
+- **新增工具**：在 `mimir/tools/` 下用 `@tool` 编写，用 `set_meta` 标注是否只读（写文件的工具还可以提供审批预览函数），并在 `tools/__init__.py` 的 `build_tools` 中注册。可预期的失败用 `fail("…")` 返回，不要抛异常。
 - **新增模型**：运行 `mimir init`，或在 `~/.mimir/config.yaml` 的 `models` 下加一项，无需改代码。
 
 ## 许可证

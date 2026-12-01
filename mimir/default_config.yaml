@@ -77,8 +77,12 @@ tools:
   require_approval:            # 执行前需要你确认的工具
     - write_file
     - edit_file
+    - multi_edit
     - run_shell
   max_output_chars: 8000       # 单次工具输出的最大字符数
+  read:
+    max_lines: 500             # read_file 默认读取行数
+    max_line_chars: 2000       # 单行超过该字符数时截断
   shell:
     enabled: true
     executable: null           # null = 系统默认 shell（Windows 为 cmd.exe）；也可填 bash / pwsh 的路径

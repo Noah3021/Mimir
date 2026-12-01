@@ -84,9 +84,12 @@ def test_unknown_tool(make_graph):
 
 
 def test_tool_output_truncated(make_graph):
+    """与 _common.truncate_output 统一后的截断：真正守住上限，不会二次截断（第 3.2 节）。"""
     model = ScriptedChatModel(script=[tool_call("big", {}, "c1"), "好"])
-    out = ask(make_graph(model, tools=[big], max_tool_output_chars=20))
-    assert out["messages"][2].content == "x" * 20 + "\n...（已截断）"
+    out = ask(make_graph(model, tools=[big], max_tool_output_chars=50))
+    content = out["messages"][2].content
+    assert len(content) <= 50
+    assert "已截断，共 100 字符" in content
 
 
 def test_non_string_output_serialized(make_graph):
@@ -112,3 +115,24 @@ def test_history_persists_across_turns(make_graph):
     model.script.append("三")
     other = ask(graph, "别的会话", thread="t2")
     assert [m.content for m in other["messages"]] == ["别的会话", "三"]
+
+
+def test_tool_result_is_error_sets_status_error(make_graph):
+    """工具返回 ToolResult(is_error=True)（可预期的失败）时 ToolMessage.status 为 error，文字原样传回。"""
+    from mimir.tools._common import ToolResult, fail
+
+    @tool
+    def expected_fail() -> str:
+        """可预期的失败。"""
+        return fail("文件不存在：x.txt")
+
+    @tool
+    def ok_result() -> str:
+        """成功的 ToolResult。"""
+        return ToolResult("好的")
+
+    model = ScriptedChatModel(script=[tool_calls(("expected_fail", {}, "c1"), ("ok_result", {}, "c2")), "完成"])
+    out = ask(make_graph(model, tools=[expected_fail, ok_result]))
+    r = {m.tool_call_id: m for m in out["messages"] if isinstance(m, ToolMessage)}
+    assert r["c1"].status == "error" and r["c1"].content == "错误：文件不存在：x.txt"
+    assert r["c2"].status == "success" and r["c2"].content == "好的"

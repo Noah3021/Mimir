@@ -1,6 +1,7 @@
 """配置加载：YAML 配置文件 + .env 环境变量插值。"""
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Callable
@@ -10,6 +11,8 @@ from typing import Any
 
 import yaml
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # 默认配置随包发布（不含模型和密钥）；用户配置在 MIMIR_HOME（默认 ~/.mimir）下，启动时覆盖在默认配置上
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -135,6 +138,8 @@ class ToolsConfig:
     disabled: list[str] = field(default_factory=list)
     require_approval: list[str] = field(default_factory=list)
     max_output_chars: int = 8000
+    read_max_lines: int = 500
+    read_max_line_chars: int = 2000
     shell_enabled: bool = True
     shell_executable: str | None = None
     shell_timeout: int = 60
@@ -355,11 +360,20 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
     ws = ws.resolve()
     if not ws.is_dir():
         raise ConfigError(f"工作目录不存在：{ws}")
+    rd = t.get("read") or {}
+    require_approval = [str(x) for x in (t.get("require_approval") or [])]
+    if "edit_file" in require_approval and "multi_edit" not in require_approval:
+        # 已有用户的 require_approval 显式覆盖了默认值，因而不包含新工具：自动把 multi_edit
+        # 视为需要确认（它和 edit_file 的风险等级一致），并提示一声。
+        require_approval.append("multi_edit")
+        logger.info("tools.require_approval 中有 edit_file 但没有 multi_edit，已自动补上 multi_edit")
     tools = ToolsConfig(
         workspace=ws,
         disabled=[str(x) for x in (t.get("disabled") or [])],
-        require_approval=[str(x) for x in (t.get("require_approval") or [])],
+        require_approval=require_approval,
         max_output_chars=_to_number(t.get("max_output_chars"), int, 8000, "tools.max_output_chars"),
+        read_max_lines=max(1, _to_number(rd.get("max_lines"), int, 500, "tools.read.max_lines")),
+        read_max_line_chars=max(100, _to_number(rd.get("max_line_chars"), int, 2000, "tools.read.max_line_chars")),
         shell_enabled=bool(sh.get("enabled", True)),
         shell_executable=(str(sh["executable"]) if sh.get("executable") else None),
         shell_timeout=_to_number(sh.get("timeout"), int, 60, "tools.shell.timeout"),
