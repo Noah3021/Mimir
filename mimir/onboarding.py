@@ -6,10 +6,13 @@ API Key 写在同目录的 .env 里，配置中用 ${MIMIR_<名称>_API_KEY} 引
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -394,6 +397,88 @@ def run_import(console: Console, src: Path) -> int:
 
 # ---------------- 环境检查 ----------------
 
+_RG_SOURCE_LABELS = {"bundled": "自带", "path": "PATH", "custom": "指定路径"}
+# doctor 实际搜索一次用的探针：文件名和内容都固定，搜到这个文件才算 rg 能用
+_RG_PROBE_NAME = "mimir-doctor-probe.txt"
+_RG_PROBE_TEXT = "mimir doctor ripgrep probe"
+
+
+def _rg_install_hint() -> str:
+    if sys.platform == "win32":
+        return "winget install BurntSushi.ripgrep.MSVC"
+    if sys.platform == "darwin":
+        return "brew install ripgrep"
+    return "sudo apt install ripgrep 或用系统的包管理器安装"
+
+
+def _rg_probe(rg: Path) -> str:
+    """运行 rg --version 并在临时目录里实际搜索一次。成功时返回版本行，失败时抛 RuntimeError。
+
+    直接调用 rg，不经过 grep 工具：doctor 要检查的是这个可执行文件本身能不能用。
+    """
+    try:
+        ver = subprocess.run([str(rg), "--version"], capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"无法运行：{e}") from e
+    out = ver.stdout.decode("utf-8", errors="replace").strip()
+    if ver.returncode != 0 or not out:
+        raise RuntimeError(f"rg --version 失败（退出码 {ver.returncode}）")
+    version = out.splitlines()[0].strip()
+    with tempfile.TemporaryDirectory(prefix="mimir-doctor-") as d:
+        (Path(d) / _RG_PROBE_NAME).write_text(f"hello\n{_RG_PROBE_TEXT}\n", encoding="utf-8")
+        # --no-config：不受用户 RIPGREP_CONFIG_PATH 影响；--no-ignore：临时目录可能恰好在某个 git 仓库下面。
+        # 必须显式给出搜索路径，否则 stdin 不是终端时 rg 会去搜 stdin。
+        try:
+            res = subprocess.run(
+                [str(rg), "--no-config", "--no-ignore", "--fixed-strings", "--files-with-matches",
+                 _RG_PROBE_TEXT, d],
+                capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f"搜索测试无法运行：{e}") from e
+    if res.returncode != 0 or _RG_PROBE_NAME not in res.stdout.decode("utf-8", errors="replace"):
+        raise RuntimeError(f"搜索测试没有得到预期结果（退出码 {res.returncode}）")
+    return version
+
+
+def check_ripgrep(setting: str | None) -> tuple[str, str, int]:
+    """doctor 的 ripgrep 检查项，返回 (状态符号, 说明, 计入的问题数)。
+
+    - 找到 rg：显示来源（自带 / PATH / 指定路径）、版本，并实际搜索一次；运行失败算一个问题。
+    - 没找到：只是提示，不算问题，grep / glob 会用内置实现。配置了路径但不存在时算一个问题（配置写错了）。
+    """
+    from .tools.search import locate_ripgrep  # 延迟导入：search 依赖 langchain_core，doctor 其余部分用不到
+
+    s = (setting or "auto").strip()
+    key = s.lower()
+    # 指定路径不存在时 locate_ripgrep 会打一条警告日志；doctor 没有配置日志，这条警告会以裸文字
+    # 打到 stderr，和下面的检查结果重复，所以这里临时关掉
+    search_logger = logging.getLogger("mimir.tools.search")
+    prev = search_logger.disabled
+    search_logger.disabled = True
+    try:
+        rg, source = locate_ripgrep(s)
+    finally:
+        search_logger.disabled = prev
+
+    if rg is None:
+        if key == "off":
+            return "·", "已关闭（tools.search.ripgrep: off），grep 使用内置实现", 0
+        if key not in ("", "auto"):
+            return "✗", f"tools.search.ripgrep 指定的 {s} 不存在，grep 会退回较慢的内置实现", 1
+        if getattr(sys, "frozen", False):
+            return "!", "exe 自带的 ripgrep 不可用，PATH 里也没有，grep 会使用较慢的内置实现", 0
+        return "!", f"未找到，grep 会使用较慢的内置实现，建议安装 ripgrep（{_rg_install_hint()}）", 0
+
+    label = _RG_SOURCE_LABELS.get(source or "", "")
+    try:
+        version = _rg_probe(rg)
+    except RuntimeError as e:
+        return "✗", f"{label} · {rg}：{e}", 1
+    # 关键字（来源、“搜索测试通过”）放在路径前面：输出折行时不容易被路径挤断，release 验证步骤按它们匹配
+    return "✓", f"{label} · {version} · 搜索测试通过 · {rg}", 0
+
+
 def run_doctor(console: Console, config_path: str | None = None, *, offline: bool = False,
                tester: Tester = ping_model) -> int:
     """检查 Python 版本、配置、各模型能否使用、可选工具。有可用模型时返回 0。"""
@@ -455,9 +540,11 @@ def run_doctor(console: Console, config_path: str | None = None, *, offline: boo
             problems += 1
         line("·", "数据目录", str(settings.memory.db_path.parent))
 
-    for tool, why in (("git", "注入 git 状态"), ("rg", "以后的代码搜索")):
-        found = shutil.which(tool)
-        line("✓" if found else "!", tool, found or f"未安装（可选，用于{why}）")
+    found = shutil.which("git")
+    line("✓" if found else "!", "git", found or "未安装（可选，用于注入 git 状态）")
+    status, detail, is_problem = check_ripgrep(settings.tools.search_ripgrep if settings is not None else "auto")
+    line(status, "ripgrep", detail)
+    problems += is_problem
 
     console.print("[green]没有发现问题[/]" if not problems else f"[red]发现 {problems} 个问题，按上面的提示处理[/]")
     return 0 if not problems else 1

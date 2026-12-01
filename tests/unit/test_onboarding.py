@@ -5,14 +5,29 @@ conftest 已把 MIMIR_HOME 指向临时目录（fixture: mimir_home），不会�
 from __future__ import annotations
 
 import io
+import logging
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import yaml
 from rich.console import Console
 
-from mimir.cli import main
+from mimir import onboarding
+from mimir.cli import bundled_ripgrep_version, main, version_text
 from mimir.config import SetupRequired, deep_merge, load_settings
-from mimir.onboarding import Prompter, _sanitize_name, deep_diff, import_legacy, run_doctor, run_init, write_env
+from mimir.onboarding import (
+    Prompter,
+    _sanitize_name,
+    check_ripgrep,
+    deep_diff,
+    import_legacy,
+    run_doctor,
+    run_init,
+    write_env,
+)
 from mimir.providers import env_key
 from mimir.select import ModelRow
 
@@ -391,3 +406,180 @@ def test_main_without_config_non_interactive(mimir_home, capsys):
 def test_main_dispatches_doctor_subcommand(mimir_home, capsys):
     assert main(["doctor", "--offline"]) == 1
     assert "环境检查" in capsys.readouterr().out
+
+
+# ---------------- mimir doctor：ripgrep 检查项（需求文档第 4.6、4.9 节） ----------------
+def _fake_locate(monkeypatch, result):
+    calls = []
+
+    def locate(setting):
+        calls.append(setting)
+        return result
+
+    monkeypatch.setattr("mimir.tools.search.locate_ripgrep", locate)
+    return calls
+
+
+def _fake_rg_run(monkeypatch, *, version_rc=0, search_rc=0, search_hit=True, raise_exc=None):
+    """模拟 rg 子进程：第一次是 --version，第二次是实际搜索。离线、不依赖本机有没有 rg。"""
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        if raise_exc is not None:
+            raise raise_exc
+        if "--version" in argv:
+            return subprocess.CompletedProcess(argv, version_rc, b"ripgrep 15.2.0 (rev e89fff89ac)\n+PCRE2\n", b"")
+        out = f"{argv[-1]}/{onboarding._RG_PROBE_NAME}\n".encode() if search_hit else b""
+        return subprocess.CompletedProcess(argv, search_rc, out, b"")
+
+    monkeypatch.setattr(onboarding.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize("source, label", [("bundled", "自带"), ("path", "PATH"), ("custom", "指定路径")])
+def test_check_ripgrep_found(monkeypatch, source, label):
+    _fake_locate(monkeypatch, (Path("/x/rg.exe"), source))
+    calls = _fake_rg_run(monkeypatch)
+    status, detail, problems = check_ripgrep("auto")
+    assert status == "✓" and problems == 0
+    assert detail.startswith(f"{label} · ripgrep 15.2.0") and "搜索测试通过" in detail
+    search = calls[1]
+    # 必须显式给出搜索路径（否则 rg 会去搜 stdin），并且不受用户的 rg 配置和 ignore 文件影响
+    assert "--no-config" in search and "--no-ignore" in search
+    assert Path(search[-1]).name.startswith("mimir-doctor-")
+
+
+@pytest.mark.parametrize("kw", [
+    {"version_rc": 2},
+    {"search_rc": 1, "search_hit": False},
+    {"search_hit": False},
+    {"raise_exc": OSError("拒绝访问")},
+    {"raise_exc": subprocess.TimeoutExpired("rg", 10)},
+])
+def test_check_ripgrep_found_but_broken_is_problem(monkeypatch, kw):
+    _fake_locate(monkeypatch, (Path("/x/rg.exe"), "path"))
+    _fake_rg_run(monkeypatch, **kw)
+    status, detail, problems = check_ripgrep("auto")
+    assert status == "✗" and problems == 1 and "rg.exe" in detail
+
+
+def test_check_ripgrep_missing_not_exe_suggests_install(monkeypatch):
+    """不是 exe 安装、又找不到 rg：只是提示，不算问题。"""
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    _fake_locate(monkeypatch, (None, None))
+    status, detail, problems = check_ripgrep("auto")
+    assert status == "!" and problems == 0
+    assert "较慢的内置实现" in detail and "建议安装 ripgrep" in detail
+
+
+def test_check_ripgrep_missing_in_exe(monkeypatch):
+    """exe 里自带的 rg 不可用（打包漏了）：提示不一样，也不算问题，不建议用户自己装。"""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    _fake_locate(monkeypatch, (None, None))
+    status, detail, problems = check_ripgrep("auto")
+    assert status == "!" and problems == 0
+    assert "自带" in detail and "建议安装" not in detail
+
+
+def test_check_ripgrep_off(monkeypatch):
+    _fake_locate(monkeypatch, (None, None))
+    status, detail, problems = check_ripgrep("off")
+    assert status == "·" and problems == 0 and "off" in detail
+
+
+def test_check_ripgrep_custom_missing_is_problem(tmp_path, caplog):
+    """配置里写的路径不存在算问题；locate_ripgrep 的警告日志不会和检查结果重复输出。"""
+    missing = tmp_path / "nope.exe"
+    with caplog.at_level("WARNING", logger="mimir.tools.search"):
+        status, detail, problems = check_ripgrep(str(missing))
+    assert status == "✗" and problems == 1 and "nope.exe" in detail
+    assert "nope.exe" not in caplog.text
+    assert not logging.getLogger("mimir.tools.search").disabled   # 检查完恢复原状
+
+
+def test_doctor_uses_configured_ripgrep_setting(mimir_home, monkeypatch):
+    write_user_config(mimir_home, {
+        "agent": {"default_model": "m"},
+        "models": {"m": {"provider": "openai", "model": "a", "api_key": "k"}},
+        "tools": {"search": {"ripgrep": "off"}},
+    })
+    calls = _fake_locate(monkeypatch, (None, None))
+    console = make_console()
+    assert run_doctor(console, offline=True) == 0
+    assert calls == ["off"]
+    assert "ripgrep" in console.file.getvalue()
+
+
+def test_doctor_ripgrep_missing_does_not_fail(mimir_home, monkeypatch):
+    """找不到 rg 只是提示，不影响 doctor 的退出码。"""
+    write_user_config(mimir_home, {
+        "agent": {"default_model": "m"},
+        "models": {"m": {"provider": "openai", "model": "a", "api_key": "k"}},
+    })
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    calls = _fake_locate(monkeypatch, (None, None))
+    console = make_console()
+    assert run_doctor(console, offline=True) == 0
+    assert calls == ["auto"]
+    assert "建议安装 ripgrep" in console.file.getvalue()
+
+
+def test_doctor_without_config_checks_ripgrep_with_auto(mimir_home, monkeypatch):
+    calls = _fake_locate(monkeypatch, (None, None))
+    run_doctor(make_console(), offline=True)
+    assert calls == ["auto"]
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="PATH 里没有 rg")
+def test_check_ripgrep_real_rg(monkeypatch):
+    """用真实的 rg 跑一遍探针（CI 的 Ubuntu 上装了 rg）。"""
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    status, detail, problems = check_ripgrep("auto")
+    assert status == "✓" and problems == 0 and detail.startswith("PATH · ripgrep ")
+
+
+# ---------------- --version：只在 exe 里显示内置 ripgrep ----------------
+def _fake_meipass(monkeypatch, tmp_path, content: str | None, *, frozen: bool) -> None:
+    d = tmp_path / "mimir" / "bin"
+    d.mkdir(parents=True)
+    if content is not None:
+        (d / "ripgrep.txt").write_text(content, encoding="utf-8")
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    if frozen:
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+    else:
+        monkeypatch.delattr(sys, "frozen", raising=False)
+
+
+def test_version_not_frozen_has_no_ripgrep_line(monkeypatch, capsys):
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert bundled_ripgrep_version() is None
+    with pytest.raises(SystemExit) as e:
+        main(["--version"])
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    assert out.startswith("mimir ") and "ripgrep" not in out
+
+
+def test_version_not_frozen_ignores_meipass(monkeypatch, tmp_path):
+    """非 exe 环境下即使有 _MEIPASS 和 ripgrep.txt 也不显示（只看 sys.frozen）。"""
+    _fake_meipass(monkeypatch, tmp_path, "15.2.0\nabc\n", frozen=False)
+    assert bundled_ripgrep_version() is None
+
+
+def test_version_frozen_shows_bundled_ripgrep(monkeypatch, tmp_path, capsys):
+    _fake_meipass(monkeypatch, tmp_path,
+                  "15.2.0\n71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5\n", frozen=True)
+    with pytest.raises(SystemExit):
+        main(["--version"])
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("mimir ") and lines[1] == "内置 ripgrep 15.2.0"
+
+
+@pytest.mark.parametrize("content", [None, "", "\n"])
+def test_version_frozen_without_version_file(monkeypatch, tmp_path, content):
+    """读不到版本号（文件不存在或为空）时不显示这一行，也不报错。"""
+    _fake_meipass(monkeypatch, tmp_path, content, frozen=True)
+    assert bundled_ripgrep_version() is None
+    assert "ripgrep" not in version_text()

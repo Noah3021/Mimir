@@ -860,6 +860,46 @@ def setup_logging(settings: Settings) -> None:
 SUBCOMMANDS = ("init", "doctor")
 
 
+def bundled_ripgrep_version() -> str | None:
+    """exe 自带的 ripgrep 版本号：读打包时放进 mimir/bin 的 ripgrep.txt 第一行。
+
+    只在 PyInstaller 打包的 exe 里有值；pip / pipx 安装时即使 PATH 里有 rg 也返回 None
+    （那不是“内置”的，PATH 里的 rg 看 mimir doctor）。不在运行时执行 rg --version：
+    --version 要快，而且版本号在打包时就已确定。读不到时返回 None，不报错。
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    from .tools.search import bundled_bin_dir  # 延迟导入：search 依赖 langchain_core
+
+    d = bundled_bin_dir()
+    if d is None:
+        return None
+    try:
+        first = (d / "ripgrep.txt").read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError, UnicodeDecodeError):
+        return None
+    return first or None
+
+
+def version_text() -> str:
+    text = f"mimir {__version__}"
+    rg = bundled_ripgrep_version()
+    return f"{text}\n内置 ripgrep {rg}" if rg else text
+
+
+class _VersionAction(argparse.Action):
+    """和 argparse 自带的 version 动作一样打印到 stdout 后退出，但保留换行
+    （自带的会经过 HelpFormatter 重新折行，把多行版本信息挤成一行）。"""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS,
+                 help="show program's version number and exit"):
+        super().__init__(option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(version_text())
+        parser.exit()
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="mimir", description="Mimir —— 基于 LangChain + LangGraph 的个人 CLI 智能体",
@@ -874,7 +914,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     g.add_argument("--continue", dest="cont", action="store_true", help="继续最近一次会话")
     p.add_argument("-p", "--prompt", help="单次提问，回答后退出")
     p.add_argument("--yolo", action="store_true", help="跳过所有危险操作确认（慎用）")
-    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("-V", "--version", action=_VersionAction)
     return p.parse_args(argv)
 
 
