@@ -18,19 +18,23 @@ grep 有两种后端：ripgrep（`rg --json`）和 Python 实现。两者都把�
 """
 from __future__ import annotations
 
+import base64
+import bisect
+import dataclasses
 import functools
+import json
 import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
-
-from typing import Annotated
+from typing import Annotated, Literal
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import Field
@@ -38,7 +42,14 @@ from pydantic import Field
 from ..config import ToolsConfig
 from ._common import fail, set_meta, truncate_output
 from .context import ToolContext
-from .filesystem import SKIP_DIRS, PathOutsideWorkspace
+from .filesystem import (
+    MAX_FILE_BYTES,
+    SKIP_DIRS,
+    PathOutsideWorkspace,
+    UnreadableFile,
+    _expected_failures_as_result,
+    _read_text_and_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -510,10 +521,41 @@ def glob_match(pattern: str, path: str, *, match_basename: bool = False) -> bool
 
 OutputMode = Literal["files_with_matches", "content", "count"]
 
-# 文件类型 → 扩展名（含点，如 ".py"）。参考 `rg --type-list`，取二十个左右常用类型；
-# 两种后端都按这张表转成 glob 过滤，不用 rg 的 --type，保证行为一致。
-FILE_TYPES: dict[str, tuple[str, ...]] = {}
+# 文件类型 → 扩展名（含点，如 ".py"）。参考 `rg --type-list`，取二十几个常用类型；
+# 两种后端都按这张表过滤，不用 rg 内置的 --type 定义，保证行为一致。
+# 只按扩展名判断，大小写敏感（与 rg 的类型匹配一致）。
+FILE_TYPES: dict[str, tuple[str, ...]] = {
+    "py": (".py", ".pyi"),
+    "js": (".js", ".jsx", ".mjs", ".cjs"),
+    "ts": (".ts", ".tsx", ".mts", ".cts"),
+    "vue": (".vue",),
+    "html": (".html", ".htm"),
+    "css": (".css", ".scss", ".sass", ".less"),
+    "json": (".json", ".jsonl"),
+    "yaml": (".yaml", ".yml"),
+    "toml": (".toml",),
+    "xml": (".xml",),
+    "md": (".md", ".markdown", ".mdx"),
+    "txt": (".txt",),
+    "sql": (".sql",),
+    "sh": (".sh", ".bash", ".zsh"),
+    "ps": (".ps1", ".psm1", ".psd1"),
+    "go": (".go",),
+    "rust": (".rs",),
+    "java": (".java",),
+    "kotlin": (".kt", ".kts"),
+    "c": (".c", ".h"),
+    "cpp": (".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h"),
+    "cs": (".cs",),
+    "php": (".php",),
+    "ruby": (".rb",),
+}
 
+# 超时时附在末尾的提示；没有结果时的返回
+_TIMEOUT_NOTE = "...（搜索超时，结果不完整，请缩小 path 或加 glob 过滤）"
+_NO_RESULT = "没有找到匹配的结果"
+# 工具参数描述里列出的可选类型（必须是模块级常量：参数注解在模块的全局命名空间里求值）
+_TYPE_NAMES = "、".join(FILE_TYPES)
 
 @dataclass
 class GrepLine:
@@ -552,6 +594,155 @@ class GrepOutcome:
     error: str | None = None   # 可预期的失败（如正则语法错误），已是给模型看的文字，不含“错误：”前缀
 
 
+# ---------- 两种后端共用的辅助函数 ----------
+
+def _file_passes(rel: str, name: str, opts: GrepOptions) -> bool:
+    """文件是否通过 glob 和 type 过滤（两个条件同时满足）。rel 是相对 root 的 POSIX 路径。"""
+    if opts.extensions and not name.endswith(opts.extensions):
+        return False
+    return not opts.glob or glob_match(opts.glob, rel, match_basename=True)
+
+
+def _spread(starts: list[int], lens: list[int], limit: int, ms: int, me: int) -> list[tuple[int, int, int]]:
+    """把一处匹配 [ms, me) 分摊到它跨过的各行，返回 [(行下标, 行内起, 行内止)]。
+
+    starts[i] 是第 i 行在整段文本里的起始偏移，lens[i] 是该行内容（不含换行符和行尾 \\r）的长度。
+    单位由调用方决定（Python 后端用字符，rg 后端用字节，之后再换算成字符）。两种后端共用这一个
+    函数，保证“多行匹配跨过的每一行都算命中行”的判定一致。
+    """
+    # limit：最后一行的换行符（或文本结尾）所在的偏移。起点在它之后的匹配（如文本以换行结尾时，
+    # `^` 在最末尾的空匹配）不属于任何一行，丢弃。
+    n = len(starts)
+    first = bisect.bisect_right(starts, ms) - 1
+    if first < 0 or ms > limit:
+        return []
+    last = min(n - 1, bisect.bisect_right(starts, max(ms, me - 1)) - 1)
+    out = []
+    for i in range(first, last + 1):
+        ls, cl = starts[i], lens[i]
+        a = min(max(ms, ls) - ls, cl)
+        b = max(a, min(me, ls + cl) - ls)
+        out.append((i, a, b))
+    return out
+
+
+def _take_lines(lines: list[GrepLine], budget: int, context: int) -> tuple[list[GrepLine], int]:
+    """从 lines 开头取至多 budget 个命中行，以及最后一个命中行之后紧接着的至多 context 行上下文。
+
+    返回 (取到的行, 其中命中行的个数)。格式化（全局额度）和收集结果时的内存上限（单文件额度）
+    都用它，所以单文件保留下来的行一定覆盖格式化时会显示的那部分。
+    """
+    out: list[GrepLine] = []
+    used = tail = 0
+    for ln in lines:
+        if used >= budget:
+            if ln.is_match or tail >= context or not out or ln.line_no != out[-1].line_no + 1:
+                break
+            out.append(ln)
+            tail += 1
+            continue
+        out.append(ln)
+        if ln.is_match:
+            used += 1
+            tail = 0
+    return out, used
+
+# ---------- Python 后端 ----------
+
+def _crlf_anchors(pattern: str) -> str:
+    """把 pattern 里的 ^ / $ 换成 ripgrep `--crlf` 模式下的语义：\\r 和 \\n 都算行结束，但 \\r\\n 之间不算。
+
+    rg 后端用 --crlf（Windows 的 CRLF 文件里 `foo$` 才能匹配），Python 的 re 没有这个开关，
+    在这里改写锚点。字符类 [...] 里的 ^ $ 和转义过的 \\^ \\$ 不动。
+    """
+    out: list[str] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            out.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if c == "[":
+            # 找到字符类的结尾：开头的 ^ 和紧跟的 ] 是字面量
+            j = i + 1
+            if j < n and pattern[j] == "^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 2 if pattern[j] == "\\" else 1
+            out.append(pattern[i:j + 1])
+            i = j + 1
+            continue
+        if c == "$":
+            out.append(r"(?:(?=\r)|(?<!\r)(?=\n)|\Z)")
+        elif c == "^":
+            out.append(r"(?:\A|(?<=\n)|(?<=\r)(?!\n))")
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _compile(opts: GrepOptions) -> re.Pattern[str]:
+    flags = re.IGNORECASE if opts.ignore_case else 0
+    if opts.multiline:
+        flags |= re.MULTILINE | re.DOTALL   # 对应 rg 的 -U --multiline-dotall
+    # 先编译原文：语法错误时报告的位置对应模型写的 pattern，而不是改写后的
+    re.compile(opts.pattern, flags)
+    return re.compile(_crlf_anchors(opts.pattern), flags)
+
+
+def _search_text(text: str, rx: re.Pattern[str], opts: GrepOptions, deadline: float) -> tuple[
+        dict[int, list[tuple[int, int]]], list[str], bool]:
+    """在一个文件的文本里搜索，返回 (命中行下标 → 片段, 各行内容, 是否超时)。
+
+    行只按 \\n 切分（与 rg 一致，不用 str.splitlines，它会在 \\f、\\v 等字符处切行），行尾的 \\r 去掉。
+    """
+    raw = text.split("\n")
+    if text == "" or text.endswith("\n"):
+        raw.pop()   # 末尾换行之后不算一行（空文件没有行）
+    contents = [r[:-1] if r.endswith("\r") else r for r in raw]
+    matches: dict[int, list[tuple[int, int]]] = {}
+    first_only = opts.output_mode == "files_with_matches"
+    if opts.multiline:
+        starts, pos = [], 0
+        for r in raw:
+            starts.append(pos)
+            pos += len(r) + 1
+        lens = [len(c) for c in contents]
+        limit = starts[-1] + len(raw[-1]) if raw else -1
+        for k, m in enumerate(rx.finditer(text)):
+            if k % 1024 == 0 and time.monotonic() >= deadline:
+                return matches, contents, True
+            for i, a, b in _spread(starts, lens, limit, m.start(), m.end()):
+                matches.setdefault(i, []).append((a, b))
+            if first_only and matches:
+                break
+        return matches, contents, False
+    for i, line in enumerate(contents):
+        if i % 4096 == 4095 and time.monotonic() >= deadline:
+            return matches, contents, True
+        spans = [m.span() for m in rx.finditer(line)]
+        if spans:
+            matches[i] = spans
+            if first_only:
+                break
+    return matches, contents, False
+
+
+def _hits_from_matches(path: Path, matches: dict[int, list[tuple[int, int]]], contents: list[str],
+                       opts: GrepOptions) -> FileHits:
+    hits = FileHits(path, count=len(matches))
+    if opts.output_mode == "content":
+        wanted: set[int] = set()
+        for i in matches:
+            wanted.update(range(max(0, i - opts.context), min(len(contents), i + opts.context + 1)))
+        lines = [GrepLine(i + 1, contents[i], i in matches, sorted(matches.get(i, []))) for i in sorted(wanted)]
+        hits.lines = _take_lines(lines, opts.max_results, opts.context)[0]
+    return hits
+
 def grep_python(root: Path, files: list[Path], opts: GrepOptions, *,
                 timeout: float = SEARCH_TIMEOUT) -> GrepOutcome:
     """Python 后端：在 files（调用方用 list_files 获取的绝对路径）里搜索。
@@ -559,8 +750,190 @@ def grep_python(root: Path, files: list[Path], opts: GrepOptions, *,
     按 opts.glob（相对 root 的路径用 glob_match 判断）和 opts.extensions 过滤文件，两个条件同时满足。
 
     跳过二进制文件和超过 MAX_FILE_BYTES 的文件；正则用 re.compile 编译，失败时返回 error。
+    与 rg 后端的已知差异（可以接受，测试数据里不放这类文件）：
+      - GBK 等非 UTF-8 文件：这里按 _read_text 解码后匹配，rg 按原始字节匹配，非 ASCII 的 pattern 结果不同；
+      - 二进制判断：这里文件任意位置有 NUL 就跳过；rg 只看已读入的缓冲区，NUL 在很靠后（64 KB 之后）时
+        可能先报告了前面的命中；
+      - 正则方言：只保证两者的公共子集一致（rg 不支持前后查找和反向引用，Python 支持）。
     """
-    raise NotImplementedError
+    outcome = GrepOutcome()
+    try:
+        rx = _compile(opts)
+    except re.error as e:
+        outcome.error = f"正则语法错误：{e}"
+        return outcome
+    deadline = time.monotonic() + timeout
+    for p in files:
+        if time.monotonic() >= deadline:
+            outcome.timed_out = True
+            break
+        if not _file_passes(rel_path(root, p), p.name, opts):
+            continue
+        try:
+            text, _enc, data = _read_text_and_bytes(p)
+        except (UnreadableFile, OSError):
+            continue
+        if b"\x00" in data:
+            continue
+        matches, contents, timed_out = _search_text(text, rx, opts, deadline)
+        if matches:
+            outcome.files.append(_hits_from_matches(p, matches, contents, opts))
+        if timed_out:
+            outcome.timed_out = True
+            break
+    return outcome
+
+# ---------- ripgrep 后端 ----------
+
+def _rg_prefilter_glob(glob: str) -> bool:
+    """glob 能否安全地交给 rg 预先过滤（作为 --type-add 的类型）。
+
+    rg 的 glob 方言和 glob_match 不完全一样，只把肯定一致的简单形式交给 rg：不含 / 和 \\（rg 的类型只比较
+    文件名）、不含 : （--type-add 的分隔符）、不含 ** 和 [ 、花括号成对且不嵌套（rg 不支持嵌套花括号）。
+    交给 rg 只是为了少读文件；结果始终再用 _file_passes 过滤一遍，所以 rg 预过滤只能放宽、不能收紧。
+    """
+    if not glob or any(c in glob for c in "/\\:[") or "**" in glob:
+        return False
+    depth = 0
+    for c in glob:
+        depth += (c == "{") - (c == "}")
+        if depth < 0 or depth > 1:
+            return False
+    return depth == 0
+
+
+def _rg_argv(rg_path: Path, target: Path, opts: GrepOptions) -> list[str]:
+    """拼 rg 的命令行。文件范围与 list_files 的 rg 后端一致：--hidden、跳过 .git、遵守 .gitignore。"""
+    argv = [str(rg_path), "--json", "--no-config", "--hidden", "--glob", "!.git",
+            "--max-filesize", str(MAX_FILE_BYTES), "--crlf",
+            "--ignore-case" if opts.ignore_case else "--case-sensitive"]
+    if opts.multiline:
+        argv += ["--multiline", "--multiline-dotall"]
+    if opts.output_mode == "content" and opts.context > 0:
+        argv += ["--context", str(opts.context)]
+    if opts.output_mode == "files_with_matches":
+        argv += ["--max-count", "1"]   # 只需要知道有没有命中
+    # 预过滤：两个条件只能选一个交给 rg（rg 的多个 --type 之间是“或”），另一个靠解析结果时的 _file_passes
+    if opts.extensions:
+        argv += [a for ext in opts.extensions for a in ("--type-add", f"mimirtype:*{ext}")]
+        argv += ["--type", "mimirtype"]
+    elif _rg_prefilter_glob(opts.glob):
+        argv += ["--type-add", f"mimirglob:{opts.glob}", "--type", "mimirglob"]
+    return argv + ["--regexp", opts.pattern, "--", str(target)]
+
+
+def _rg_bytes(obj: dict | None) -> bytes:
+    """rg JSON 里的 {"text": ...} 或 {"bytes": base64}（内容不是合法 UTF-8 时）。"""
+    if not obj:
+        return b""
+    if "text" in obj:
+        return str(obj["text"]).encode("utf-8", errors="surrogateescape")
+    return base64.b64decode(obj.get("bytes") or "")
+
+
+def _decode_line(data: bytes) -> tuple[str, str]:
+    """与 _read_text 的顺序一致：utf-8 → gbk → utf-8（替换无法解码的字节）。返回 (文本, 用的编码)。"""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return data.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace"), "utf-8"
+
+class _RgParser:
+    """把 `rg --json` 的事件流解析成 FileHits。在读输出的线程里调用 feed，结束后调用 finish。"""
+
+    def __init__(self, root: Path, opts: GrepOptions) -> None:
+        self.root, self.opts = root, opts
+        self.content = opts.output_mode == "content"
+        self.match_lines: dict[Path, set[int]] = {}
+        self.lines: dict[Path, dict[int, GrepLine]] = {}
+        self.skipped: set[Path] = set()
+        self.done: list[FileHits] = []
+        self.saw_summary = False
+
+    def _path(self, data: dict) -> Path | None:
+        raw = _rg_bytes(data.get("path"))
+        if not raw:
+            return None
+        p = Path(os.fsdecode(raw))
+        return p if p.is_absolute() else self.root / p
+
+    def feed(self, raw: bytes) -> None:
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            return
+        kind, data = ev.get("type"), ev.get("data") or {}
+        if kind == "summary":
+            self.saw_summary = True
+            return
+        if kind not in ("begin", "match", "context", "end"):
+            return
+        path = self._path(data)
+        if path is None or path in self.skipped:
+            return
+        if kind == "begin":
+            if not _file_passes(rel_path(self.root, path), path.name, self.opts):
+                self.skipped.add(path)
+            return
+        if kind == "end":
+            self._finish_file(path)
+            return
+        self._add_lines(path, data, is_match=kind == "match")
+
+    def _add_lines(self, path: Path, data: dict, *, is_match: bool) -> None:
+        blob = _rg_bytes(data.get("lines"))
+        first_no = int(data.get("line_number") or 0)
+        if not first_no:
+            return
+        segs = blob.split(b"\n")
+        if blob.endswith(b"\n"):
+            segs.pop()
+        if not segs:
+            return
+        contents = [s[:-1] if s.endswith(b"\r") else s for s in segs]
+        starts, pos = [], 0
+        for s in segs:
+            starts.append(pos)
+            pos += len(s) + 1
+        spans: dict[int, list[tuple[int, int]]] = {}
+        if is_match:
+            limit = starts[-1] + len(segs[-1])
+            for sm in data.get("submatches") or []:
+                for i, a, b in _spread(starts, [len(c) for c in contents], limit,
+                                       int(sm.get("start", 0)), int(sm.get("end", 0))):
+                    spans.setdefault(i, []).append((a, b))
+        hit_set = self.match_lines.setdefault(path, set())
+        store = self.lines.setdefault(path, {}) if self.content else None
+        for i, cb in enumerate(contents):
+            line_no = first_no + i
+            if is_match:
+                hit_set.add(line_no)
+            if store is None or (not is_match and line_no in store):
+                continue
+            text, enc = _decode_line(cb)
+            # 字节下标 → 字符下标（按同一编码解码前缀）
+            char_spans = sorted((len(cb[:a].decode(enc, errors="ignore")), len(cb[:b].decode(enc, errors="ignore")))
+                                for a, b in spans.get(i, []))
+            store[line_no] = GrepLine(line_no, text, is_match, char_spans)
+
+    def _finish_file(self, path: Path) -> None:
+        hits = self.match_lines.pop(path, set())
+        lines = self.lines.pop(path, {})
+        if not hits:
+            return
+        fh = FileHits(path, count=len(hits))
+        if self.content:
+            ordered = [lines[k] for k in sorted(lines)]
+            fh.lines = _take_lines(ordered, self.opts.max_results, self.opts.context)[0]
+        self.done.append(fh)
+
+    def finish(self) -> list[FileHits]:
+        """收尾：超时被结束时，还没收到 end 事件的文件也把已解析的部分算进去。"""
+        for path in list(self.match_lines):
+            self._finish_file(path)
+        return self.done
 
 
 def grep_rg(rg_path: Path, root: Path, target: Path, opts: GrepOptions, *,
@@ -568,8 +941,62 @@ def grep_rg(rg_path: Path, root: Path, target: Path, opts: GrepOptions, *,
     """ripgrep 后端：`rg --json` 搜索 target（文件或目录），解析成 GrepOutcome。
 
     退出码 0 有命中、1 没有命中（不是出错）、2 出错（转成 error）。超时结束 rg 进程，返回已解析的部分。
+    退出码 2 也可能只是个别文件读不了（权限、坏链接），这时 rg 照常搜完并输出 summary 事件，
+    结果照常返回；只有没有 summary（正则错误等，搜索根本没开始）时才当成错误。
     """
-    raise NotImplementedError
+    outcome = GrepOutcome()
+    parser = _RgParser(root, opts)
+    try:
+        proc = subprocess.Popen(_rg_argv(rg_path, target, opts), cwd=root, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        outcome.error = f"无法运行 ripgrep（{rg_path}）：{e}"
+        return outcome
+    err: list[bytes] = []
+
+    def read_out() -> None:
+        for raw in proc.stdout:
+            parser.feed(raw)
+
+    readers = [threading.Thread(target=read_out, daemon=True),
+               threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)]
+    for t in readers:
+        t.start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        outcome.timed_out = True
+    for t in readers:
+        t.join(5)
+    outcome.files = parser.finish()
+    if proc.returncode == 2 and not parser.saw_summary and not outcome.timed_out:
+        msg = b"".join(err).decode("utf-8", errors="replace").strip()
+        msg = msg.removeprefix("rg: ").strip() or "未知错误"
+        outcome.error = f"正则语法错误：{msg}" if "regex" in msg.lower() else f"ripgrep 执行失败：{msg}"
+    elif proc.returncode not in (0, 1) and not outcome.timed_out:
+        logger.debug("rg 退出码 %s：%s", proc.returncode, b"".join(err)[:500])
+    return outcome
+
+# ---------- 格式化（两种后端共用） ----------
+
+def _mtime_ns(p: Path) -> int:
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _clip_line(ln: GrepLine) -> str:
+    """单行超过 GREP_LINE_MAX_CHARS 时，只保留第一个命中位置附近的这么多字符，被截掉的一端用 … 标出。"""
+    t, limit = ln.text, GREP_LINE_MAX_CHARS
+    if len(t) <= limit:
+        return t
+    s = ln.spans[0][0] if ln.spans else 0
+    start = max(0, min(s - limit // 5, len(t) - limit))
+    end = start + limit
+    return ("…" if start > 0 else "") + t[start:end] + ("…" if end < len(t) else "")
 
 
 def format_grep(outcome: GrepOutcome, opts: GrepOptions, rel: Callable[[Path], str]) -> str:
@@ -581,12 +1008,82 @@ def format_grep(outcome: GrepOutcome, opts: GrepOptions, rel: Callable[[Path], s
     - count：`路径: N`，按 N 从多到少。
     超过 max_results、超时时在末尾注明。
     """
-    raise NotImplementedError
-
+    files = list(outcome.files)
+    if not files:
+        return "搜索超时，没有找到结果；请缩小 path 或加 glob 过滤" if outcome.timed_out else _NO_RESULT
+    limit = opts.max_results
+    if opts.output_mode == "count":
+        files.sort(key=lambda f: (-f.count, rel(f.path)))
+    else:
+        # mtime 相同时按路径，保证结果确定
+        files.sort(key=lambda f: (-_mtime_ns(f.path), rel(f.path)))
+    notes: list[str] = []
+    if opts.output_mode == "files_with_matches":
+        body = "\n".join(rel(f.path) for f in files[:limit])
+        if len(files) > limit:
+            notes.append(f"...（共 {len(files)} 个文件，只显示最近修改的 {limit} 个；"
+                         "请缩小 path，或用 glob / type 过滤）")
+    elif opts.output_mode == "count":
+        body = "\n".join(f"{rel(f.path)}: {f.count}" for f in files[:limit])
+        if len(files) > limit:
+            notes.append(f"...（共 {len(files)} 个文件有命中，只显示命中最多的 {limit} 个）")
+    else:
+        blocks: list[str] = []
+        budget = limit
+        for f in files:
+            if budget <= 0:
+                break
+            shown, used = _take_lines(f.lines, budget, opts.context)
+            budget -= used
+            r, out, prev = rel(f.path), [], None
+            for ln in shown:
+                if prev is not None and ln.line_no != prev + 1:
+                    out.append("--")
+                sep = ":" if ln.is_match else "-"
+                out.append(f"{r}{sep}{ln.line_no}{sep} {_clip_line(ln)}")
+                prev = ln.line_no
+            blocks.append("\n".join(out))
+        body = "\n\n".join(blocks)
+        total = sum(f.count for f in files)
+        if total > limit:
+            notes.append(f"...（共 {total} 个命中行，只显示前 {limit} 个；请缩小 path、加 glob / type 过滤，"
+                         "或改用 files_with_matches / count 模式）")
+    if outcome.timed_out:
+        notes.append(_TIMEOUT_NOTE)
+    return "\n".join([body, *notes])
 
 # ======================================================================
 # 工具定义
 # ======================================================================
+
+def _has_newline_escape(pattern: str) -> bool:
+    """pattern 里是否有换行（真实的换行符或 \\n 转义）。\\\\n（转义的反斜杠加字母 n）不算。"""
+    i = 0
+    while i < len(pattern):
+        if pattern[i] == "\n":
+            return True
+        if pattern[i] == "\\":
+            if pattern[i + 1:i + 2] == "n":
+                return True
+            i += 2
+            continue
+        i += 1
+    return False
+
+
+def _unsearchable(p: Path) -> str | None:
+    """显式指定的单个文件能否搜索：过大、二进制时返回原因。两种后端都先过这一关，保证行为一致
+    （rg 对显式给出的文件不做二进制跳过，会按二进制模式照样搜）。"""
+    try:
+        size = p.stat().st_size
+        if size > MAX_FILE_BYTES:
+            return f"{p.name} 超过 {MAX_FILE_BYTES // (1024 * 1024)} MB，不搜索"
+        if b"\x00" in p.read_bytes():
+            return f"{p.name} 疑似二进制文件，不搜索"
+    except OSError as e:
+        return f"无法读取 {p.name}：{e}"
+    return None
+
 
 def build_search_tools(
     cfg: ToolsConfig,
@@ -598,11 +1095,80 @@ def build_search_tools(
 
     extra_read_dirs 的含义与 build_filesystem_tools 相同（阶段 3 传入 tools.shell.output_dir）。
     """
-    tools: list[BaseTool] = [_build_glob_tool(cfg, ctx, extra_read_dirs)]
-    # 任务 5 / 6 在这里加 grep。每个工具都要：
+    root = cfg.workspace.resolve()
+    limit = cfg.max_output_chars
+    rg_path = ctx.rg_path if ctx is not None else None
+    read_dirs = [Path(d).expanduser().resolve() for d in extra_read_dirs]
+
+    def rel(p: Path) -> str:
+        return rel_path(root, p)
+
+    @tool
+    def grep(
+        pattern: Annotated[str, Field(description="正则表达式；字面量的 { } ( ) [ ] . * + ? | ^ $ \\ 要用反斜杠转义")],
+        path: Annotated[str, Field(description="搜索的文件或目录（相对工作目录），默认为工作目录本身")] = ".",
+        glob: Annotated[str, Field(description="文件名过滤，如 *.py、*.{ts,tsx}；不含 / 时匹配任意层的文件名，含 / 时匹配相对工作目录的路径")] = "",  # noqa: E501
+        type: Annotated[str, Field(description=f"文件类型（映射成扩展名），可选：{_TYPE_NAMES}")] = "",
+        output_mode: Annotated[OutputMode, Field(description="files_with_matches：只列出命中的文件（按修改时间从新到旧）；content：列出命中行；count：每个文件的命中行数")] = "files_with_matches",  # noqa: E501
+        ignore_case: Annotated[bool, Field(description="是否不区分大小写")] = False,
+        context: Annotated[int, Field(description="content 模式下命中行前后各带几行上下文（最多 10）")] = 0,
+        multiline: Annotated[bool, Field(description="允许跨行匹配（此时 . 也匹配换行，pattern 里可以写 \\n）")] = False,  # noqa: E501
+        max_results: Annotated[int, Field(description="最多返回多少个文件（files_with_matches / count）或命中行（content）")] = DEFAULT_MAX_RESULTS,  # noqa: E501
+    ) -> str:
+        """按正则表达式搜索文件内容，跳过 .git 目录、二进制文件和超过 5 MB 的文件，通常也会跳过被 .gitignore 忽略的文件。content 模式的输出格式为 `路径:行号: 内容`，上下文行为 `路径-行号- 内容`。正则只用 ripgrep 和 Python re 都支持的写法（不要用前后查找、反向引用）。按文件名查找请用 glob。"""  # noqa: E501
+        if not pattern:
+            return fail("pattern 不能为空")
+        if not multiline and _has_newline_escape(pattern):
+            return fail("pattern 里有换行（\\n），需要跨行匹配时请设置 multiline=true")
+        target = resolve_read_path(root, path, read_dirs)
+        if not target.exists():
+            return fail(f"路径不存在：{path}")
+        extensions: tuple[str, ...] = ()
+        if type:
+            key = type.strip().lower()
+            if key not in FILE_TYPES:
+                return fail(f"不支持的文件类型 {type}，可选：{_TYPE_NAMES}；其他类型请改用 glob 参数，如 *.ext")
+            extensions = FILE_TYPES[key]
+        opts = GrepOptions(
+            pattern=pattern,
+            output_mode=output_mode,
+            ignore_case=bool(ignore_case),
+            multiline=bool(multiline),
+            context=max(0, min(int(context), 10)),
+            max_results=max(1, min(int(max_results), 1000)),
+            glob=glob.strip(),
+            extensions=extensions,
+        )
+        if target.is_file():
+            # 显式指定了单个文件：不再按 glob / type 过滤（与 rg 对显式文件的处理一致）
+            reason = _unsearchable(target)
+            if reason:
+                return fail(reason)
+            opts = dataclasses.replace(opts, glob="", extensions=())
+        if rg_path is not None:
+            outcome = grep_rg(rg_path, root, target, opts)
+        else:
+            started = time.monotonic()
+            try:
+                files = [target] if target.is_file() else list_files(root, target, rg_path=None)
+            except subprocess.TimeoutExpired:
+                files, outcome = [], GrepOutcome(timed_out=True)
+            else:
+                remaining = max(0.0, SEARCH_TIMEOUT - (time.monotonic() - started))
+                outcome = grep_python(root, files, opts, timeout=remaining)
+        if outcome.error:
+            return fail(outcome.error)
+        return truncate_output(format_grep(outcome, opts, rel), limit, keep="head")
+
+    tools: list[BaseTool] = [grep]
+    # 每个工具都要：
     #   - 用 filesystem._expected_failures_as_result 包一层 func（PathOutsideWorkspace 转成“错误：”）；
     #   - set_meta(tool, read_only=True)。
-    return tools
+    for t in tools:
+        t.func = _expected_failures_as_result(t.func)
+    set_meta(grep, read_only=True)
+    # glob 在 _build_glob_tool 里已经包好、标好元数据
+    return [_build_glob_tool(cfg, ctx, extra_read_dirs), *tools]
 
 
 def _mtime(p: Path) -> float:
@@ -614,9 +1180,6 @@ def _mtime(p: Path) -> float:
 
 def _build_glob_tool(cfg: ToolsConfig, ctx: ToolContext | None, extra_read_dirs: Iterable[Path]) -> BaseTool:
     """glob 工具（需求文档第 4.5 节）：list_files → glob_match 过滤 → 按 mtime 从新到旧。"""
-    # 在函数内导入：filesystem.py 的 list_directory 在函数内导入本模块，两边都放顶层会循环导入
-    from .filesystem import _expected_failures_as_result
-
     root = cfg.workspace.resolve()
     limit = cfg.max_output_chars
     read_dirs = [Path(d).expanduser().resolve() for d in extra_read_dirs]
