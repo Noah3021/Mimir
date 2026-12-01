@@ -5,7 +5,9 @@ import pytest
 
 from mimir.tools._common import ToolResult
 from mimir.tools.context import ToolContext
+from mimir.tools import build_tools
 from mimir.tools.filesystem import build_filesystem_tools
+from mimir.tools.search import build_search_tools
 
 
 @pytest.fixture
@@ -177,7 +179,7 @@ def test_edit_keeps_gbk(fs, workspace):
     assert (workspace / "g.txt").read_bytes().decode("gbk") == "你好朋友"
 
 
-# ---------- search_files / list_directory ----------
+# ---------- glob / grep（取代已移除的 search_files）/ list_directory ----------
 
 @pytest.fixture
 def tree(workspace):
@@ -190,23 +192,37 @@ def tree(workspace):
     return workspace
 
 
-def test_search_by_pattern(fs, tree):
-    out = call(fs, "search_files", pattern="*.py")
+@pytest.fixture
+def search(tools_config):
+    """glob / grep，不用 rg（工作目录也不是 git 仓库）：走 os.walk + SKIP_DIRS 和 Python 后端。"""
+    return {t.name: t for t in build_search_tools(tools_config, ToolContext())}
+
+
+def test_search_files_removed(fs, tools_config):
+    """search_files 已移除（需求文档第 4.7 节），文件名查找用 glob，内容搜索用 grep。"""
+    assert "search_files" not in fs
+    assert "search_files" not in {t.name for t in build_tools(tools_config)}
+
+
+def test_search_by_pattern(search, tree):
+    """原 search_files(pattern=...) 的用例，改用 glob。"""
+    out = call(search, "glob", pattern="**/*.py")
     assert "a.py" in out and "sub/c.py" in out
     assert ".git" not in out and "node_modules" not in out
     assert "b.md" not in out
 
 
-def test_search_by_keyword(fs, tree):
-    out = call(fs, "search_files", keyword="hello")
+def test_search_by_keyword(search, tree):
+    """原 search_files(keyword=...) 的用例，改用 grep（原来不区分大小写，现在要显式 ignore_case）。"""
+    out = call(search, "grep", pattern="hello", output_mode="content", ignore_case=True)
     assert "a.py:1: hello world" in out
-    assert "sub/c.py:2: HELLO again" in out  # 不区分大小写
-    assert ".git" not in out
+    assert "sub/c.py:2: HELLO again" in out
+    assert ".git" not in out and "node_modules" not in out
 
 
-def test_search_limit_and_empty(fs, tree):
-    assert "已达上限 1 条" in call(fs, "search_files", keyword="hello", max_results=1)
-    assert call(fs, "search_files", keyword="不存在的词") == "没有找到匹配的结果"
+def test_search_limit_and_empty(search, tree):
+    assert "只显示最近修改的 1 个" in call(search, "grep", pattern="hello", max_results=1)
+    assert call(search, "grep", pattern="不存在的词") == "没有找到匹配的结果"
 
 
 def test_list_directory(fs, tree):
@@ -496,7 +512,7 @@ def test_edit_after_external_modification_error_uses_relative_path(fs_ctx, works
 # ---------- 截断不应二次超限（审查发现的回归，见 test_common.py 的专项测试） ----------
 
 def test_truncated_output_never_exceeds_limit(fs, workspace):
-    """list_directory / search_files 走的 truncate_output 真正守住 max_output_chars，不再二次截断。"""
+    """list_directory / glob / grep 走的 truncate_output 真正守住 max_output_chars，不再二次截断。"""
     from mimir.tools._common import truncate_output
     out = truncate_output("x" * 1000, 200, keep="head")
     assert len(out) <= 200
@@ -648,5 +664,5 @@ def test_metadata_approval_default(fs):
     """需求文档第 3.1 节：写工具 approval_default 为 True，只读工具为 False。"""
     for name in ("write_file", "edit_file", "multi_edit"):
         assert fs[name].metadata["approval_default"] is True and fs[name].metadata["read_only"] is False
-    for name in ("read_file", "list_directory", "search_files"):
+    for name in ("read_file", "list_directory"):
         assert fs[name].metadata["approval_default"] is False and fs[name].metadata["read_only"] is True

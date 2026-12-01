@@ -69,7 +69,7 @@ def _read_text_and_bytes(p: Path) -> tuple[str, str, bytes]:
     size = p.stat().st_size
     if size > MAX_FILE_BYTES:
         raise UnreadableFile(f"文件过大（{_human_size(size)}），超过 {_human_size(MAX_FILE_BYTES)} 限制，"
-                             f"无法按文本读写；需要查看局部内容时请用 search_files 按关键字定位")
+                             f"无法按文本读写；需要查看局部内容时请用 grep 按关键字定位")
     data = p.read_bytes()
     if b"\x00" in data[:8192]:
         raise UnreadableFile("疑似二进制文件，无法按文本读写")
@@ -794,48 +794,7 @@ def build_filesystem_tools(
     def _multi_edit_preview(args: dict) -> str:
         return _edit_preview(str(args.get("path", "")), list(args.get("edits") or []))
 
-    # ---------- search_files（阶段 2 会移除，替换为 glob / grep） ----------
-    from fnmatch import fnmatch
-
-    @tool
-    def search_files(
-        pattern: Annotated[str, Field(description="文件名通配符，如 *.py、*.md、src/*.txt；默认匹配所有文件")] = "*",
-        keyword: Annotated[str, Field(description="可选：在文件内容中搜索的关键字（不区分大小写）")] = "",
-        max_results: Annotated[int, Field(description="最多返回的结果数")] = 50,
-    ) -> str:
-        """在工作目录中按文件名查找文件，或按关键字搜索文件内容（返回 路径:行号: 内容）。"""
-        results: list[str] = []
-        kw = keyword.lower()
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-            for name in filenames:
-                fp = Path(dirpath) / name
-                r = rel(fp)
-                if not (fnmatch(name, pattern) or fnmatch(r, pattern)
-                        or (pattern.startswith("**/") and fnmatch(r, pattern[3:]))):
-                    continue
-                if not kw:
-                    results.append(r)
-                else:
-                    try:
-                        text, _ = _read_text(fp)
-                    except (ValueError, OSError):
-                        continue
-                    for i, line in enumerate(text.splitlines(), 1):
-                        if kw in line.lower():
-                            results.append(f"{r}:{i}: {line.strip()[:200]}")
-                            if len(results) >= max_results:
-                                break
-                if len(results) >= max_results:
-                    break
-            if len(results) >= max_results:
-                break
-        if not results:
-            return "没有找到匹配的结果"
-        suffix = f"\n...（已达上限 {max_results} 条）" if len(results) >= max_results else ""
-        return truncate_output("\n".join(results) + suffix, limit, keep="head")
-
-    tools = [list_directory, read_file, write_file, edit_file, multi_edit, search_files]
+    tools = [list_directory, read_file, write_file, edit_file, multi_edit]
     # 路径超出工作目录、文件过大或是二进制属于可预期的失败（需求文档第 3.3 节）：转成“错误：……”的
     # ToolResult 返回给模型，而不是抛异常。在 StructuredTool.func 上包一层，不影响工具的参数 schema。
     for t in tools:
@@ -846,7 +805,6 @@ def build_filesystem_tools(
     set_meta(write_file, read_only=False, approval_default=True, preview=_write_preview)
     set_meta(edit_file, read_only=False, approval_default=True, preview=_edit_file_preview)
     set_meta(multi_edit, read_only=False, approval_default=True, preview=_multi_edit_preview)
-    set_meta(search_files, read_only=True)
 
     return tools
 

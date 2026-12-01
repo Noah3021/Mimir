@@ -1220,7 +1220,7 @@ def _build_glob_tool(cfg: ToolsConfig, ctx: ToolContext | None, extra_read_dirs:
         keyed = sorted(((_mtime(f), rel_path(root, f)) for f in matched), key=lambda x: (-x[0], x[1]))
         lines = [r for _, r in keyed[:max_n]]
         if len(keyed) > max_n:
-            lines.append(f"…（共 {len(keyed)} 个结果，只显示最近修改的 {max_n} 个，请缩小 pattern 或 path）")
+            lines.append(f"...（共 {len(keyed)} 个结果，只显示最近修改的 {max_n} 个，请缩小 pattern 或 path）")
         return truncate_output("\n".join(lines), limit, keep="head")
 
     glob.func = _expected_failures_as_result(glob.func)
