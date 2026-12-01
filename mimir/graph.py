@@ -114,13 +114,18 @@ def _stream_writer() -> Callable[[Any], None]:
         return lambda _: None
 
 
-def _to_text(output: Any) -> str:
+def _to_text(output: Any) -> tuple[str, bool]:
+    """把工具返回值转成 (文本, is_error)。识别 mimir.tools._common.ToolResult；
+    其他类型保持原有行为，is_error 恒为 False（由调用方按异常与否决定 status）。"""
+    from .tools._common import ToolResult
+    if isinstance(output, ToolResult):
+        return output.text, output.is_error
     if isinstance(output, str):
-        return output
+        return output, False
     try:
-        return json.dumps(output, ensure_ascii=False, default=str)
+        return json.dumps(output, ensure_ascii=False, default=str), False
     except (TypeError, ValueError):
-        return str(output)
+        return str(output), False
 
 
 def _normalize_decision(decision: Any) -> tuple[bool, str]:
@@ -291,6 +296,8 @@ def build_agent_graph(
         return {"messages": [response]}
 
     def tools_node(state: AgentState):
+        from .tools._common import truncate_output
+
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
 
@@ -316,14 +323,14 @@ def build_agent_graph(
                 results.append(ToolMessage(f"错误：不存在工具 {name}", tool_call_id=call_id, name=name, status="error"))
                 continue
             try:
-                output, status = _to_text(tool.invoke(tc["args"])), "success"
+                text, is_error = _to_text(tool.invoke(tc["args"]))
+                output, status = text, ("error" if is_error else "success")
             except GraphBubbleUp:
                 raise
             except Exception as e:  # 工具异常反馈给模型，而不是中断整个对话
                 logger.exception("工具 %s 执行失败", name)
                 output, status = f"工具执行出错：{type(e).__name__}: {e}", "error"
-            if len(output) > max_tool_output_chars:
-                output = output[:max_tool_output_chars] + "\n...（已截断）"
+            output = truncate_output(output, max_tool_output_chars)
             results.append(ToolMessage(output, tool_call_id=call_id, name=name, status=status))
         return {"messages": results}
 

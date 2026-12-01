@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+from mimir.tools._common import ToolResult
 from mimir.tools.shell import build_shell_tools, find_blocked_pattern
 
 PY = f'"{sys.executable}"'
@@ -40,6 +41,11 @@ def test_echo(run):
     assert "[stdout]\nhello" in out
 
 
+def test_read_only_metadata(run):
+    """需求文档第 3.1 节：run_shell 不是只读工具。"""
+    assert run.metadata["read_only"] is False
+
+
 def test_exit_code_and_no_output(run):
     out = run.invoke({"command": "exit 3"})
     assert out.startswith("退出码：3")
@@ -59,14 +65,15 @@ def test_runs_in_workspace(run, workspace):
 
 def test_timeout(run):
     out = run.invoke({"command": f'{PY} -c "import time; time.sleep(3)"', "timeout": 1})
-    assert "超时" in out
+    assert isinstance(out, ToolResult) and out.is_error  # 超时是可预期的失败（第 3.3 节）
+    assert "超时" in out.text
 
 
 def test_output_truncated(tools_config):
     run = shell(tools_config, max_output_chars=50)
     out = run.invoke({"command": f"{PY} -c \"print('x' * 200)\""})
     assert "已截断" in out
-    assert len(out) < 150
+    assert len(out) <= 50  # 统一用 truncate_output 后真正守住上限
 
 
 def test_disabled(tools_config):
@@ -76,7 +83,8 @@ def test_disabled(tools_config):
 @pytest.mark.parametrize("command", ["rm -rf /", "RM -RF /", "sudo rm -rf / --no-preserve-root"])
 def test_blocked_patterns(tools_config, fake_run, command):
     run = shell(tools_config, blocked_patterns=["rm -rf /"])
-    assert "已拒绝" in run.invoke({"command": command})
+    out = run.invoke({"command": command})
+    assert isinstance(out, ToolResult) and out.is_error and "已拒绝" in out.text
     assert fake_run == []
 
 
@@ -95,7 +103,8 @@ def test_blocked_patterns(tools_config, fake_run, command):
 )
 def test_blocked_patterns_obfuscation(tools_config, fake_run, command):
     run = shell(tools_config, blocked_patterns=["rm -rf /"])
-    assert "已拒绝" in run.invoke({"command": command})
+    out = run.invoke({"command": command})
+    assert isinstance(out, ToolResult) and out.is_error and "已拒绝" in out.text
     assert fake_run == []
 
 

@@ -125,3 +125,27 @@ def test_reasoning_content_can_be_enabled(cfg_dir, workspace):
 def test_legacy_max_history_messages_ignored(cfg_dir, workspace):
     s = load(cfg_dir, BASE.replace("agent:\n", "agent:\n  max_history_messages: 10\n"), workspace)
     assert s.agent.context.window == 128_000
+
+
+def test_require_approval_auto_adds_multi_edit(cfg_dir, workspace, caplog):
+    """老用户的 require_approval 里有 edit_file 但没有 multi_edit 时自动补上（需求文档第 8 节）。"""
+    with caplog.at_level("INFO", logger="mimir.config"):
+        s = load(cfg_dir, BASE + "tools:\n  require_approval: [edit_file, run_shell]\n", workspace)
+    assert s.tools.require_approval == ["edit_file", "run_shell", "multi_edit"]
+    assert "multi_edit" in caplog.text
+
+
+def test_require_approval_without_edit_file_untouched(cfg_dir, workspace):
+    s = load(cfg_dir, BASE + "tools:\n  require_approval: [run_shell]\n", workspace)
+    assert s.tools.require_approval == ["run_shell"]
+
+
+def test_default_require_approval_includes_multi_edit(cfg_dir, workspace):
+    assert "multi_edit" in load(cfg_dir, BASE, workspace).tools.require_approval
+
+
+def test_read_options(cfg_dir, workspace):
+    s = load(cfg_dir, BASE + "tools:\n  read:\n    max_lines: 100\n    max_line_chars: 300\n", workspace)
+    assert (s.tools.read_max_lines, s.tools.read_max_line_chars) == (100, 300)
+    d = load(cfg_dir, BASE, workspace).tools
+    assert (d.read_max_lines, d.read_max_line_chars) == (500, 2000)

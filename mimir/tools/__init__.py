@@ -5,14 +5,18 @@ from langchain_core.tools import BaseTool
 
 from ..config import ToolsConfig
 from .basic import build_basic_tools
+from .context import ToolContext
 from .filesystem import build_filesystem_tools
 from .shell import build_shell_tools
 
 
-def build_tools(cfg: ToolsConfig) -> list[BaseTool]:
+def build_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTool]:
+    # 不传 ctx 时（测试里常见）也新建一份共享给所有工具，保证 FileTracker 等检查照常生效
+    if ctx is None:
+        ctx = ToolContext()
     tools: list[BaseTool] = [
         *build_basic_tools(),
-        *build_filesystem_tools(cfg),
+        *build_filesystem_tools(cfg, ctx),
         *build_shell_tools(cfg),
     ]
     disabled = set(cfg.disabled)

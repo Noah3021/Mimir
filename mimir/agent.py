@@ -13,6 +13,7 @@ from .memory import SessionStore
 from .project_context import ProjectContext, collect_project_context, latest_update, read_project_file
 from .prompts import render_system_prompt
 from .tools import build_tools
+from .tools.context import ToolContext
 from .transcript import TranscriptWriter, now_iso
 from .usage import Usage, UsageStore, summarize
 
@@ -29,7 +30,8 @@ class AgentRuntime:
         reasoning: str | None = None,
     ):
         self.settings = settings
-        self.tools = build_tools(settings.tools)
+        self.tool_ctx = ToolContext()
+        self.tools = build_tools(settings.tools, self.tool_ctx)
         self.approval = ApprovalPolicy(settings.tools.require_approval, enabled=approval_enabled)
         self.store = SessionStore(settings.memory.db_path)
         self.usage = UsageStore(self.store.conn)
@@ -196,7 +198,16 @@ class AgentRuntime:
 
     def new_session(self) -> str:
         self.thread_id = SessionStore.new_session_id()
+        self.tool_ctx.reset_session()
         return self.thread_id
+
+    def resume_session(self, thread_id: str) -> None:
+        """切换到一个已存在的会话（/resume、--continue、--resume）。
+
+        磁盘内容可能早已变化，所以和 new_session 一样清空 FileTracker 等会话绑定状态。
+        """
+        self.thread_id = thread_id
+        self.tool_ctx.reset_session()
 
     def record_turn(self, user_input: str) -> None:
         title = " ".join(user_input.split())[:40] or "(空)"

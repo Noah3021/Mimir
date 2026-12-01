@@ -40,3 +40,9 @@ def test_current_time(tools):
     out = tools["get_current_time"].invoke({"timezone": "Asia/Shanghai"})
     assert "星期" in out and "CST" in out
     assert "未知时区" in tools["get_current_time"].invoke({"timezone": "Mars/Base"})
+
+
+def test_read_only_metadata(tools):
+    """需求文档第 3.1 节：get_current_time、calculator 都是只读工具。"""
+    assert tools["get_current_time"].metadata["read_only"] is True
+    assert tools["calculator"].metadata["read_only"] is True

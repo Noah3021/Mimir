@@ -12,6 +12,7 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import Field
 
 from ..config import ToolsConfig
+from ._common import fail, set_meta, truncate_output
 
 
 def _decode(data: bytes) -> str:
@@ -68,7 +69,7 @@ def build_shell_tools(cfg: ToolsConfig) -> list[BaseTool]:
         """在工作目录中执行 shell 命令，返回退出码、标准输出和标准错误。不要执行交互式或长时间常驻的命令。"""
         pat = find_blocked_pattern(command, cfg.blocked_patterns)
         if pat is not None:
-            return f"命令包含被禁止的片段 “{pat}”，已拒绝执行。"
+            return fail(f"命令包含被禁止的片段 “{pat}”，已拒绝执行。请换一种不包含该片段的写法，或请用户手动执行。")
         timeout = max(1, min(int(timeout), 600))
         try:
             if executable:
@@ -78,7 +79,8 @@ def build_shell_tools(cfg: ToolsConfig) -> list[BaseTool]:
                 proc = subprocess.run(command, shell=True, cwd=root, capture_output=True,
                                       timeout=timeout, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
-            return f"命令执行超时（{timeout} 秒），已终止。"
+            return fail(f"命令执行超时（{timeout} 秒），已终止。"
+                        "如果命令本身就需要更久，请调大 timeout 参数（最大 600）。")
         out, err = _decode(proc.stdout).strip(), _decode(proc.stderr).strip()
         parts = [f"退出码：{proc.returncode}"]
         if out:
@@ -88,9 +90,9 @@ def build_shell_tools(cfg: ToolsConfig) -> list[BaseTool]:
         if not out and not err:
             parts.append("（无输出）")
         text = "\n".join(parts)
-        if len(text) > limit:
-            text = text[:limit] + f"\n...（输出过长，已截断，共 {len(text)} 字符）"
-        return text
+        # 阶段 3 改成 keep="head_tail" + spill_to（测试失败的汇总通常在末尾）；本阶段只统一截断实现
+        return truncate_output(text, limit, keep="head")
 
     run_shell.description += f"\n当前系统：{platform.system()}，使用的 shell：{shell_desc}，请使用该 shell 的语法。"
+    set_meta(run_shell, read_only=False, approval_default=True)
     return [run_shell]
