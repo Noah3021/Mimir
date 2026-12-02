@@ -1,6 +1,7 @@
 """Shell 命令工具：在工作目录中执行命令。"""
 from __future__ import annotations
 
+import fnmatch
 import locale
 import logging
 import os
@@ -9,7 +10,8 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
@@ -261,6 +263,131 @@ def detect_shell(
     reason = f"tools.shell.executable 指定的 {raw} 不存在，已退回 {auto_spec.display_name}"
     logger.warning(reason)
     return auto_spec, reason
+
+
+# ====================== 环境变量过滤与工作目录保持 ======================
+
+_SENSITIVE_ENV_PATTERNS = ("*_API_KEY", "*_TOKEN", "*_SECRET*", "*PASSWORD*", "MIMIR_*")
+
+
+def _is_sensitive_env_key(name: str) -> bool:
+    upper = name.upper()
+    return any(fnmatch.fnmatchcase(upper, pat) for pat in _SENSITIVE_ENV_PATTERNS)
+
+
+def _set_env_var(env: dict[str, str], key: str, value: str, *, is_win: bool) -> None:
+    if is_win:
+        target = key.lower()
+        for existing in [k for k in env if k.lower() == target and k != key]:
+            del env[existing]
+    env[key] = value
+
+
+def build_child_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    passthrough: Sequence[str] = (),
+    cwd_file: Path | None = None,
+    is_windows: bool | None = None,
+) -> dict[str, str]:
+    """构造传给子进程的环境变量：剥离敏感密钥变量，保留 passthrough 例外与固定非交互设置。"""
+    src = os.environ if base_env is None else base_env
+    is_win = (os.name == "nt") if is_windows is None else is_windows
+    allowed = {x.lower() for x in passthrough} if is_win else set(passthrough)
+
+    env: dict[str, str] = {}
+    for k, v in src.items():
+        if _is_sensitive_env_key(k):
+            key_check = k.lower() if is_win else k
+            if key_check not in allowed:
+                continue
+        env[k] = v
+
+    _set_env_var(env, "PAGER", "cat", is_win=is_win)
+    _set_env_var(env, "GIT_PAGER", "cat", is_win=is_win)
+    _set_env_var(env, "GIT_TERMINAL_PROMPT", "0", is_win=is_win)
+    if is_win:
+        _set_env_var(env, "PYTHONIOENCODING", "utf-8", is_win=is_win)
+    if cwd_file is not None:
+        # 内部变量 MIMIR_CWD_FILE 是 MIMIR_* 过滤规则的例外；统一正斜杠避免跨 shell 引号/转义问题
+        _set_env_var(env, "MIMIR_CWD_FILE", cwd_file.as_posix(), is_win=is_win)
+    return env
+
+
+class ShellSession:
+    """跨 run_shell 调用保持当前工作目录（只保持目录，不保持环境变量/函数/别名），且不能离开工作区。"""
+
+    def __init__(self, workspace: Path):
+        self.workspace = Path(workspace).resolve()
+        self._cwd = self.workspace
+        self._lock = threading.Lock()
+
+    @property
+    def cwd(self) -> Path:
+        with self._lock:
+            return self._cwd
+
+    @property
+    def is_at_root(self) -> bool:
+        with self._lock:
+            return self._cwd == self.workspace
+
+    @property
+    def relative_cwd(self) -> str:
+        with self._lock:
+            if self._cwd == self.workspace:
+                return "."
+            try:
+                return self._cwd.relative_to(self.workspace).as_posix()
+            except ValueError:
+                return "."
+
+    def reset(self) -> None:
+        with self._lock:
+            self._cwd = self.workspace
+
+    def current_cwd(self) -> tuple[Path, str | None]:
+        """返回用于启动子进程的目录；若目录已被删除，自动重置为工作区根目录并返回提示。"""
+        with self._lock:
+            if self._cwd.is_dir():
+                return self._cwd, None
+            old = self._cwd
+            self._cwd = self.workspace
+            return self.workspace, f"工作目录 {old} 已被删除，已重置为 {self.workspace}"
+
+    def update_from_file(self, cwd_file: Path) -> str | None:
+        """从本次调用的临时 cwd 文件读取最终目录并更新状态；超出工作区或目录不存在时重置并提示。"""
+        try:
+            if not cwd_file.is_file():
+                return None
+            raw = _decode(cwd_file.read_bytes()).strip().lstrip("﻿").strip()
+        except OSError:
+            return None
+        if not raw:
+            return None
+        line = raw.splitlines()[0].strip()
+        if not line:
+            return None
+        try:
+            candidate = Path(line)
+            if not candidate.is_absolute():
+                with self._lock:
+                    candidate = self._cwd / candidate
+            resolved = candidate.resolve()
+        except OSError:
+            with self._lock:
+                self._cwd = self.workspace
+            return f"工作目录 {line} 无效，已重置为 {self.workspace}"
+
+        with self._lock:
+            if not resolved.is_dir():
+                self._cwd = self.workspace
+                return f"工作目录 {line} 不存在，已重置为 {self.workspace}"
+            if not resolved.is_relative_to(self.workspace):
+                self._cwd = self.workspace
+                return f"工作目录 {line} 不在工作区内，已重置为 {self.workspace}"
+            self._cwd = resolved
+            return None
 
 
 def _decode(data: bytes) -> str:
