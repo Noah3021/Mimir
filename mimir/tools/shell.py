@@ -16,10 +16,11 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, BinaryIO, Literal
+from typing import Annotated, BinaryIO, Literal, TextIO
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import Field
@@ -411,6 +412,7 @@ class ShellSession:
 DEFAULT_MAX_CAPTURE_BYTES = 10 * 1024 * 1024
 _EMIT_INTERVAL = 0.05
 _EMIT_BYTES = 4096
+_BACKGROUND_BUFFER_BYTES = 1024 * 1024
 
 
 class _StreamDecoder:
@@ -502,12 +504,232 @@ def _spawn_process(
     )
 
 
+@dataclass(frozen=True)
+class BackgroundTaskInfo:
+    """后台任务的只读快照，供工具和界面查询。"""
+
+    task_id: str
+    command: str
+    description: str
+    cwd: Path
+    session_id: str
+    call_id: str
+    started_at: float
+    log_path: Path
+    pid: int
+    running: bool
+    returncode: int | None
+    stop_reason: str
+    error: str
+
+
+@dataclass
+class _BackgroundTask:
+    task_id: str
+    command: str
+    description: str
+    cwd: Path
+    session_id: str
+    call_id: str
+    started_at: float
+    log_path: Path
+    process: subprocess.Popen[bytes]
+    log: TextIO
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    chunks: deque[bytes] = field(default_factory=deque)
+    buffer_size: int = 0
+    output_end: int = 0
+    read_position: int = 0
+    returncode: int | None = None
+    stop_reason: str = ""
+    error: str = ""
+    thread: threading.Thread | None = None
+    finished: threading.Event = field(default_factory=threading.Event)
+
+
 class BackgroundTasks:
     """当前运行时共享的后台任务管理器。"""
 
     def __init__(self, max_background: int):
         self.max_background = max_background
         self._next_id = 1
+        self._lock = threading.Lock()
+        self._tasks: dict[str, _BackgroundTask] = {}
+        self._active: set[str] = set()
+        self._closed = False
+
+    def start(
+        self, argv: Sequence[str], *, command: str, cwd: Path, env: Mapping[str, str],
+        session_id: str, call_id: str, output_dir: Path, description: str = "",
+    ) -> BackgroundTaskInfo:
+        """创建进程并登记任务，立即返回快照。"""
+        proc = log = task = None
+        try:
+            with self._lock:
+                if self._closed:
+                    raise ValueError("后台任务管理器已关闭")
+                if len(self._active) >= self.max_background:
+                    running = "、".join(t.task_id for t in self._tasks.values() if t.task_id in self._active)
+                    raise ValueError(f"后台任务已达到上限 {self.max_background}，正在运行：{running}。请先结束任务")
+                task_id = f"bg-{self._next_id}"
+                self._next_id += 1
+                directory = output_dir / sanitize_filename_part(session_id or "default")
+                directory.mkdir(parents=True, exist_ok=True)
+                log = tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", newline="", delete=False, dir=directory,
+                    prefix=f"{sanitize_filename_part(call_id)}-{task_id}-", suffix=".log",
+                )
+                proc = _spawn_process(argv, cwd=cwd, env=env, merge_stderr=True)
+                task = _BackgroundTask(
+                    task_id=task_id, command=command, description=description, cwd=cwd,
+                    session_id=session_id, call_id=call_id, started_at=time.time(),
+                    log_path=Path(log.name), process=proc, log=log,
+                )
+                task.thread = threading.Thread(target=self._collect, args=(task,), daemon=True, name=f"mimir-{task_id}")
+                self._tasks[task_id] = task
+                self._active.add(task_id)
+                task.thread.start()
+        except BaseException:
+            if proc is not None:
+                kill_process_tree(proc)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            if log is not None:
+                log.close()
+                Path(log.name).unlink(missing_ok=True)
+            if task is not None:
+                with self._lock:
+                    self._tasks.pop(task.task_id, None)
+                    self._active.discard(task.task_id)
+            raise
+        return self._info(task)
+
+    @staticmethod
+    def _append(task: _BackgroundTask, text: str) -> None:
+        data = text.encode("utf-8")
+        task.chunks.append(data)
+        task.buffer_size += len(data)
+        task.output_end += len(data)
+        while task.buffer_size > _BACKGROUND_BUFFER_BYTES:
+            first = task.chunks.popleft()
+            excess = task.buffer_size - _BACKGROUND_BUFFER_BYTES
+            if len(first) <= excess:
+                task.buffer_size -= len(first)
+                continue
+            kept = first[excess:]
+            # 缓冲起点保持在 UTF-8 字符边界，读取时不产生半个中文字符
+            while kept and kept[0] & 0xC0 == 0x80:
+                kept = kept[1:]
+            task.buffer_size -= len(first) - len(kept)
+            if kept:
+                task.chunks.appendleft(kept)
+
+    def _collect(self, task: _BackgroundTask) -> None:
+        cleaner = _AnsiStripper()
+
+        def receive(raw: bytes, text: str) -> None:
+            plain = cleaner.feed(text)
+            if plain:
+                with task.lock:
+                    self._append(task, plain)
+                    task.log.write(plain)
+                    task.log.flush()
+
+        try:
+            _read_process_output(task.process.stdout, receive)
+            task.process.wait()
+        except Exception as exc:
+            with task.lock:
+                task.error = f"采集后台输出失败：{exc}"
+            kill_process_tree(task.process)
+        finally:
+            try:
+                task.process.stdout.close()
+                task.log.close()
+            except OSError as exc:
+                with task.lock:
+                    task.error = task.error or f"关闭后台输出失败：{exc}"
+            with self._lock, task.lock:
+                task.returncode = task.process.returncode
+                self._active.discard(task.task_id)
+                task.finished.set()
+
+    def _get(self, task_id: str) -> _BackgroundTask:
+        with self._lock:
+            task = self._tasks.get(task_id)
+        if task is None:
+            raise ValueError(f"找不到后台任务 {task_id}，请用 /tasks 查看任务 ID")
+        return task
+
+    @staticmethod
+    def _info_locked(task: _BackgroundTask) -> BackgroundTaskInfo:
+        return BackgroundTaskInfo(
+            task_id=task.task_id, command=task.command, description=task.description,
+            cwd=task.cwd, session_id=task.session_id, call_id=task.call_id,
+            started_at=task.started_at, log_path=task.log_path, pid=task.process.pid,
+            running=not task.finished.is_set(), returncode=task.returncode,
+            stop_reason=task.stop_reason, error=task.error,
+        )
+
+    def _info(self, task: _BackgroundTask) -> BackgroundTaskInfo:
+        with task.lock:
+            return self._info_locked(task)
+
+    def list_tasks(self) -> list[BackgroundTaskInfo]:
+        """按启动顺序列出任务，不消费输出。"""
+        with self._lock:
+            tasks = list(self._tasks.values())
+        return [self._info(task) for task in tasks]
+
+    def running_count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+    def read(self, task_id: str, filter: str = "") -> tuple[BackgroundTaskInfo, str, bool]:
+        """返回任务快照、新增输出、是否因环形缓冲覆盖而省略过内容。"""
+        try:
+            pattern = re.compile(filter) if filter else None
+        except re.error as exc:
+            raise ValueError(f"正则语法错误：{exc}") from exc
+        task = self._get(task_id)
+        with task.lock:
+            start = task.output_end - task.buffer_size
+            omitted = task.read_position < start
+            offset = max(task.read_position, start) - start
+            data = b"".join(task.chunks)[offset:]
+            task.read_position = task.output_end
+            info = self._info_locked(task)
+        text = data.decode("utf-8")
+        if pattern is not None:
+            text = "".join(line for line in text.splitlines(keepends=True) if pattern.search(line))
+        return info, text, omitted
+
+    def stop(self, task_id: str, *, reason: str = "用户结束") -> tuple[BackgroundTaskInfo, str, bool]:
+        """结束任务进程树，等待输出采集完成并读取最后输出。"""
+        task = self._get(task_id)
+        with task.lock:
+            running = not task.finished.is_set()
+            first_stop = running and not task.stop_reason
+            if first_stop:
+                task.stop_reason = reason
+        if first_stop:
+            kill_process_tree(task.process)
+        if running:
+            task.thread.join(timeout=5)
+            if not task.finished.is_set():
+                raise RuntimeError(f"后台任务 {task_id} 的输出线程尚未结束")
+        return self.read(task_id)
+
+    def close(self) -> None:
+        """关闭管理器并结束全部后台任务，允许重复调用。"""
+        with self._lock:
+            self._closed = True
+            tasks = [task_id for task_id in self._tasks if task_id in self._active]
+        for task_id in tasks:
+            try:
+                self.stop(task_id, reason="Mimir 退出")
+            except Exception:
+                logger.exception("结束后台任务 %s 失败", task_id)
 
 
 @dataclass
