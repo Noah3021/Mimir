@@ -196,9 +196,11 @@ def test_build_argv_all_four_kinds():
     assert "trap " in sh.build_argv("echo 1", track_cwd=True)[2]
 
     pwsh = ShellSpec(kind="pwsh", executable="pwsh", display_name="PowerShell")
-    assert pwsh.build_argv("Get-Location", track_cwd=False) == [
-        "pwsh", "-NoProfile", "-NonInteractive", "-Command", "Get-Location",
-    ]
+    pwsh_raw = pwsh.build_argv("Get-Location", track_cwd=False)
+    assert pwsh_raw[:4] == ["pwsh", "-NoProfile", "-NonInteractive", "-Command"]
+    assert "Get-Location\n$__mimir_ok = $?" in pwsh_raw[4]
+    assert "exit $LASTEXITCODE" in pwsh_raw[4]
+    assert "WriteAllText" not in pwsh_raw[4] and "MIMIR_CWD_FILE" not in pwsh_raw[4]
     pwsh_track = pwsh.build_argv("cd sub", track_cwd=True)
     assert pwsh_track[:4] == ["pwsh", "-NoProfile", "-NonInteractive", "-Command"]
     assert "WriteAllText" in pwsh_track[4] and "UTF8Encoding" in pwsh_track[4] and "LASTEXITCODE" in pwsh_track[4]

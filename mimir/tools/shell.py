@@ -1,6 +1,7 @@
 """Shell 命令工具：在工作目录中执行命令。"""
 from __future__ import annotations
 
+import codecs
 import fnmatch
 import locale
 import logging
@@ -18,7 +19,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, Literal
+from typing import Annotated, BinaryIO, Literal
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import Field
@@ -66,21 +67,24 @@ class ShellSpec:
             return [self.executable, "-c", cmd]
         if self.kind == "pwsh":
             if track_cwd:
-                cmd = (
-                    "$global:LASTEXITCODE = 0\n"
-                    "$__mimir_ok = $false\n"
+                body = (
                     "try {\n"
                     f"{command}\n"
                     "$__mimir_ok = $?\n"
                     "} finally {\n"
                     f"{_PWSH_CWD_FINALLY}\n"
                     "}\n"
-                    "if (-not $__mimir_ok) { "
-                    "if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } else { exit 1 } "
-                    "}"
                 )
             else:
-                cmd = command
+                body = f"{command}\n$__mimir_ok = $?\n"
+            cmd = (
+                "$global:LASTEXITCODE = 0\n"
+                "$__mimir_ok = $false\n"
+                f"{body}"
+                "if (-not $__mimir_ok) { "
+                "if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } else { exit 1 } "
+                "}"
+            )
             return [self.executable, "-NoProfile", "-NonInteractive", "-Command", cmd]
         # cmd：没有可靠的退出钩子，不包装
         return [self.executable, "/d", "/s", "/c", command]
@@ -409,6 +413,95 @@ _EMIT_INTERVAL = 0.05
 _EMIT_BYTES = 4096
 
 
+class _StreamDecoder:
+    """增量解码子进程输出，UTF-8 失败时沿用本地编码回退。"""
+
+    def __init__(self):
+        self._decoder = codecs.getincrementaldecoder("utf-8")()
+
+    def decode(self, data: bytes, *, final: bool = False) -> str:
+        pending = self._decoder.getstate()[0]
+        try:
+            return self._decoder.decode(data, final=final)
+        except UnicodeDecodeError:
+            encoding = locale.getpreferredencoding(False) or "utf-8"
+            self._decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+            return self._decoder.decode(pending + data, final=final)
+
+
+class _AnsiStripper:
+    """按流剥离 ANSI 控制序列，保留跨块的解析状态。"""
+
+    def __init__(self):
+        self._state = "text"
+
+    def feed(self, text: str) -> str:
+        out = []
+        for char in text:
+            if self._state == "text":
+                if char == "\x1b":
+                    self._state = "escape"
+                else:
+                    out.append(char)
+            elif self._state == "escape":
+                if char == "[":
+                    self._state = "csi"
+                elif char == "]":
+                    self._state = "osc"
+                elif char in "()":
+                    self._state = "charset"
+                else:
+                    self._state = "text"
+            elif self._state == "csi":
+                if "@" <= char <= "~":
+                    self._state = "text"
+            elif self._state == "osc":
+                if char == "\x07":
+                    self._state = "text"
+                elif char == "\x1b":
+                    self._state = "osc_escape"
+            elif self._state == "osc_escape":
+                if char == "\\":
+                    self._state = "text"
+                elif char != "\x1b":
+                    self._state = "osc"
+            else:  # 字符集选择的最后一个字符
+                self._state = "text"
+        return "".join(out)
+
+
+def _read_process_output(stream: BinaryIO, receive: Callable[[bytes, str], None]) -> None:
+    """读取二进制管道，把原始字节和增量解码后的文本交给采集方。"""
+    decoder = _StreamDecoder()
+    read_fn = getattr(stream, "read1", stream.read)
+    while True:
+        try:
+            chunk = read_fn(4096)
+        except (OSError, ValueError):
+            break
+        if not chunk:
+            break
+        receive(chunk, decoder.decode(chunk))
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        receive(b"", tail)
+
+
+def _spawn_process(
+    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], merge_stderr: bool = False,
+) -> subprocess.Popen[bytes]:
+    """按统一进程组规则启动命令，后台任务可合并标准输出和标准错误。"""
+    popen_kw: dict = {}
+    if os.name == "nt":
+        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kw["start_new_session"] = True
+    return subprocess.Popen(
+        list(argv), cwd=str(cwd), env=dict(env), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE, **popen_kw,
+    )
+
+
 class BackgroundTasks:
     """当前运行时共享的后台任务管理器。"""
 
@@ -487,22 +580,8 @@ def run_process(
     max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
 ) -> ProcessResult:
     """启动独立进程组执行 argv，双线程读 stdout/stderr 防死锁，支持超时、取消中断与实时输出合并。"""
-    popen_kw: dict = {}
-    if os.name == "nt":
-        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kw["start_new_session"] = True
-
     started = time.monotonic()
-    proc = subprocess.Popen(
-        list(argv),
-        cwd=str(cwd),
-        env=dict(env),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        **popen_kw,
-    )
+    proc = _spawn_process(argv, cwd=cwd, env=env)
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
@@ -531,32 +610,25 @@ def run_process(
 
     def reader(stream, target: list[bytes]) -> None:
         captured = 0
-        read_fn = getattr(stream, "read1", stream.read)
-        while True:
-            try:
-                chunk = read_fn(4096)
-            except (OSError, ValueError):
-                break
-            if not chunk:
-                break
-            if captured < max_capture_bytes:
-                remain = max_capture_bytes - captured
-                if len(chunk) <= remain:
-                    target.append(chunk)
-                    captured += len(chunk)
-                else:
+
+        def receive(chunk: bytes, text: str) -> None:
+            nonlocal captured
+            if chunk:
+                if captured < max_capture_bytes:
+                    remain = max_capture_bytes - captured
                     target.append(chunk[:remain])
-                    captured = max_capture_bytes
+                    captured += min(len(chunk), remain)
+                    if len(chunk) > remain:
+                        truncated_flag[0] = True
+                else:
+                    # 超出采集上限后继续抽干管道，避免子进程阻塞
                     truncated_flag[0] = True
-            else:
-                # 超出采集上限后仍持续抽干管道，避免子进程阻塞在写管道上
-                truncated_flag[0] = True
-            if on_output is not None:
-                text = _decode(chunk)
-                if text:
-                    with emit_lock:
-                        emit_buf.append(text)
-                        emit_size[0] += len(text)
+            if on_output is not None and text:
+                with emit_lock:
+                    emit_buf.append(text)
+                    emit_size[0] += len(text)
+
+        _read_process_output(stream, receive)
 
     t_out = threading.Thread(target=reader, args=(proc.stdout, out_chunks), daemon=True)
     t_err = threading.Thread(target=reader, args=(proc.stderr, err_chunks), daemon=True)

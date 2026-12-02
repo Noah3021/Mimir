@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import sys
 import threading
 import time
 from pathlib import Path
 
-from mimir.tools.shell import run_process
+import pytest
+
+from mimir.tools.shell import ShellSpec, _AnsiStripper, _read_process_output, _spawn_process, run_process
 
 
 def _pid_alive(pid: int) -> bool:
@@ -156,3 +159,62 @@ def test_max_capture_bytes_drains_pipe_without_deadlock(workspace):
     assert res.returncode == 0
     assert res.truncated_capture is True
     assert len(res.stdout) == 1024
+
+
+def test_spawn_process_merges_stdout_and_stderr(workspace):
+    script = "import sys; print('out', flush=True); print('err', file=sys.stderr, flush=True)"
+    with _spawn_process([sys.executable, "-u", "-c", script], cwd=workspace,
+                        env=os.environ, merge_stderr=True) as proc:
+        chunks = []
+        _read_process_output(proc.stdout, lambda raw, text: chunks.append(text))
+        assert proc.wait(timeout=5) == 0
+    assert "".join(chunks).replace("\r\n", "\n") == "out\nerr\n"
+    assert proc.stderr is None
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "gbk"])
+def test_output_decodes_chinese_split_between_chunks(monkeypatch, encoding):
+    text = "中文末行"
+    chunks = iter(bytes([b]) for b in text.encode(encoding))
+
+    class Stream:
+        def read(self, size):
+            return next(chunks, b"")
+
+    monkeypatch.setattr("mimir.tools.shell.locale.getpreferredencoding", lambda _: "gbk")
+    received = []
+    _read_process_output(Stream(), lambda raw, decoded: received.append(decoded))
+    assert "".join(received) == text
+
+
+@pytest.mark.parametrize("control", [
+    "\x1b[31m", "\x1b[0m", "\x1b]0;窗口标题\x07", "\x1b]8;;https://example.com\x1b\\", "\x1b(B",
+])
+def test_ansi_stripper_handles_split_sequences(control):
+    cleaner = _AnsiStripper()
+    assert "".join(cleaner.feed(c) for c in f"前{control}后") == "前后"
+
+
+def test_streamed_chinese_matches_final_output_without_newline(workspace):
+    chunks = []
+    script = "import sys; sys.stdout.buffer.write(('中' * 5000).encode('utf-8')); sys.stdout.flush()"
+    res = run_process([sys.executable, "-u", "-c", script], cwd=workspace,
+                      env=os.environ, timeout=10, on_output=chunks.append)
+    assert res.returncode == 0
+    assert res.stdout == "中" * 5000
+    assert "".join(chunks) == res.stdout
+
+
+@pytest.mark.skipif(not (shutil.which("pwsh") or shutil.which("powershell")), reason="需要 PowerShell")
+@pytest.mark.parametrize("command, expected", [
+    ("& '{python}' -c 'import sys; sys.exit(7)'", 7),
+    ("exit 9", 9),
+    ("Write-Error 'expected error'", 1),
+])
+def test_powershell_exit_code_without_cwd_tracking(workspace, command, expected):
+    executable = shutil.which("pwsh") or shutil.which("powershell")
+    spec = ShellSpec(kind="pwsh", executable=executable, display_name="PowerShell")
+    python = sys.executable.replace("'", "''")
+    argv = spec.build_argv(command.format(python=python), track_cwd=False)
+    res = run_process(argv, cwd=workspace, env=os.environ, timeout=10)
+    assert res.returncode == expected
