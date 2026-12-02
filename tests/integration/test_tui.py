@@ -15,9 +15,10 @@ from rich.console import Console
 from mimir.agent import AgentRuntime
 from mimir.cli import AgentCLI, banner_renderable
 from mimir.config import load_settings
-from mimir.tui import FixedInputUI, cache_text, context_bar
+from mimir.tui import FixedInputUI, FooterState, cache_text, context_bar
 from mimir.usage import Usage
-from tests.fakes import ScriptedChatModel, tool_call
+from tests.fakes import ScriptedChatModel, tool_call, tool_calls
+from tests.unit.test_tools_shell import _py_exec
 
 CONFIG = """
 agent:
@@ -156,13 +157,24 @@ def test_cache_text_is_session_cumulative():
 def test_footer_order(cli):
     """底部一行从左到右：审批 │ 上下文 │ 缓存，紧挨着排，不再把进度条推到最右边。"""
     ui = FixedInputUI(cli, output=RecordingOutput())
-    ui.footer_state = (True, (16_000, 128_000), Usage(input=16_000, cache_read=12_000))
+    ui.footer_state = FooterState(True, (16_000, 128_000), Usage(input=16_000, cache_read=12_000))
     text = plain(ui._footer_fragments())
     assert text.startswith("  审批：开启  │  上下文 ")
     assert text.index("上下文") < text.index("缓存 75% · 命中 12.0k")
     assert "   " not in text.split("│")[-1].strip()  # 末尾没有填充空格
-    ui.footer_state = (False, None, None)
+    ui.footer_state = FooterState(False, None, None)
     assert plain(ui._footer_fragments()) == "  审批：关闭  │  上下文 —  │  缓存 —"
+
+
+def test_footer_background_count_preserved_when_other_fields_change(cli):
+    ui = FixedInputUI(cli, output=RecordingOutput())
+    ui.footer_state = FooterState(True, None, None, "sub", 2)
+    assert "Shell: sub  │  后台任务 2" in plain(ui._footer_fragments())
+    ui.end_stream()
+    assert ui.footer_state.background_count == 2
+    ui.toggle_approval()
+    assert ui.footer_state.background_count == 2
+    assert "后台任务 2" in plain(ui._footer_fragments())
 
 
 def render(renderable, width):
@@ -461,3 +473,35 @@ def test_footer_shows_shell_cwd_and_resets_on_new_session(cli, model, workspace)
     assert "进入子目录" in text
     assert "Shell: sub" in seen["after_cd"]
     assert "Shell:" not in seen["after_new"]
+
+
+def test_background_count_updates_while_idle_and_survives_new_session(cli, model, tmp_path):
+    gate = tmp_path / "finish-background"
+    script = (
+        "import pathlib, time\n"
+        "print('ready', flush=True)\n"
+        f"while not pathlib.Path({str(gate)!r}).exists(): time.sleep(0.02)\n"
+    )
+    kind = cli.rt.tool_ctx.shell_spec.kind
+    model.script = [tool_calls(
+        ("run_shell", {"command": _py_exec(kind, script), "run_in_background": True}, "bg-start-1"),
+        ("run_shell", {"command": _py_exec(kind, "import time; time.sleep(60)"),
+                       "run_in_background": True}, "bg-start-2"),
+    ), "两个任务已启动"]
+
+    def check_two(ui, pipe):
+        assert wait_for(lambda: not ui.running and ui.footer_state.background_count == 2)
+        assert "后台任务 2" in plain(ui._footer_fragments())
+
+    def finish_while_idle(ui, pipe):
+        assert wait_for(lambda: not ui.running and ui.footer_state.background_count == 1)
+        calls = len(model.calls)
+        assert not ui.hint
+        gate.write_text("done", encoding="utf-8")
+        assert wait_for(lambda: ui.footer_state.background_count == 0)
+        assert "后台任务" not in plain(ui._footer_fragments())
+        assert len(model.calls) == calls
+        assert not ui.running
+
+    drive(cli, send("启动后台任务", 1), check_two, send("/new", 2), check_two,
+          send("/tasks kill bg-2", 3), finish_while_idle)
