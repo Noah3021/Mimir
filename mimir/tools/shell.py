@@ -8,9 +8,11 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -388,6 +390,217 @@ class ShellSession:
                 return f"工作目录 {line} 不在工作区内，已重置为 {self.workspace}"
             self._cwd = resolved
             return None
+
+
+# ====================== 进程执行引擎 ======================
+
+DEFAULT_MAX_CAPTURE_BYTES = 10 * 1024 * 1024
+_EMIT_INTERVAL = 0.05
+_EMIT_BYTES = 4096
+
+
+@dataclass
+class ProcessResult:
+    """run_process 的执行结果。stdout / stderr 保留原始 ANSI 序列，由上层决定是否剥离。"""
+    returncode: int | None
+    stdout: str
+    stderr: str
+    elapsed: float
+    timed_out: bool = False
+    cancelled: bool = False
+    truncated_capture: bool = False
+
+
+def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """结束子进程及其派生的整棵进程树。"""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+
+    # Unix：start_new_session=True 使 proc.pid 成为独立进程组 ID，直接向进程组发信号
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_process(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout: float,
+    cancel_event: threading.Event | None = None,
+    on_output: Callable[[str], None] | None = None,
+    max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
+) -> ProcessResult:
+    """启动独立进程组执行 argv，双线程读 stdout/stderr 防死锁，支持超时、取消中断与实时输出合并。"""
+    popen_kw: dict = {}
+    if os.name == "nt":
+        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kw["start_new_session"] = True
+
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        list(argv),
+        cwd=str(cwd),
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **popen_kw,
+    )
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    truncated_flag = [False]
+
+    emit_lock = threading.Lock()
+    callback_lock = threading.Lock()
+    emit_buf: list[str] = []
+    emit_size = [0]
+    last_emit = [started]
+
+    def flush_emit(force: bool = False) -> None:
+        if on_output is None:
+            return
+        now = time.monotonic()
+        with emit_lock:
+            if not emit_buf:
+                return
+            if not force and emit_size[0] < _EMIT_BYTES and (now - last_emit[0]) < _EMIT_INTERVAL:
+                return
+            payload = "".join(emit_buf)
+            emit_buf.clear()
+            emit_size[0] = 0
+            last_emit[0] = now
+        with callback_lock:
+            on_output(payload)
+
+    def reader(stream, target: list[bytes]) -> None:
+        captured = 0
+        read_fn = getattr(stream, "read1", stream.read)
+        while True:
+            try:
+                chunk = read_fn(4096)
+            except (OSError, ValueError):
+                break
+            if not chunk:
+                break
+            if captured < max_capture_bytes:
+                remain = max_capture_bytes - captured
+                if len(chunk) <= remain:
+                    target.append(chunk)
+                    captured += len(chunk)
+                else:
+                    target.append(chunk[:remain])
+                    captured = max_capture_bytes
+                    truncated_flag[0] = True
+            else:
+                # 超出采集上限后仍持续抽干管道，避免子进程阻塞在写管道上
+                truncated_flag[0] = True
+            if on_output is not None:
+                text = _decode(chunk)
+                if text:
+                    with emit_lock:
+                        emit_buf.append(text)
+                        emit_size[0] += len(text)
+                    flush_emit(force=False)
+
+    t_out = threading.Thread(target=reader, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=reader, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    cancelled = False
+    deadline = started + max(0.01, float(timeout))
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                kill_process_tree(proc)
+                break
+            if proc.poll() is not None:
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                kill_process_tree(proc)
+                break
+            flush_emit(force=False)
+            step = min(0.05, max(0.005, deadline - now))
+            if cancel_event is not None:
+                cancel_event.wait(timeout=step)
+            else:
+                try:
+                    proc.wait(timeout=step)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+    except KeyboardInterrupt:
+        kill_process_tree(proc)
+        raise
+    finally:
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        for s in (proc.stdout, proc.stderr):
+            if s is not None:
+                try:
+                    s.close()
+                except (OSError, ValueError):
+                    pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+    flush_emit(force=True)
+    return ProcessResult(
+        returncode=proc.returncode,
+        stdout=_decode(b"".join(out_chunks)),
+        stderr=_decode(b"".join(err_chunks)),
+        elapsed=time.monotonic() - started,
+        timed_out=timed_out,
+        cancelled=cancelled,
+        truncated_capture=truncated_flag[0],
+    )
 
 
 def _decode(data: bytes) -> str:
