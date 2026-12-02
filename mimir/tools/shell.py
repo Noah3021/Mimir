@@ -1,18 +1,614 @@
 """Shell 命令工具：在工作目录中执行命令。"""
 from __future__ import annotations
 
+import fnmatch
 import locale
+import logging
 import os
 import platform
 import re
+import shutil
+import signal
 import subprocess
-from typing import Annotated
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Annotated, Literal
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import Field
 
 from ..config import ToolsConfig
-from ._common import fail, set_meta, truncate_output
+from ._common import (
+    ToolResult,
+    current_tool_call_id,
+    fail,
+    sanitize_filename_part,
+    set_meta,
+    strip_ansi,
+    truncate_output,
+)
+from .context import ToolContext
+
+logger = logging.getLogger(__name__)
+
+ShellKind = Literal["bash", "sh", "pwsh", "cmd"]
+
+_BASH_CWD_TRAP = "trap 'pwd -W > \"$MIMIR_CWD_FILE\" 2>/dev/null || pwd -P > \"$MIMIR_CWD_FILE\"' EXIT"
+_PWSH_CWD_FINALLY = (
+    "if ($env:MIMIR_CWD_FILE) { "
+    "[System.IO.File]::WriteAllText("
+    "$env:MIMIR_CWD_FILE, (Get-Location).ProviderPath, [System.Text.UTF8Encoding]::new($false)"
+    ") }"
+)
+
+
+@dataclass(frozen=True)
+class ShellSpec:
+    """检测出的 Shell 规格，构建工具时确定一次，整个运行期间不变。"""
+    kind: ShellKind
+    executable: str
+    display_name: str
+    is_git_bash: bool = False
+    fallback_from_git_bash: bool = False
+
+    def build_argv(self, command: str, *, track_cwd: bool) -> list[str]:
+        """按 shell 类型拼装子进程参数列表；track_cwd=True 时包装退出钩子写入 MIMIR_CWD_FILE。"""
+        if self.kind in ("bash", "sh"):
+            cmd = command.replace("\r\n", "\n")
+            if track_cwd:
+                cmd = f"{_BASH_CWD_TRAP}\n{cmd}"
+            return [self.executable, "-c", cmd]
+        if self.kind == "pwsh":
+            if track_cwd:
+                cmd = (
+                    "$global:LASTEXITCODE = 0\n"
+                    "$__mimir_ok = $false\n"
+                    "try {\n"
+                    f"{command}\n"
+                    "$__mimir_ok = $?\n"
+                    "} finally {\n"
+                    f"{_PWSH_CWD_FINALLY}\n"
+                    "}\n"
+                    "if (-not $__mimir_ok) { "
+                    "if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } else { exit 1 } "
+                    "}"
+                )
+            else:
+                cmd = command
+            return [self.executable, "-NoProfile", "-NonInteractive", "-Command", cmd]
+        # cmd：没有可靠的退出钩子，不包装
+        return [self.executable, "/d", "/s", "/c", command]
+
+    def syntax_hint(self) -> str:
+        """给模型的语法提示（写入工具描述，整个会话内保持稳定）。"""
+        if self.is_git_bash:
+            return "请使用 bash 语法；路径用 / 分隔，Windows 盘符写成 /d/...（例如 /d/project）。"
+        if self.kind == "bash":
+            return "请使用 bash 语法。"
+        if self.kind == "sh":
+            return "请使用 POSIX sh 语法。"
+        if self.kind == "pwsh":
+            return "请使用 PowerShell 语法。"
+        return "请使用 cmd.exe 语法；当前 shell 不保留 cd，需要切换目录时请在同一条命令里用 `cd /d 目录 && 命令`。"
+
+
+def _is_windows_platform(platform_name: str) -> bool:
+    return platform_name.lower().startswith("win")
+
+
+def _env_get(env: Mapping[str, str], name: str, *, is_win: bool) -> str | None:
+    if name in env:
+        return env[name]
+    if is_win:
+        target = name.lower()
+        for k, v in env.items():
+            if k.lower() == target:
+                return v
+    return None
+
+
+def _is_wsl_bash(path_str: str) -> bool:
+    """识别 Windows System32 / Sysnative 下的 WSL bash 入口，避免 auto 模式误选。"""
+    norm = path_str.replace("\\", "/").lower()
+    return norm.endswith("/system32/bash.exe") or norm.endswith("/sysnative/bash.exe") or norm in (
+        "system32/bash.exe",
+        "sysnative/bash.exe",
+    )
+
+
+def _infer_shell_kind(executable: str, *, is_win: bool) -> tuple[ShellKind, str]:
+    """根据可执行文件名主干推断 shell 类型与展示名称。"""
+    stem = (PureWindowsPath(executable).stem if is_win else PurePosixPath(executable).stem).lower()
+    if stem in ("bash", "zsh"):
+        return "bash", stem
+    if stem in ("sh", "dash", "ash", "ksh"):
+        return "sh", stem
+    if stem in ("pwsh", "powershell"):
+        return "pwsh", "PowerShell"
+    if stem == "cmd":
+        return "cmd", "cmd.exe"
+    return "sh", stem or executable
+
+
+def _default_git_exec_path() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "--exec-path"],
+            capture_output=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = _decode(proc.stdout).strip()
+    return out or None
+
+
+def _find_git_bash_windows(
+    *,
+    environ: Mapping[str, str],
+    exists: Callable[[Path], bool],
+    run_git_exec_path: Callable[[], str | None],
+) -> str | None:
+    """Windows 下查找 Git Bash：git --exec-path 向上推导 → 常见安装路径；严格排除 WSL bash。"""
+    candidates: list[PureWindowsPath] = []
+    exec_path = run_git_exec_path()
+    if exec_path:
+        p = PureWindowsPath(exec_path)
+        for parent in (p, *p.parents):
+            candidates.append(parent / "bin" / "bash.exe")
+    candidates.append(PureWindowsPath(r"C:\Program Files\Git\bin\bash.exe"))
+    local_app = _env_get(environ, "LOCALAPPDATA", is_win=True)
+    if local_app:
+        candidates.append(PureWindowsPath(local_app) / "Programs" / "Git" / "bin" / "bash.exe")
+    pf86 = _env_get(environ, "ProgramFiles(x86)", is_win=True)
+    if pf86:
+        candidates.append(PureWindowsPath(pf86) / "Git" / "bin" / "bash.exe")
+
+    seen: set[str] = set()
+    for cand in candidates:
+        raw = str(cand)
+        key = raw.replace("/", "\\").lower()
+        if key in seen or _is_wsl_bash(raw):
+            continue
+        seen.add(key)
+        if exists(Path(raw)):
+            return raw
+    return None
+
+
+def _detect_auto_shell(
+    *,
+    is_win: bool,
+    environ: Mapping[str, str],
+    which: Callable[[str], str | None],
+    exists: Callable[[Path], bool],
+    run_git_exec_path: Callable[[], str | None],
+) -> tuple[ShellSpec, str | None]:
+    if is_win:
+        git_bash = _find_git_bash_windows(environ=environ, exists=exists, run_git_exec_path=run_git_exec_path)
+        if git_bash:
+            return ShellSpec(kind="bash", executable=git_bash, display_name="Git Bash", is_git_bash=True), None
+        for candidate in ("pwsh", "powershell"):
+            found = which(candidate)
+            if found:
+                spec = ShellSpec(
+                    kind="pwsh",
+                    executable=found,
+                    display_name="PowerShell",
+                    fallback_from_git_bash=True,
+                )
+                return spec, "未找到 Git Bash，Shell 命令将使用 PowerShell"
+        cmd_exe = which("cmd.exe") or which("cmd") or _env_get(environ, "COMSPEC", is_win=True) or "cmd.exe"
+        spec = ShellSpec(
+            kind="cmd",
+            executable=cmd_exe,
+            display_name="cmd.exe",
+            fallback_from_git_bash=True,
+        )
+        return spec, "未找到 Git Bash，Shell 命令将使用 cmd.exe"
+
+    user_shell = (_env_get(environ, "SHELL", is_win=False) or "").strip()
+    if user_shell and exists(Path(user_shell)):
+        kind, display = _infer_shell_kind(user_shell, is_win=False)
+        return ShellSpec(kind=kind, executable=user_shell, display_name=display), None
+    return ShellSpec(kind="sh", executable="/bin/sh", display_name="sh"), None
+
+
+def detect_shell(
+    setting: str | None = "auto",
+    *,
+    platform_name: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    exists: Callable[[Path], bool] = Path.exists,
+    run_git_exec_path: Callable[[], str | None] | None = None,
+) -> tuple[ShellSpec, str | None]:
+    """根据配置检测可用的 Shell，返回 (ShellSpec, 提示或退回原因)。
+
+    - setting 为 None / "" / "auto" 时按平台自动选择：
+      Windows 优先 Git Bash（排除 System32/Sysnative 下的 WSL bash），其次 pwsh / powershell / cmd.exe；
+      Unix 优先 $SHELL，否则 /bin/sh。
+    - 显式指定路径或命令名时校验存在性；不存在时记录警告日志并退回 auto。
+    """
+    is_win = _is_windows_platform(platform_name or sys.platform)
+    env = os.environ if environ is None else environ
+    git_exec = _default_git_exec_path if run_git_exec_path is None else run_git_exec_path
+
+    raw = (setting or "").strip()
+    if not raw or raw.lower() == "auto":
+        return _detect_auto_shell(
+            is_win=is_win, environ=env, which=which, exists=exists, run_git_exec_path=git_exec,
+        )
+
+    # 显式指定：含路径分隔符或盘符时直接查文件系统，否则先走 PATH 再查相对路径
+    has_sep = ("/" in raw) or ("\\" in raw) or (is_win and bool(PureWindowsPath(raw).drive))
+    resolved: str | None = None
+    if has_sep:
+        if exists(Path(raw)):
+            resolved = raw
+    else:
+        found = which(raw)
+        if found:
+            resolved = found
+        elif exists(Path(raw)):
+            resolved = raw
+
+    if resolved is not None:
+        kind, display = _infer_shell_kind(resolved, is_win=is_win)
+        is_git_bash = is_win and kind == "bash" and not _is_wsl_bash(resolved) and "git" in resolved.lower()
+        if is_git_bash:
+            display = "Git Bash"
+        return ShellSpec(kind=kind, executable=resolved, display_name=display, is_git_bash=is_git_bash), None
+
+    auto_spec, _ = _detect_auto_shell(
+        is_win=is_win, environ=env, which=which, exists=exists, run_git_exec_path=git_exec,
+    )
+    reason = f"tools.shell.executable 指定的 {raw} 不存在，已退回 {auto_spec.display_name}"
+    logger.warning(reason)
+    return auto_spec, reason
+
+
+# ====================== 环境变量过滤与工作目录保持 ======================
+
+_SENSITIVE_ENV_PATTERNS = ("*_API_KEY", "*_TOKEN", "*_SECRET*", "*PASSWORD*", "MIMIR_*")
+
+
+def _is_sensitive_env_key(name: str) -> bool:
+    upper = name.upper()
+    return any(fnmatch.fnmatchcase(upper, pat) for pat in _SENSITIVE_ENV_PATTERNS)
+
+
+def _set_env_var(env: dict[str, str], key: str, value: str, *, is_win: bool) -> None:
+    if is_win:
+        target = key.lower()
+        for existing in [k for k in env if k.lower() == target and k != key]:
+            del env[existing]
+    env[key] = value
+
+
+def build_child_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    passthrough: Sequence[str] = (),
+    cwd_file: Path | None = None,
+    is_windows: bool | None = None,
+) -> dict[str, str]:
+    """构造传给子进程的环境变量：剥离敏感密钥变量，保留 passthrough 例外与固定非交互设置。"""
+    src = os.environ if base_env is None else base_env
+    is_win = (os.name == "nt") if is_windows is None else is_windows
+    allowed = {x.lower() for x in passthrough} if is_win else set(passthrough)
+
+    env: dict[str, str] = {}
+    for k, v in src.items():
+        if _is_sensitive_env_key(k):
+            key_check = k.lower() if is_win else k
+            if key_check not in allowed:
+                continue
+        env[k] = v
+
+    _set_env_var(env, "PAGER", "cat", is_win=is_win)
+    _set_env_var(env, "GIT_PAGER", "cat", is_win=is_win)
+    _set_env_var(env, "GIT_TERMINAL_PROMPT", "0", is_win=is_win)
+    if is_win:
+        _set_env_var(env, "PYTHONIOENCODING", "utf-8", is_win=is_win)
+    if cwd_file is not None:
+        # 内部变量 MIMIR_CWD_FILE 是 MIMIR_* 过滤规则的例外；统一正斜杠避免跨 shell 引号/转义问题
+        _set_env_var(env, "MIMIR_CWD_FILE", cwd_file.as_posix(), is_win=is_win)
+    return env
+
+
+class ShellSession:
+    """跨 run_shell 调用保持当前工作目录（只保持目录，不保持环境变量/函数/别名），且不能离开工作区。"""
+
+    def __init__(self, workspace: Path):
+        self.workspace = Path(workspace).resolve()
+        self._cwd = self.workspace
+        self._lock = threading.Lock()
+
+    @property
+    def cwd(self) -> Path:
+        with self._lock:
+            return self._cwd
+
+    @property
+    def is_at_root(self) -> bool:
+        with self._lock:
+            return self._cwd == self.workspace
+
+    @property
+    def relative_cwd(self) -> str:
+        with self._lock:
+            if self._cwd == self.workspace:
+                return "."
+            try:
+                return self._cwd.relative_to(self.workspace).as_posix()
+            except ValueError:
+                return "."
+
+    def reset(self) -> None:
+        with self._lock:
+            self._cwd = self.workspace
+
+    def current_cwd(self) -> tuple[Path, str | None]:
+        """返回用于启动子进程的目录；若目录已被删除，自动重置为工作区根目录并返回提示。"""
+        with self._lock:
+            if self._cwd.is_dir():
+                return self._cwd, None
+            old = self._cwd
+            self._cwd = self.workspace
+            return self.workspace, f"工作目录 {old} 已被删除，已重置为 {self.workspace}"
+
+    def update_from_file(self, cwd_file: Path) -> str | None:
+        """从本次调用的临时 cwd 文件读取最终目录并更新状态；超出工作区或目录不存在时重置并提示。"""
+        try:
+            if not cwd_file.is_file():
+                return None
+            raw = _decode(cwd_file.read_bytes()).strip().lstrip("﻿").strip()
+        except OSError:
+            return None
+        if not raw:
+            return None
+        line = raw.splitlines()[0].strip()
+        if not line:
+            return None
+        try:
+            candidate = Path(line)
+            if not candidate.is_absolute():
+                with self._lock:
+                    candidate = self._cwd / candidate
+            resolved = candidate.resolve()
+        except OSError:
+            with self._lock:
+                self._cwd = self.workspace
+            return f"工作目录 {line} 无效，已重置为 {self.workspace}"
+
+        with self._lock:
+            if not resolved.is_dir():
+                self._cwd = self.workspace
+                return f"工作目录 {line} 不存在，已重置为 {self.workspace}"
+            if not resolved.is_relative_to(self.workspace):
+                self._cwd = self.workspace
+                return f"工作目录 {line} 不在工作区内，已重置为 {self.workspace}"
+            self._cwd = resolved
+            return None
+
+
+# ====================== 进程执行引擎 ======================
+
+DEFAULT_MAX_CAPTURE_BYTES = 10 * 1024 * 1024
+_EMIT_INTERVAL = 0.05
+_EMIT_BYTES = 4096
+
+
+@dataclass
+class ProcessResult:
+    """run_process 的执行结果。stdout / stderr 保留原始 ANSI 序列，由上层决定是否剥离。"""
+    returncode: int | None
+    stdout: str
+    stderr: str
+    elapsed: float
+    timed_out: bool = False
+    cancelled: bool = False
+    truncated_capture: bool = False
+
+
+def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """结束子进程及其派生的整棵进程树。"""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+
+    # Unix：start_new_session=True 使 proc.pid 成为独立进程组 ID，直接向进程组发信号
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_process(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout: float,
+    cancel_event: threading.Event | None = None,
+    on_output: Callable[[str], None] | None = None,
+    max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
+) -> ProcessResult:
+    """启动独立进程组执行 argv，双线程读 stdout/stderr 防死锁，支持超时、取消中断与实时输出合并。"""
+    popen_kw: dict = {}
+    if os.name == "nt":
+        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kw["start_new_session"] = True
+
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        list(argv),
+        cwd=str(cwd),
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **popen_kw,
+    )
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    truncated_flag = [False]
+
+    emit_lock = threading.Lock()
+    emit_buf: list[str] = []
+    emit_size = [0]
+    last_emit = [started]
+
+    def flush_emit(force: bool = False) -> None:
+        """只在 run_process 调用线程中触发 on_output：LangGraph 的 stream_writer 依赖当前线程的 ContextVar。"""
+        if on_output is None:
+            return
+        now = time.monotonic()
+        with emit_lock:
+            if not emit_buf:
+                return
+            if not force and emit_size[0] < _EMIT_BYTES and (now - last_emit[0]) < _EMIT_INTERVAL:
+                return
+            payload = "".join(emit_buf)
+            emit_buf.clear()
+            emit_size[0] = 0
+            last_emit[0] = now
+        on_output(payload)
+
+    def reader(stream, target: list[bytes]) -> None:
+        captured = 0
+        read_fn = getattr(stream, "read1", stream.read)
+        while True:
+            try:
+                chunk = read_fn(4096)
+            except (OSError, ValueError):
+                break
+            if not chunk:
+                break
+            if captured < max_capture_bytes:
+                remain = max_capture_bytes - captured
+                if len(chunk) <= remain:
+                    target.append(chunk)
+                    captured += len(chunk)
+                else:
+                    target.append(chunk[:remain])
+                    captured = max_capture_bytes
+                    truncated_flag[0] = True
+            else:
+                # 超出采集上限后仍持续抽干管道，避免子进程阻塞在写管道上
+                truncated_flag[0] = True
+            if on_output is not None:
+                text = _decode(chunk)
+                if text:
+                    with emit_lock:
+                        emit_buf.append(text)
+                        emit_size[0] += len(text)
+
+    t_out = threading.Thread(target=reader, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=reader, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    cancelled = False
+    deadline = started + max(0.01, float(timeout))
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                kill_process_tree(proc)
+                break
+            if proc.poll() is not None:
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                kill_process_tree(proc)
+                break
+            flush_emit(force=False)
+            step = min(0.05, max(0.005, deadline - now))
+            if cancel_event is not None:
+                cancel_event.wait(timeout=step)
+            else:
+                try:
+                    proc.wait(timeout=step)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+    except KeyboardInterrupt:
+        kill_process_tree(proc)
+        raise
+    finally:
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        for s in (proc.stdout, proc.stderr):
+            if s is not None:
+                try:
+                    s.close()
+                except (OSError, ValueError):
+                    pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+    flush_emit(force=True)
+    return ProcessResult(
+        returncode=proc.returncode,
+        stdout=_decode(b"".join(out_chunks)),
+        stderr=_decode(b"".join(err_chunks)),
+        elapsed=time.monotonic() - started,
+        timed_out=timed_out,
+        cancelled=cancelled,
+        truncated_capture=truncated_flag[0],
+    )
 
 
 def _decode(data: bytes) -> str:
@@ -49,50 +645,180 @@ def find_blocked_pattern(command: str, patterns: list[str]) -> str | None:
     return None
 
 
-def build_shell_tools(cfg: ToolsConfig) -> list[BaseTool]:
+# ====================== 落盘输出清理 ======================
+
+def cleanup_expired_tool_outputs(output_dir: Path | None, *, max_age_days: int = 7) -> int:
+    """清理 tool-output 目录下超过 max_age_days 天的落盘输出文件及随之变空的会话目录。返回删除的文件数。"""
+    if output_dir is None or not output_dir.is_dir():
+        return 0
+    cutoff = time.time() - max(0, max_age_days) * 86400
+    removed = 0
+    try:
+        entries = list(output_dir.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.is_file():
+                if entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+                    removed += 1
+            elif entry.is_dir():
+                for child in list(entry.rglob("*")):
+                    try:
+                        if child.is_file() and child.stat().st_mtime < cutoff:
+                            child.unlink()
+                            removed += 1
+                    except OSError:
+                        pass
+                # 自底向上移除空子目录（不动 output_dir 本身）
+                try:
+                    if not any(entry.iterdir()):
+                        entry.rmdir()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return removed
+
+
+def delete_session_tool_outputs(output_dir: Path | None, thread_id: str) -> None:
+    """删除指定会话对应的 tool-output 子目录（/delete 会话时调用）。"""
+    if output_dir is None or not thread_id:
+        return
+    try:
+        base = output_dir.resolve()
+        target = (base / sanitize_filename_part(thread_id)).resolve()
+        if target != base and target.is_relative_to(base) and target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTool]:
     if not cfg.shell_enabled:
         return []
+    if ctx is None:
+        ctx = ToolContext()
 
-    root = cfg.workspace
-    executable = cfg.shell_executable
+    spec, _ = detect_shell(cfg.shell_executable)
+    session = ShellSession(cfg.workspace)
+    ctx.shell_spec = spec
+    ctx.shell = session
     limit = cfg.max_output_chars
-    if executable:
-        shell_desc = executable
-    else:
-        shell_desc = "cmd.exe" if os.name == "nt" else os.environ.get("SHELL", "/bin/sh")
 
     @tool
     def run_shell(
         command: Annotated[str, Field(description="要执行的命令")],
         timeout: Annotated[int, Field(description="超时时间（秒）")] = cfg.shell_timeout,
+        description: Annotated[str, Field(description="一句话说明这条命令要做什么（显示给用户）")] = "",
     ) -> str:
-        """在工作目录中执行 shell 命令，返回退出码、标准输出和标准错误。不要执行交互式或长时间常驻的命令。"""
+        """在工作目录中执行 shell 命令，返回退出码、耗时、标准输出和标准错误。不要执行交互式或长时间常驻的命令。"""
+        _ = description  # 供调用行和审批面板展示给用户，不影响命令执行
         pat = find_blocked_pattern(command, cfg.blocked_patterns)
         if pat is not None:
             return fail(f"命令包含被禁止的片段 “{pat}”，已拒绝执行。请换一种不包含该片段的写法，或请用户手动执行。")
         timeout = max(1, min(int(timeout), 600))
+        cwd, pre_notice = session.current_cwd()
+        track_cwd = spec.kind != "cmd"
+        cwd_file: Path | None = None
+        if track_cwd:
+            fd, raw_path = tempfile.mkstemp(prefix="mimir-cwd-", suffix=".txt")
+            os.close(fd)
+            cwd_file = Path(raw_path)
+
+        call_id = current_tool_call_id.get() or f"call-{uuid.uuid4().hex[:8]}"
+        from ..graph import _stream_writer
+        writer = _stream_writer()
+
+        def on_output(chunk: str) -> None:
+            writer({"type": "tool_output", "id": call_id, "text": chunk})
+
+        post_notice: str | None = None
         try:
-            if executable:
-                proc = subprocess.run([executable, "-c", command], cwd=root, capture_output=True,
-                                      timeout=timeout, stdin=subprocess.DEVNULL)
-            else:
-                proc = subprocess.run(command, shell=True, cwd=root, capture_output=True,
-                                      timeout=timeout, stdin=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired:
-            return fail(f"命令执行超时（{timeout} 秒），已终止。"
-                        "如果命令本身就需要更久，请调大 timeout 参数（最大 600）。")
-        out, err = _decode(proc.stdout).strip(), _decode(proc.stderr).strip()
-        parts = [f"退出码：{proc.returncode}"]
+            env = build_child_env(passthrough=cfg.shell_env_passthrough, cwd_file=cwd_file)
+            argv = spec.build_argv(command, track_cwd=track_cwd)
+            res = run_process(
+                argv,
+                cwd=cwd,
+                env=env,
+                timeout=timeout,
+                cancel_event=ctx.cancel_event,
+                on_output=on_output,
+            )
+            if track_cwd and not res.timed_out and not res.cancelled and cwd_file is not None:
+                post_notice = session.update_from_file(cwd_file)
+        finally:
+            if cwd_file is not None:
+                try:
+                    cwd_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        out = strip_ansi(res.stdout.replace("\r\n", "\n")).strip()
+        err = strip_ansi(res.stderr.replace("\r\n", "\n")).strip()
+        notices = [n for n in (pre_notice, post_notice) if n]
+        cwd_suffix = "" if session.is_at_root else f" · 当前目录：{session.relative_cwd}"
+
+        spill_path: Path | None = None
+        if cfg.shell_output_dir is not None:
+            safe_session = sanitize_filename_part(ctx.session_id or "default")
+            safe_call = sanitize_filename_part(call_id)
+            spill_path = cfg.shell_output_dir / safe_session / f"{safe_call}.log"
+
+        if res.timed_out:
+            parts = [f"命令执行超时（{timeout} 秒），已结束整个进程树 · 耗时 {res.elapsed:.1f}s{cwd_suffix}"]
+            if out:
+                parts.append(f"[stdout]\n{out}")
+            if err:
+                parts.append(f"[stderr]\n{err}")
+            if res.truncated_capture:
+                parts.append("（注意：单流输出超过 10 MB 采集上限，超出部分已丢弃）")
+            for n in notices:
+                parts.append(f"提示：{n}")
+            parts.append("如果命令本身就需要更久，请调大 timeout 参数（最大 600）。")
+            return ToolResult(
+                truncate_output("\n".join(parts), limit, keep="head_tail", spill_to=spill_path),
+                is_error=True,
+            )
+
+        if res.cancelled:
+            parts = [f"命令已被用户中断，已结束整个进程树 · 耗时 {res.elapsed:.1f}s{cwd_suffix}"]
+            if out:
+                parts.append(f"[stdout]\n{out}")
+            if err:
+                parts.append(f"[stderr]\n{err}")
+            if res.truncated_capture:
+                parts.append("（注意：单流输出超过 10 MB 采集上限，超出部分已丢弃）")
+            for n in notices:
+                parts.append(f"提示：{n}")
+            return ToolResult(
+                truncate_output("\n".join(parts), limit, keep="head_tail", spill_to=spill_path),
+                is_error=True,
+            )
+
+        parts = [f"退出码：{res.returncode} · 耗时 {res.elapsed:.1f}s{cwd_suffix}"]
         if out:
             parts.append(f"[stdout]\n{out}")
         if err:
             parts.append(f"[stderr]\n{err}")
         if not out and not err:
             parts.append("（无输出）")
-        text = "\n".join(parts)
-        # 阶段 3 改成 keep="head_tail" + spill_to（测试失败的汇总通常在末尾）；本阶段只统一截断实现
-        return truncate_output(text, limit, keep="head")
+        if res.truncated_capture:
+            parts.append("（注意：单流输出超过 10 MB 采集上限，超出部分已丢弃）")
+        for n in notices:
+            parts.append(f"提示：{n}")
+        return truncate_output("\n".join(parts), limit, keep="head_tail", spill_to=spill_path)
 
-    run_shell.description += f"\n当前系统：{platform.system()}，使用的 shell：{shell_desc}，请使用该 shell 的语法。"
+    cd_rule = (
+        "工作目录（cd）会在多次 run_shell 调用间保持，但不能离开工作区；"
+        "不保持环境变量、函数和别名。文件与搜索工具的相对路径始终相对工作区根目录，不受此影响。"
+        if spec.kind != "cmd"
+        else "不保持工作目录，也不保持环境变量、函数和别名。"
+    )
+    run_shell.description += (
+        f"\n当前系统：{platform.system()}，使用的 shell：{spec.display_name}（{spec.executable}）。"
+        f"{spec.syntax_hint()}{cd_rule}"
+    )
     set_meta(run_shell, read_only=False, approval_default=True)
     return [run_shell]

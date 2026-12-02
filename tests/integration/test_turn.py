@@ -130,3 +130,46 @@ def test_model_error_is_reported(rt, model):
     end, _, _ = run(rt)
     assert isinstance(end.error, RuntimeError)
     assert not end.interrupted
+
+
+def test_tool_output_streamed_and_cancel_interrupts_subprocess(rt, model):
+    """run_shell 的实时输出经 ToolOutput 转发，且 TurnRunner.cancel() 能穿透中断正在运行的子进程。"""
+    import sys
+    import threading
+    import time
+    from pathlib import Path
+
+    kind = rt.tool_ctx.shell_spec.kind
+    exe = Path(sys.executable).as_posix() if kind in ("bash", "sh") else sys.executable
+    py = f'& "{exe}"' if kind == "pwsh" else f'"{exe}"'
+    cmd = f'{py} -c "import time; print(\'LIVE_READY\', flush=True); time.sleep(30)"'
+
+    model.script = [tool_call("run_shell", {"command": cmd}, "call-shell-1"), "不应到达"]
+    events: list = []
+    runner_box: list[turn.TurnRunner] = []
+
+    def on_event(ev):
+        events.append(ev)
+        if isinstance(ev, turn.ToolOutput) and "LIVE_READY" in ev.text:
+            # 收到实时输出后从外部线程取消本轮（模拟用户在 TUI 按 Esc）
+            threading.Thread(target=runner_box[0].cancel, daemon=True).start()
+
+    runner = turn.TurnRunner(rt, on_event, lambda v: ({"approved": True}, False), streaming=False)
+    runner_box.append(runner)
+    started = time.monotonic()
+    end = runner.run("跑一个长命令")
+    elapsed = time.monotonic() - started
+
+    assert end.interrupted is True
+    assert end.error is None
+    assert elapsed < 5.0
+    assert rt.tool_ctx.cancel_event.is_set()
+    outputs = [e for e in events if isinstance(e, turn.ToolOutput)]
+    assert outputs and outputs[0].call_id == "call-shell-1"
+    assert "LIVE_READY" in "".join(e.text for e in outputs)
+
+    # 下一轮开始时 cancel_event 自动清空，不影响后续执行
+    model.script = ["恢复正常"]
+    end2, _, _ = run(rt, "下一轮")
+    assert not end2.interrupted
+    assert not rt.tool_ctx.cancel_event.is_set()

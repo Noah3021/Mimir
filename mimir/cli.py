@@ -104,13 +104,18 @@ _BRIEF_KEYS = ("command", "path", "pattern", "query", "url", "expression")
 
 
 def tool_call_text(tc: dict) -> Text:
-    """一次工具调用：● run_shell(git status)"""
+    """一次工具调用：● run_shell(git status)  查看仓库状态"""
     args = tc.get("args") or {}
     brief = None
     if isinstance(args, dict):
         brief = next((str(args[k]) for k in _BRIEF_KEYS if args.get(k) not in (None, "")), None)
     brief = short(brief if brief is not None else (args or ""))
-    return Text.assemble(("● ", "magenta"), (tc.get("name", "?"), "bold"), ("(", "dim"), brief, (")", "dim"))
+    out = Text.assemble(("● ", "magenta"), (tc.get("name", "?"), "bold"), ("(", "dim"), brief, (")", "dim"))
+    if tc.get("name") == "run_shell" and isinstance(args, dict):
+        desc = str(args.get("description") or "").strip()
+        if desc:
+            out.append("  " + short(desc, 80), style="dim")
+    return out
 
 
 def tool_result_text(m: ToolMessage, limit: int = 200) -> Text:
@@ -218,6 +223,10 @@ class StreamPrinter:
             self.live.start()
         self.buf += s
         self.live.update(_Tail(self._render()))
+
+    def tool_output(self, call_id: str, text: str) -> None:
+        """逐行输入退回模式下不展示工具实时输出（TUI 的 DynamicPrinter 会覆盖此方法）。"""
+        pass
 
     def _render(self):
         # 思考过程的标题也放在 Live 内，重试丢弃时一并清除
@@ -350,6 +359,9 @@ class AgentCLI:
     def status_line(self) -> str:
         parts = [self.rt.model_config.model, f"推理 {self.rt.reasoning_level}",
                  short_path(self.settings.tools.workspace)]
+        shell = getattr(getattr(self.rt, "tool_ctx", None), "shell", None)
+        if shell is not None and not shell.is_at_root:
+            parts.append(f"Shell: {shell.relative_cwd}")
         try:
             ratio = self._context_ratio()
         except Exception:
@@ -388,6 +400,13 @@ class AgentCLI:
         if hint:
             c.print()
             c.print(Text(hint, style="dim"))
+        spec = getattr(getattr(self.rt, "tool_ctx", None), "shell_spec", None)
+        if self.settings.tools.shell_enabled and spec is not None and spec.fallback_from_git_bash:
+            c.print(Text(
+                f"未找到 Git Bash，Shell 命令将使用 {spec.display_name}。"
+                "建议安装 Git for Windows：winget install Git.Git",
+                style="yellow",
+            ))
         c.print()
 
     def loop(self) -> None:
@@ -447,6 +466,9 @@ class AgentCLI:
             self.printer.end()
             if show_tools:
                 self.console.print(tool_call_text(ev.call))
+        elif isinstance(ev, turn.ToolOutput):
+            if show_tools:
+                self.printer.tool_output(ev.call_id, ev.text)
         elif isinstance(ev, turn.ToolResult):
             self.printer.end()
             if show_tools:
@@ -522,7 +544,13 @@ class AgentCLI:
                 diff.append(line + "\n", style=style)
             return Group(Text(f"{tool}{title_suffix}", style="bold"), diff) if lines else Text("（无内容）")
         if tool == "run_shell":
-            return Group(Text("命令：", style="bold"), Syntax(str(args.get("command", "")), "bash", word_wrap=True))
+            items: list[Any] = []
+            desc = str(args.get("description") or "").strip()
+            if desc:
+                items.append(Text.assemble(("说明：", "bold"), desc))
+            items.append(Text("命令：", style="bold"))
+            items.append(Syntax(str(args.get("command", "")), "bash", word_wrap=True))
+            return Group(*items)
         return Text(clip_lines(json.dumps(args, ensure_ascii=False, indent=2, default=str)))
 
     def approval_panel(self, value: dict) -> Panel:
@@ -636,6 +664,11 @@ class AgentCLI:
             self.rt.transcript.delete(s.thread_id)
         except OSError:
             logger.exception("删除对话记录文件失败")
+        try:
+            from .tools.shell import delete_session_tool_outputs
+            delete_session_tool_outputs(self.settings.tools.shell_output_dir, s.thread_id)
+        except Exception:
+            logger.exception("删除工具输出目录失败")
         self.listing = [x for x in self.listing if x.thread_id != s.thread_id]
         self.console.print("[green]已删除[/]")
         if s.thread_id == self.rt.thread_id:

@@ -583,3 +583,72 @@ def test_version_frozen_without_version_file(monkeypatch, tmp_path, content):
     _fake_meipass(monkeypatch, tmp_path, content, frozen=True)
     assert bundled_ripgrep_version() is None
     assert "ripgrep" not in version_text()
+
+
+# ---------------- doctor：shell 检查项与 install.ps1 ASCII 校验 ----------------
+
+def test_check_shell_four_outcomes(monkeypatch):
+    from mimir.onboarding import check_shell
+    from mimir.tools.shell import ShellSpec
+
+    # 1. 关闭
+    status, detail, problems = check_shell("auto", enabled=False)
+    assert status == "·" and problems == 0 and "已关闭" in detail
+
+    # 2. 显式路径不存在：✗，计入 1 个问题
+    fallback_spec = ShellSpec(kind="sh", executable="/bin/sh", display_name="sh")
+    monkeypatch.setattr(
+        "mimir.tools.shell.detect_shell",
+        lambda setting: (fallback_spec, f"tools.shell.executable 指定的 {setting} 不存在，已退回 sh"),
+    )
+    status, detail, problems = check_shell("/no/such/shell")
+    assert status == "✗" and problems == 1 and "/no/such/shell" in detail
+
+    # 3. Windows auto 退回 PowerShell：!，提示安装 Git for Windows，不计入问题
+    ps_spec = ShellSpec(
+        kind="pwsh",
+        executable=r"C:\Windows\powershell.exe",
+        display_name="PowerShell",
+        fallback_from_git_bash=True,
+    )
+    monkeypatch.setattr(
+        "mimir.tools.shell.detect_shell",
+        lambda setting: (ps_spec, "未找到 Git Bash，Shell 命令将使用 PowerShell"),
+    )
+    status, detail, problems = check_shell("auto")
+    assert status == "!" and problems == 0 and "winget install Git.Git" in detail
+
+    # 4. 正常可用：✓
+    gb_spec = ShellSpec(kind="bash", executable=r"C:\Program Files\Git\bin\bash.exe", display_name="Git Bash",
+                        is_git_bash=True)
+    monkeypatch.setattr("mimir.tools.shell.detect_shell", lambda setting: (gb_spec, None))
+    status, detail, problems = check_shell("auto")
+    assert status == "✓" and problems == 0 and "Git Bash" in detail
+
+
+def test_doctor_outputs_shell_and_counts_bad_executable(mimir_home, monkeypatch):
+    from mimir.tools.shell import ShellSpec
+
+    write_user_config(mimir_home, {
+        "agent": {"default_model": "m"},
+        "models": {"m": {"provider": "openai", "model": "a", "api_key": "k"}},
+        "tools": {"shell": {"executable": "/missing/shell"}},
+    })
+    _fake_locate(monkeypatch, (None, None))
+    monkeypatch.setattr(
+        "mimir.tools.shell.detect_shell",
+        lambda setting: (ShellSpec(kind="sh", executable="/bin/sh", display_name="sh"),
+                         f"tools.shell.executable 指定的 {setting} 不存在，已退回 sh"),
+    )
+    console = make_console()
+    assert run_doctor(console, offline=True) == 1
+    out = console.file.getvalue()
+    assert "shell" in out and "/missing/shell" in out
+
+
+def test_install_ps1_is_pure_ascii_and_mentions_git_hint():
+    script_path = Path(__file__).resolve().parents[2] / "install.ps1"
+    raw = script_path.read_bytes()
+    assert all(b < 128 for b in raw), "install.ps1 必须保持纯 ASCII（irm ... | iex 编码要求）"
+    text = raw.decode("ascii")
+    assert "winget install Git.Git" in text

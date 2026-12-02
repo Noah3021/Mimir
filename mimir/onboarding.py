@@ -479,6 +479,41 @@ def check_ripgrep(setting: str | None) -> tuple[str, str, int]:
     return "✓", f"{label} · {version} · 搜索测试通过 · {rg}", 0
 
 
+def check_shell(setting: str | None, *, enabled: bool = True) -> tuple[str, str, int]:
+    """doctor 的 shell 检查项，返回 (状态符号, 说明, 计入的问题数)。
+
+    - 已关闭：·，不算问题；
+    - 显式配置了路径或命令但不存在：✗，计入 1 个问题（配置写错了）；
+    - Windows 下 auto 退回 PowerShell / cmd：!，提示安装 Git for Windows，不算问题；
+    - 正常可用：✓，显示 shell 名称与路径。
+    """
+    if not enabled:
+        return "·", "已关闭（tools.shell.enabled: false）", 0
+
+    from .tools.shell import detect_shell  # 延迟导入：shell 依赖 langchain_core
+
+    s = (setting or "auto").strip()
+    is_auto = not s or s.lower() == "auto"
+    shell_logger = logging.getLogger("mimir.tools.shell")
+    prev = shell_logger.disabled
+    shell_logger.disabled = True
+    try:
+        spec, reason = detect_shell(s)
+    finally:
+        shell_logger.disabled = prev
+
+    if not is_auto and reason is not None:
+        return "✗", reason, 1
+    if spec.fallback_from_git_bash:
+        return (
+            "!",
+            f"未找到 Git Bash，将使用 {spec.display_name}（{spec.executable}），"
+            "建议安装 Git for Windows：winget install Git.Git",
+            0,
+        )
+    return "✓", f"{spec.display_name} · {spec.executable}", 0
+
+
 def run_doctor(console: Console, config_path: str | None = None, *, offline: bool = False,
                tester: Tester = ping_model) -> int:
     """检查 Python 版本、配置、各模型能否使用、可选工具。有可用模型时返回 0。"""
@@ -544,6 +579,11 @@ def run_doctor(console: Console, config_path: str | None = None, *, offline: boo
     line("✓" if found else "!", "git", found or "未安装（可选，用于注入 git 状态）")
     status, detail, is_problem = check_ripgrep(settings.tools.search_ripgrep if settings is not None else "auto")
     line(status, "ripgrep", detail)
+    problems += is_problem
+    shell_setting = settings.tools.shell_executable if settings is not None else "auto"
+    shell_enabled = settings.tools.shell_enabled if settings is not None else True
+    status, detail, is_problem = check_shell(shell_setting, enabled=shell_enabled)
+    line(status, "shell", detail)
     problems += is_problem
 
     console.print("[green]没有发现问题[/]" if not problems else f"[red]发现 {problems} 个问题，按上面的提示处理[/]")

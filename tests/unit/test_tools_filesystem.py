@@ -583,6 +583,25 @@ def test_build_tools_without_ctx_still_tracks_reads(tools_config, workspace):
     assert (workspace / "b.txt").read_text(encoding="utf-8") == "old\n"
 
 
+def test_build_tools_allows_reading_shell_output_dir_only(tools_config, tmp_path):
+    """build_tools 把 cfg.shell_output_dir 放行给 read_file / grep 只读，写工具仍拒绝。"""
+    import dataclasses
+    from mimir.tools import build_tools
+
+    out_dir = tmp_path / "tool-output"
+    out_dir.mkdir()
+    log = out_dir / "sess" / "call1.log"
+    log.parent.mkdir()
+    log.write_text("alpha\nNEEDLE_LINE\nomega\n", encoding="utf-8")
+
+    cfg = dataclasses.replace(tools_config, shell_output_dir=out_dir)
+    tools = {t.name: t for t in build_tools(cfg)}
+    assert "NEEDLE_LINE" in call(tools, "read_file", path=str(log))
+    assert "NEEDLE_LINE" in call(tools, "grep", pattern="NEEDLE_LINE", path=str(log), output_mode="content")
+    assert "超出工作目录" in call_error(tools, "write_file", path=str(log), content="hack")
+    assert "超出工作目录" in call_error(tools, "edit_file", path=str(log), old_text="alpha", new_text="beta")
+
+
 def test_gbk_unencodable_char_is_expected_failure(fs, workspace):
     """GBK 文件写入 GBK 无法表示的字符：返回 is_error 的 ToolResult，文件不变，不残留临时文件。"""
     p = workspace / "g.txt"

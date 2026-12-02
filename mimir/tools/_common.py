@@ -1,14 +1,39 @@
-"""工具公共约定：结果类型、输出截断、错误构造、元数据标记。
+"""工具公共约定：结果类型、输出截断、ANSI 清理、错误构造、元数据标记、调用上下文。
 
 收拢截断逻辑，取代各工具内部手写的 _truncate。
 """
 from __future__ import annotations
 
+import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from langchain_core.tools import BaseTool
+
+# 当前正在执行的工具调用 ID，由 graph.tools_node 在调用 tool.invoke 前设置、finally 中重置。
+# 用 ContextVar 传递：不改 tool.invoke(args) 的签名，且阶段 5 线程池配合 copy_context() 也能隔离各并发调用。
+current_tool_call_id: ContextVar[str] = ContextVar("mimir_tool_call_id", default="")
+
+_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC 序列（窗口标题、超链接等）
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"           # CSI 序列（颜色、光标移动、清屏等）
+    r"|\x1b[()][0-9A-Za-z]"               # 字符集选择
+    r"|\x1b[@-Z\\-_]"                     # 其他双字节控制序列
+)
+
+
+def sanitize_filename_part(s: str) -> str:
+    """把文件名片段里的非 [A-Za-z0-9._-] 字符替换为 _，防止空串或 . / .. 越界。"""
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", str(s)).strip(".")
+    return cleaned or "unknown"
+
+
+def strip_ansi(text: str) -> str:
+    """剥离常见的 ANSI / VT 控制序列（CSI / OSC 等），返回纯文本。"""
+    return _ANSI_ESCAPE_RE.sub("", text)
 
 
 @dataclass
@@ -83,19 +108,30 @@ def truncate_output(
 
     keep="head"：只保留开头（文件读取、搜索结果用这个，这两个工具会在截断处告诉模型如何继续）。
     keep="head_tail"：保留开头约 30% 和结尾约 70%，中间写省略提示（Shell 输出用这个）。
-    传了 spill_to 时，把完整文本写到该文件，并在截断提示里写出路径（本阶段先定义签名，阶段 3 实现落盘）。
+    传了 spill_to 时，仅在超出 limit 时把完整文本写到该文件，并在截断提示里写出 POSIX 路径；
+    落盘提示的长度预先从 limit 中扣除，确保返回总长不超过 limit，避免 tools_node 二次截断把路径砍掉。
     """
     if len(text) <= limit:
         return text
-    truncated = _truncate_head_tail(text, limit) if keep == "head_tail" else _truncate_head(text, limit)
+    spill_note = ""
     if spill_to is not None:
         try:
             spill_to.parent.mkdir(parents=True, exist_ok=True)
             spill_to.write_text(text, encoding="utf-8")
-            truncated += f"\n完整输出已保存到 {spill_to}，可用 read_file / grep 查看。"
+            spill_note = f"\n完整输出已保存到 {spill_to.as_posix()}，可用 read_file / grep 查看。"
         except OSError:
-            pass
-    return truncated
+            spill_note = ""
+    if spill_note:
+        body_limit = limit - len(spill_note)
+        if body_limit <= 0:
+            # 极端小的 limit（小于提示文字本身）时仍保留落盘路径
+            return spill_note.lstrip("\n")
+        truncated = _truncate_head_tail(text, body_limit) if keep == "head_tail" else _truncate_head(text, body_limit)
+        if len(truncated) > body_limit:
+            # 极小 body_limit 下连省略标记本身都放不下：退回硬截断以守住总长 <= limit
+            truncated = text[:body_limit]
+        return truncated + spill_note
+    return _truncate_head_tail(text, limit) if keep == "head_tail" else _truncate_head(text, limit)
 
 
 def set_meta(tool: BaseTool, *, read_only: bool, approval_default: bool = False, preview=None) -> None:

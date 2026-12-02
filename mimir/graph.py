@@ -296,7 +296,7 @@ def build_agent_graph(
         return {"messages": [response]}
 
     def tools_node(state: AgentState):
-        from .tools._common import truncate_output
+        from .tools._common import current_tool_call_id, truncate_output
 
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
@@ -322,6 +322,7 @@ def build_agent_graph(
             if tool is None:
                 results.append(ToolMessage(f"错误：不存在工具 {name}", tool_call_id=call_id, name=name, status="error"))
                 continue
+            token = current_tool_call_id.set(call_id)
             try:
                 text, is_error = _to_text(tool.invoke(tc["args"]))
                 output, status = text, ("error" if is_error else "success")
@@ -330,6 +331,8 @@ def build_agent_graph(
             except Exception as e:  # 工具异常反馈给模型，而不是中断整个对话
                 logger.exception("工具 %s 执行失败", name)
                 output, status = f"工具执行出错：{type(e).__name__}: {e}", "error"
+            finally:
+                current_tool_call_id.reset(token)
             output = truncate_output(output, max_tool_output_chars)
             results.append(ToolMessage(output, tool_call_id=call_id, name=name, status=status))
         return {"messages": results}

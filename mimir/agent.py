@@ -14,6 +14,7 @@ from .project_context import ProjectContext, collect_project_context, latest_upd
 from .prompts import render_system_prompt
 from .tools import build_tools
 from .tools.context import ToolContext
+from .tools.shell import cleanup_expired_tool_outputs
 from .transcript import TranscriptWriter, now_iso
 from .usage import Usage, UsageStore, summarize
 
@@ -31,6 +32,10 @@ class AgentRuntime:
     ):
         self.settings = settings
         self.tool_ctx = ToolContext()
+        try:
+            cleanup_expired_tool_outputs(settings.tools.shell_output_dir)
+        except Exception:
+            logger.exception("清理过期工具输出文件失败")
         self.tools = build_tools(settings.tools, self.tool_ctx)
         self.approval = ApprovalPolicy(settings.tools.require_approval, enabled=approval_enabled)
         self.store = SessionStore(settings.memory.db_path)
@@ -49,6 +54,7 @@ class AgentRuntime:
         # 项目上下文缓存：键为会话 ID。每个会话只收集一次（快照），会话内保持不变
         self._project_cache: tuple[str, ProjectContext] | None = None
         self.thread_id = SessionStore.new_session_id()
+        self.tool_ctx.session_id = self.thread_id
         self.model_name = ""
         self.graph = None
         try:
@@ -198,6 +204,7 @@ class AgentRuntime:
 
     def new_session(self) -> str:
         self.thread_id = SessionStore.new_session_id()
+        self.tool_ctx.session_id = self.thread_id
         self.tool_ctx.reset_session()
         return self.thread_id
 
@@ -207,6 +214,7 @@ class AgentRuntime:
         磁盘内容可能早已变化，所以和 new_session 一样清空 FileTracker 等会话绑定状态。
         """
         self.thread_id = thread_id
+        self.tool_ctx.session_id = thread_id
         self.tool_ctx.reset_session()
 
     def record_turn(self, user_input: str) -> None:

@@ -75,6 +75,77 @@ def test_tool_call_text_shows_key_argument_only():
     assert tool_call_text({"name": "read_file", "args": {"path": "a.txt", "start": 1}}).plain == "● read_file(a.txt)"
 
 
+def test_tool_call_text_shows_shell_description():
+    t = tool_call_text({"name": "run_shell", "args": {"command": "pytest -q", "description": "运行单元测试"}})
+    assert t.plain == "● run_shell(pytest -q)  运行单元测试"
+    assert "dim" in str(t.spans[-1].style)
+
+
+def test_format_args_run_shell_description_and_banner_fallback(tmp_path, workspace, monkeypatch):
+    from types import SimpleNamespace
+    from mimir.cli import AgentCLI
+    from mimir.tools.context import ToolContext
+    from mimir.tools.shell import ShellSession, ShellSpec
+
+    sub = workspace / "frontend"
+    sub.mkdir()
+    ctx = ToolContext(
+        shell=ShellSession(workspace),
+        shell_spec=ShellSpec(
+            kind="pwsh",
+            executable="powershell.exe",
+            display_name="PowerShell",
+            fallback_from_git_bash=True,
+        ),
+    )
+    cwd_file = tmp_path / "cwd.txt"
+    cwd_file.write_text(str(sub), encoding="utf-8")
+    ctx.shell.update_from_file(cwd_file)
+
+    settings = SimpleNamespace(
+        agent=SimpleNamespace(name="Mimir", context=SimpleNamespace(window=128000)),
+        models={},
+        tools=SimpleNamespace(workspace=workspace, shell_enabled=True),
+        cli=SimpleNamespace(show_reasoning=True),
+    )
+    rt = SimpleNamespace(
+        settings=settings,
+        tools=[],
+        tool_ctx=ctx,
+        model_config=SimpleNamespace(model="m1", context_window=None),
+        reasoning_level="off",
+        approval=SimpleNamespace(enabled=True),
+        messages=lambda: [],
+    )
+    monkeypatch.setattr(AgentCLI, "_make_prompt_session", lambda self: None)
+    console = make_console()
+    cli = AgentCLI(rt, console)
+
+    # _format_args：有 description 时在命令上方显示“说明：”
+    c_args = make_console()
+    c_args.print(cli._format_args("run_shell", {"command": "npm test", "description": "运行前端测试"}))
+    rendered = output(c_args)
+    assert "说明：运行前端测试" in rendered and "命令：" in rendered and "npm test" in rendered
+    assert rendered.index("说明：") < rendered.index("命令：")
+
+    # banner：fallback_from_git_bash=True 时打印 Git for Windows 安装提示
+    cli.banner()
+    banner_out = output(console)
+    assert "未找到 Git Bash" in banner_out and "winget install Git.Git" in banner_out
+
+    # status_line：非根目录时显示 Shell: frontend
+    assert "Shell: frontend" in cli.status_line()
+    ctx.shell.reset()
+    assert "Shell:" not in cli.status_line()
+
+
+def test_stream_printer_tool_output_is_noop():
+    console = make_console()
+    p = StreamPrinter(console)
+    p.tool_output("c1", "hello\n")
+    assert output(console) == ""
+
+
 def test_tool_call_text_falls_back_to_all_args():
     assert tool_call_text({"name": "calc", "args": {"a": 1}}).plain == '● calc({"a": 1})'
     assert tool_call_text({"name": "get_current_time", "args": {}}).plain == "● get_current_time()"

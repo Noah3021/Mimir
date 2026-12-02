@@ -57,10 +57,10 @@ def make_graph():
 
 
 def pytest_sessionstart(session):
-    """CI 的 Ubuntu 任务设置 MIMIR_TEST_REQUIRE_RG=1：这时 PATH 里必须有 rg。
+    """CI 的环境完整性断言，防止可选依赖缺失导致专属测试静默跳过：
 
-    rg 专属的测试在找不到 rg 时会跳过；不加这道检查的话，CI 里 rg 没装上也只会让这些测试
-    静默跳过，rg 后端实际上没被测到却显示全绿。
+    - Ubuntu 任务设置 MIMIR_TEST_REQUIRE_RG=1：PATH 里必须有 rg；
+    - Windows 任务设置 MIMIR_TEST_REQUIRE_GIT_BASH=1：必须检测到真实 Git Bash。
     """
     import os
     import shutil
@@ -68,3 +68,15 @@ def pytest_sessionstart(session):
     if os.environ.get("MIMIR_TEST_REQUIRE_RG") == "1" and shutil.which("rg") is None:
         pytest.exit("MIMIR_TEST_REQUIRE_RG=1，但 PATH 里找不到 rg：rg 后端的测试会被全部跳过。"
                     "请先安装 ripgrep（CI 里检查“安装 ripgrep”这一步）", returncode=1)
+
+    if os.environ.get("MIMIR_TEST_REQUIRE_GIT_BASH") == "1":
+        from mimir.tools.shell import detect_shell
+
+        spec, _ = detect_shell("auto")
+        if not spec.is_git_bash:
+            pytest.exit(
+                "MIMIR_TEST_REQUIRE_GIT_BASH=1，但未检测到 Git Bash"
+                f"（当前退回：{spec.display_name} / {spec.executable}）："
+                "Git Bash 工作目录保持与路径测试会被静默跳过。请检查 Windows runner 上的 Git for Windows",
+                returncode=1,
+            )

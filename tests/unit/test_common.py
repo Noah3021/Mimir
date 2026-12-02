@@ -1,10 +1,18 @@
-"""工具公共约定：ToolResult / fail、truncate_output、set_meta。"""
+"""工具公共约定：ToolResult / fail、truncate_output、strip_ansi、sanitize_filename_part、set_meta。"""
 from __future__ import annotations
 
 import pytest
 from langchain_core.tools import tool
 
-from mimir.tools._common import ToolResult, fail, set_meta, truncate_output
+from mimir.tools._common import (
+    ToolResult,
+    current_tool_call_id,
+    fail,
+    sanitize_filename_part,
+    set_meta,
+    strip_ansi,
+    truncate_output,
+)
 
 
 def test_fail_adds_prefix_once():
@@ -40,12 +48,37 @@ def test_head_tail_keeps_both_ends_within_limit(n, limit):
     assert len(head) + omitted + len(tail) == n
 
 
-def test_spill_to_writes_full_text(tmp_path):
+def test_spill_to_writes_full_text_and_respects_limit(tmp_path):
     target = tmp_path / "sub" / "out.txt"
-    text = "line\n" * 1000
-    out = truncate_output(text, 100, keep="head_tail", spill_to=target)
+    text = "H" * 20 + "line\n" * 1000 + "T" * 20
+    limit = len(target.as_posix()) + 200
+    out = truncate_output(text, limit, keep="head_tail", spill_to=target)
     assert target.read_text(encoding="utf-8") == text
-    assert str(target) in out
+    assert target.as_posix() in out
+    assert len(out) <= limit
+    assert out.startswith("H") and "T" in out
+
+
+def test_spill_to_head_respects_limit(tmp_path):
+    target = tmp_path / "out.log"
+    text = "x" * 5000
+    limit = len(target.as_posix()) + 150
+    out = truncate_output(text, limit, keep="head", spill_to=target)
+    assert target.read_text(encoding="utf-8") == text
+    assert target.as_posix() in out
+    assert len(out) <= limit
+
+
+def test_spill_to_skipped_when_within_limit(tmp_path):
+    target = tmp_path / "should_not_exist.log"
+    assert truncate_output("short", 100, keep="head_tail", spill_to=target) == "short"
+    assert not target.exists()
+
+
+def test_spill_to_tiny_limit_still_keeps_path(tmp_path):
+    target = tmp_path / "out.log"
+    out = truncate_output("x" * 1000, 10, keep="head_tail", spill_to=target)
+    assert target.as_posix() in out
 
 
 def test_spill_to_failure_is_ignored(tmp_path):
@@ -53,6 +86,35 @@ def test_spill_to_failure_is_ignored(tmp_path):
     blocker.write_text("x", encoding="utf-8")
     out = truncate_output("x" * 1000, 100, spill_to=blocker / "out.txt")  # 父路径是文件，写不进去
     assert "已截断" in out and "完整输出已保存" not in out
+
+
+def test_strip_ansi():
+    colored = "\x1b[31mFAIL\x1b[0m \x1b[1;32mOK\x1b[m"
+    assert strip_ansi(colored) == "FAIL OK"
+    osc = "\x1b]0;Window Title\x07hello\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
+    assert strip_ansi(osc) == "hellolink"
+    assert strip_ansi("plain 中文 text") == "plain 中文 text"
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("call_abc-123.log", "call_abc-123.log"),
+    ("a/b:c*d?e", "a_b_c_d_e"),
+    ("...", "unknown"),
+    ("", "unknown"),
+    ("..abc..", "abc"),
+])
+def test_sanitize_filename_part(raw, expected):
+    assert sanitize_filename_part(raw) == expected
+
+
+def test_current_tool_call_id_contextvar():
+    assert current_tool_call_id.get() == ""
+    tok = current_tool_call_id.set("call-42")
+    try:
+        assert current_tool_call_id.get() == "call-42"
+    finally:
+        current_tool_call_id.reset(tok)
+    assert current_tool_call_id.get() == ""
 
 
 def test_set_meta_keeps_existing_metadata():

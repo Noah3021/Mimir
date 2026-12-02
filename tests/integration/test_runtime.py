@@ -98,8 +98,45 @@ def test_repair_dangling_tool_calls(rt, models):
 def test_new_session(rt):
     turn(rt, "旧会话")
     old = rt.thread_id
-    assert rt.new_session() != old
+    assert rt.tool_ctx.session_id == old
+    new_id = rt.new_session()
+    assert new_id != old
+    assert rt.tool_ctx.session_id == new_id
     assert rt.messages() == []
+    rt.resume_session(old)
+    assert rt.tool_ctx.session_id == old
+
+
+def test_tool_context_reset_resets_shell_and_tools_node_sets_call_id(make_graph):
+    from langchain_core.tools import tool as lc_tool
+    from mimir.tools._common import current_tool_call_id
+    from mimir.tools.context import ToolContext
+
+    class DummyShell:
+        def __init__(self):
+            self.resets = 0
+
+        def reset(self):
+            self.resets += 1
+
+    ctx = ToolContext(shell=DummyShell())
+    ctx.reset_session()
+    assert ctx.shell.resets == 1
+
+    seen = []
+
+    @lc_tool
+    def echo_id() -> str:
+        """返回当前工具调用 ID。"""
+        cid = current_tool_call_id.get()
+        seen.append(cid)
+        return cid
+
+    model = ScriptedChatModel(script=[tool_call("echo_id", {}, "call-xyz"), AIMessage("done")])
+    g = make_graph(model, tools=[echo_id])
+    g.invoke({"messages": [HumanMessage("go")]}, {"configurable": {"thread_id": "t1"}})
+    assert seen == ["call-xyz"]
+    assert current_tool_call_id.get() == ""
 
 
 def test_check_project_update(rt, workspace):

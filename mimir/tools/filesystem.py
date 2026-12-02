@@ -489,7 +489,7 @@ def build_filesystem_tools(
 
     @tool
     def list_directory(
-        path: Annotated[str, Field(description="目录路径（相对工作目录），默认为工作目录本身")] = ".",
+        path: Annotated[str, Field(description="目录路径（始终相对工作区根目录，不受 run_shell 的 cd 影响），默认为根目录")] = ".",  # noqa: E501
         show_hidden: Annotated[bool, Field(description="是否显示以 . 开头的隐藏文件")] = False,
         depth: Annotated[int, Field(description="列出的层数：1 只列本层；2-3 时以缩进树的形式同时列出子目录的内容（最大 3）")] = 1,  # noqa: E501
         respect_gitignore: Annotated[bool, Field(description="是否遵守 .gitignore：被忽略的目录只显示一行、不展开（只在 git 仓库里生效）")] = True,  # noqa: E501
@@ -547,7 +547,7 @@ def build_filesystem_tools(
     # ---------- read_file ----------
     @tool
     def read_file(
-        path: Annotated[str, Field(description="文件路径（相对工作目录）")],
+        path: Annotated[str, Field(description="文件路径（始终相对工作区根目录，不受 run_shell 的 cd 影响）")],
         start_line: Annotated[int, Field(description="起始行号（从 1 开始）")] = 1,
         max_lines: Annotated[int, Field(description="最多读取的行数")] = read_max_lines,
     ) -> str:
@@ -654,7 +654,7 @@ def build_filesystem_tools(
 
     @tool
     def write_file(
-        path: Annotated[str, Field(description="文件路径（相对工作目录），不存在的父目录会自动创建")],
+        path: Annotated[str, Field(description="文件路径（始终相对工作区根目录，不受 run_shell 的 cd 影响），不存在的父目录会自动创建")],  # noqa: E501
         content: Annotated[str, Field(description="要写入的完整内容")],
         append: Annotated[bool, Field(description="True 追加到末尾；False 覆盖整个文件")] = False,
     ) -> str:
@@ -731,7 +731,7 @@ def build_filesystem_tools(
 
     @tool
     def edit_file(
-        path: Annotated[str, Field(description="文件路径（相对工作目录）")],
+        path: Annotated[str, Field(description="文件路径（始终相对工作区根目录，不受 run_shell 的 cd 影响）")],
         old_text: Annotated[str, Field(description="要被替换的原文本，必须与文件内容完全一致（含缩进）")],
         new_text: Annotated[str, Field(description="替换后的新文本")],
         replace_all: Annotated[bool, Field(description="是否替换所有匹配；False 时要求原文本唯一")] = False,
@@ -742,7 +742,7 @@ def build_filesystem_tools(
 
     @tool
     def multi_edit(
-        path: Annotated[str, Field(description="文件路径（相对工作目录）")],
+        path: Annotated[str, Field(description="文件路径（始终相对工作区根目录，不受 run_shell 的 cd 影响）")],
         edits: Annotated[
             list[EditItem],
             Field(description="按顺序的多处替换（最多 50 项）。"
