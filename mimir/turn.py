@@ -55,6 +55,13 @@ class ToolCall:
 
 
 @dataclass
+class ToolOutput:
+    """工具执行过程中的实时增量输出（如 run_shell 的 stdout / stderr，保留 ANSI 颜色）。"""
+    call_id: str
+    text: str
+
+
+@dataclass
 class ToolResult:
     """一次工具调用的结果。"""
     message: ToolMessage
@@ -95,7 +102,10 @@ class TurnEnd:
     error: Exception | None = None
 
 
-Event = Status | ReasoningDelta | TextDelta | ToolCall | ToolResult | Retry | Compact | ProjectUpdated | TurnEnd
+Event = (
+    Status | ReasoningDelta | TextDelta | ToolCall | ToolOutput | ToolResult
+    | Retry | Compact | ProjectUpdated | TurnEnd
+)
 Emit = Callable[[Event], None]
 # 危险操作确认：收到 interrupt 的值（tool / args / id），返回 (决定, 是否本次运行始终允许该工具)
 Approver = Callable[[dict], tuple[Any, bool]]
@@ -116,6 +126,9 @@ class TurnRunner:
 
     def cancel(self) -> None:
         self._cancel.set()
+        ctx = getattr(self.rt, "tool_ctx", None)
+        if ctx is not None:
+            ctx.cancel_event.set()
 
     @property
     def cancelled(self) -> bool:
@@ -127,6 +140,9 @@ class TurnRunner:
 
     def run(self, user_input: str) -> TurnEnd:
         rt = self.rt
+        ctx = getattr(rt, "tool_ctx", None)
+        if ctx is not None and not self._cancel.is_set():
+            ctx.cancel_event.clear()
         config = rt.run_config()
         started = time.perf_counter()
         rt.begin_turn()
@@ -229,6 +245,10 @@ class TurnRunner:
             self.emit(Compact(stage=stage, messages=n, before=data.get("before", 0),
                               after=data.get("after", 0), error=str(data.get("error", ""))))
             self.emit(Status(f"上下文接近上限，正在摘要较早的 {n} 条消息…" if stage == "start" else THINKING))
+        elif kind == "tool_output":
+            text = str(data.get("text") or "")
+            if text:
+                self.emit(ToolOutput(call_id=str(data.get("id") or ""), text=text))
 
     def _on_update(self, data: dict) -> None:
         for node, value in data.items():

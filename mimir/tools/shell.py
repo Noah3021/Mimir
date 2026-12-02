@@ -501,12 +501,12 @@ def run_process(
     truncated_flag = [False]
 
     emit_lock = threading.Lock()
-    callback_lock = threading.Lock()
     emit_buf: list[str] = []
     emit_size = [0]
     last_emit = [started]
 
     def flush_emit(force: bool = False) -> None:
+        """只在 run_process 调用线程中触发 on_output：LangGraph 的 stream_writer 依赖当前线程的 ContextVar。"""
         if on_output is None:
             return
         now = time.monotonic()
@@ -519,8 +519,7 @@ def run_process(
             emit_buf.clear()
             emit_size[0] = 0
             last_emit[0] = now
-        with callback_lock:
-            on_output(payload)
+        on_output(payload)
 
     def reader(stream, target: list[bytes]) -> None:
         captured = 0
@@ -550,7 +549,6 @@ def run_process(
                     with emit_lock:
                         emit_buf.append(text)
                         emit_size[0] += len(text)
-                    flush_emit(force=False)
 
     t_out = threading.Thread(target=reader, args=(proc.stdout, out_chunks), daemon=True)
     t_err = threading.Thread(target=reader, args=(proc.stderr, err_chunks), daemon=True)
