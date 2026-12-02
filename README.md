@@ -133,7 +133,7 @@ models:
   - `agent.context`：上下文窗口管理，见下文“上下文管理”。
   - `agent.project`：项目说明文件和 git 状态，见下文“项目说明（MIMIR.md）”。
 - `models`：任意多个模型，`provider` 可选 `openai`（含 Gemini 及其他 OpenAI 兼容接口）/ `deepseek` / `anthropic`；值可用 `${ENV}` / `${ENV:默认值}` 引用环境变量；`context_window` 可单独设置窗口大小；额外字段（如 `use_responses_api`、`extra_body`）原样传给对应的模型类。
-- `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、Shell 超时与黑名单。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
+- `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、`search.ripgrep`（`glob` / `grep` 使用的 ripgrep：`auto` 默认，优先用程序自带的 rg，找不到再用 PATH 里的；也可填路径或 PATH 命令名；`off` 只用内置实现，找不到时会打警告并自动退回内置实现）、Shell 超时与黑名单。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
 - `memory`：SQLite 数据库路径；`transcripts` 明文对话记录的开关与目录。
 - `cli` / `logging`：流式输出、显示工具调用/推理过程、输入历史、日志文件。
 
