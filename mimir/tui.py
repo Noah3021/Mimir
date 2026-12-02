@@ -24,7 +24,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.buffer import Buffer
@@ -116,8 +116,15 @@ def cache_text(session: Usage | None) -> StyleAndTextTuples:
             ("class:dim", f" · 命中 {fmt_tokens(session.cache_read)}")]
 
 
-# 底部状态栏的数据：(审批是否开启, (上下文已用, 窗口), 整个会话累计的用量)
-FooterState = tuple[bool, "tuple[int, int] | None", "Usage | None"]
+# 底部状态栏的数据：(审批是否开启, (上下文已用, 窗口), 整个会话累计的用量, Shell 当前子目录)
+class FooterState(NamedTuple):
+    approval_enabled: bool
+    context: tuple[int, int] | None
+    session: Usage | None
+    shell_cwd: str | None = None
+
+
+TOOL_OUTPUT_MAX_LINES = 5
 
 
 class _Approval:
@@ -220,6 +227,11 @@ class DynamicPrinter:
             return
         self.ui.call(lambda: self.ui.feed(kind, s))
 
+    def tool_output(self, call_id: str, text: str) -> None:
+        if not text:
+            return
+        self.ui.call(lambda: self.ui.append_tool_output(call_id, text))
+
     def discard(self) -> None:
         self.ui.call(self.ui.discard_stream)
 
@@ -240,6 +252,10 @@ class FixedInputUI:
         # 界面状态（只在界面线程里修改）
         self.current: _Segment | None = None  # 正在流式输出的一段
         self.flushing: list[_Segment] = []  # 已经说完、正在打印到上方的段落（打印完之前仍显示在动态区）
+        self._tool_out_id: str | None = None
+        self._tool_out_lines: list[str] = []
+        self._tool_out_cur = ""
+        self._tool_out_cr = False
         self.pending: deque[str] = deque()  # 排队等待处理的输入
         self.approval: _Approval | None = None  # 正在等待的危险操作确认
         self._stash: Document | None = None  # 确认期间输入框用来写反馈，原来没发出去的内容先存起来
@@ -406,7 +422,70 @@ class FixedInputUI:
             self.current = _Segment(kind)
         self.current.buf += s
 
+    def append_tool_output(self, call_id: str, text: str) -> None:
+        """（界面线程）追加工具实时输出，保留最近 5 行，正确处理 \\r 覆盖与 ANSI 颜色。"""
+        if not text:
+            return
+        if self._tool_out_id != call_id:
+            self._tool_out_id = call_id
+            self._tool_out_lines.clear()
+            self._tool_out_cur = ""
+            self._tool_out_cr = False
+
+        data = text.replace("\r\n", "\n")
+        parts = data.split("\n")
+        for i, part in enumerate(parts):
+            if "\r" in part:
+                segs = part.split("\r")
+                trailing_cr = part.endswith("\r")
+                non_empty = [s for s in segs if s]
+                if non_empty:
+                    # 有新内容覆盖当前行（含首段之前若 _tool_out_cr 已置位，也直接替换）
+                    if segs[0] and not self._tool_out_cr and len(non_empty) == 1 and trailing_cr:
+                        self._tool_out_cur += segs[0]
+                    else:
+                        self._tool_out_cur = non_empty[-1]
+                self._tool_out_cr = trailing_cr
+            elif part:
+                if self._tool_out_cr:
+                    self._tool_out_cur = part
+                    self._tool_out_cr = False
+                else:
+                    self._tool_out_cur += part
+
+            if i < len(parts) - 1:
+                self._tool_out_lines.append(self._tool_out_cur)
+                if len(self._tool_out_lines) > TOOL_OUTPUT_MAX_LINES:
+                    del self._tool_out_lines[:-TOOL_OUTPUT_MAX_LINES]
+                self._tool_out_cur = ""
+                self._tool_out_cr = False
+
+    def clear_tool_output(self) -> None:
+        """（界面线程）清空动态区里的工具实时输出窗口。"""
+        self._tool_out_id = None
+        self._tool_out_lines.clear()
+        self._tool_out_cur = ""
+        self._tool_out_cr = False
+
+    def _tool_output_lines(self) -> list[str]:
+        raw = [*self._tool_out_lines, *([self._tool_out_cur] if self._tool_out_cur else [])]
+        if not raw:
+            return []
+        return [f"\x1b[90m  │ \x1b[0m{line}\x1b[0m" for line in raw[-TOOL_OUTPUT_MAX_LINES:]]
+
+    def _current_shell_cwd(self) -> str | None:
+        shell = getattr(getattr(self.cli.rt, "tool_ctx", None), "shell", None)
+        if shell is None or shell.is_at_root:
+            return None
+        return shell.relative_cwd
+
+    def _sync_shell_cwd(self) -> None:
+        enabled, usage, session, _ = (*self.footer_state, None)[:4]
+        self.footer_state = FooterState(enabled, usage, session, self._current_shell_cwd())
+
     def end_stream(self) -> None:
+        self.clear_tool_output()
+        self._sync_shell_cwd()
         seg, self.current = self.current, None
         if seg is None or not seg.buf.strip():
             return
@@ -415,6 +494,7 @@ class FixedInputUI:
         self.print_ansi(text, done=lambda: self.flushing.remove(seg))
 
     def discard_stream(self) -> None:
+        self.clear_tool_output()
         self.current = None
 
     def _stream_lines(self) -> list[str]:
@@ -428,7 +508,7 @@ class FixedInputUI:
                 seg._key = key
             lines.extend(seg._lines)
         # 动态区不能超过一屏，否则顶部滚出屏幕后无法擦除
-        extra = APPROVAL_HEIGHT if self.approval is not None else 0
+        extra = (APPROVAL_HEIGHT if self.approval is not None else 0) + len(self._tool_output_lines())
         limit = max(3, rows - 6 - len(self.pending) - self.buffer.document.line_count - extra)
         return lines[-limit:]
 
@@ -441,6 +521,11 @@ class FixedInputUI:
                 Window(FormattedTextControl(lambda: ANSI("\n".join(self._stream_lines()))),
                        height=lambda: Dimension.exact(len(self._stream_lines())), wrap_lines=False),
                 filter=Condition(lambda: bool(self._stream_lines())),
+            ),
+            ConditionalContainer(
+                Window(FormattedTextControl(lambda: ANSI("\n".join(self._tool_output_lines()))),
+                       height=lambda: Dimension.exact(len(self._tool_output_lines())), wrap_lines=False),
+                filter=Condition(lambda: bool(self._tool_output_lines())),
             ),
             ConditionalContainer(Window(FormattedTextControl(self._approval_fragments), height=APPROVAL_HEIGHT),
                                  filter=Condition(lambda: self.approval is not None)),
@@ -490,12 +575,14 @@ class FixedInputUI:
         return out
 
     def _footer_fragments(self) -> StyleAndTextTuples:
-        """底部一行，从左到右：审批状态 │ 上下文进度条 │ 缓存命中（│ 临时提示）。"""
-        enabled, usage, session = self.footer_state
+        """底部一行，从左到右：审批状态 │ 上下文进度条 │ 缓存命中（│ Shell: 子目录）（│ 临时提示）。"""
+        enabled, usage, session, shell_cwd = (*self.footer_state, None)[:4]
         sep = ("class:rule", "  │  ")
         out: StyleAndTextTuples = [("class:approval", "  审批：开启")] if enabled \
             else [("class:approval-off", "  审批：关闭")]
         out += [sep, *context_bar(usage), sep, *cache_text(session)]
+        if shell_cwd:
+            out += [sep, ("class:dim", f"Shell: {shell_cwd}")]
         if self.hint:
             out += [sep, ("class:ctx-mid", self.hint)]
         return out
@@ -581,8 +668,8 @@ class FixedInputUI:
             return
         enable = not self.cli.rt.approval.enabled
         self.cli.set_approval(enable)
-        _, usage, session = self.footer_state
-        self.footer_state = (enable, usage, session)
+        _, usage, session, shell_cwd = (*self.footer_state, None)[:4]
+        self.footer_state = FooterState(enable, usage, session, shell_cwd)
         self._set_hint("已开启危险操作确认" if enable else "已关闭危险操作确认，写文件和执行命令将不再询问")
 
     def _set_hint(self, text: str, seconds: float = 3.0) -> None:
@@ -735,6 +822,7 @@ class FixedInputUI:
 
     def _end(self, state: FooterState) -> None:
         self.running = False
+        self.clear_tool_output()
         self.footer_state = state
 
     def _echo(self, text: str) -> None:
@@ -754,4 +842,4 @@ class FixedInputUI:
         except Exception:
             logger.exception("计算上下文占用失败")
             usage = session = None
-        return self.cli.rt.approval.enabled, usage, session
+        return FooterState(self.cli.rt.approval.enabled, usage, session, self._current_shell_cwd())

@@ -416,3 +416,46 @@ def test_exit_word_quits(cli):
         threading.Thread(target=lambda: (ui._started.wait(10), pipe.send_text("/exit\r")), daemon=True).start()
         ui.run()  # 不退出的话测试会超时
     assert "再见" in cli.console.file.getvalue()
+
+
+def test_tool_output_rolling_window_cr_ansi_and_clear(cli):
+    """动态区实时输出：保留最近 5 行、正确处理 \\r 覆盖、保留 ANSI 颜色，并在 end_stream 时收起。"""
+    ui = FixedInputUI(cli, output=RecordingOutput())
+    ui.append_tool_output("c1", "\x1b[32mline1\x1b[0m\nline2\nline3\nline4\nline5\nline6\nline7\n")
+    lines = ui._tool_output_lines()
+    assert len(lines) == 5
+    plain_lines = [ANSI_RE.sub("", ln) for ln in lines]
+    assert plain_lines == ["  │ line3", "  │ line4", "  │ line5", "  │ line6", "  │ line7"]
+
+    # \r 覆盖当前行（进度条模式）与保留 ANSI 颜色
+    ui.append_tool_output("c2", "progress 10%\r")
+    assert [ANSI_RE.sub("", ln) for ln in ui._tool_output_lines()] == ["  │ progress 10%"]
+    ui.append_tool_output("c2", "\x1b[33mprogress 50%\x1b[0m\r")
+    assert "\x1b[33mprogress 50%\x1b[0m" in ui._tool_output_lines()[0]
+    assert [ANSI_RE.sub("", ln) for ln in ui._tool_output_lines()] == ["  │ progress 50%"]
+    ui.append_tool_output("c2", "done\n")
+    assert [ANSI_RE.sub("", ln) for ln in ui._tool_output_lines()] == ["  │ done"]
+
+    # 结束后立刻收起
+    ui.end_stream()
+    assert ui._tool_output_lines() == []
+
+
+def test_footer_shows_shell_cwd_and_resets_on_new_session(cli, model, workspace):
+    """run_shell cd 进子目录后状态栏显示 Shell: sub，/new 后重置并隐藏。"""
+    if cli.rt.tool_ctx.shell_spec.kind == "cmd":
+        pytest.skip("cmd.exe 不支持工作目录保持")
+    (workspace / "sub").mkdir()
+    model.script = [tool_call("run_shell", {"command": "cd sub", "description": "进入子目录"}), "已切换"]
+    seen = {}
+
+    def check_after_cd(ui, pipe):
+        seen["after_cd"] = plain(ui._footer_fragments())
+
+    def check_after_new(ui, pipe):
+        seen["after_new"] = plain(ui._footer_fragments())
+
+    text = drive(cli, send("进子目录", 1), check_after_cd, send("/new", 2), check_after_new)
+    assert "进入子目录" in text
+    assert "Shell: sub" in seen["after_cd"]
+    assert "Shell:" not in seen["after_new"]
