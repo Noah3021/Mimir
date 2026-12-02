@@ -17,7 +17,7 @@ from mimir.agent import AgentRuntime
 from mimir.cli import AgentCLI, main
 from mimir.config import ConfigError, load_settings
 from tests.fakes import ScriptedChatModel, tool_call
-from tests.unit.test_shell_process import _wait_pid_dead
+from tests.unit.test_shell_process import _wait_for_file, _wait_pid_dead
 from tests.unit.test_tools_shell import _py_exec
 
 CONFIG = """
@@ -89,7 +89,7 @@ def test_unknown_command(app):
 def test_help_lists_commands(app, cmd):
     app.handle_command(cmd)
     text = out(app)
-    for c in ("/new", "/resume", "/usage", "/exit"):
+    for c in ("/new", "/resume", "/usage", "/tasks", "/exit"):
         assert c in text
 
 
@@ -108,7 +108,9 @@ def test_tools_command_shows_read_only_column(app):
     assert cols_write[2] != "是" if len(cols_write) > 2 else True
 
 
-@pytest.mark.parametrize("cmd", ["/tools", "/config", "/usage", "/model", "/think", "/sessions", "/history"])
+@pytest.mark.parametrize("cmd", [
+    "/tools", "/config", "/usage", "/model", "/think", "/sessions", "/history", "/tasks",
+])
 def test_info_commands_do_not_fail(app, cmd):
     app.handle_command(cmd)
     assert "命令执行失败" not in out(app)
@@ -121,6 +123,47 @@ def test_command_exception_is_reported(app, monkeypatch):
     monkeypatch.setattr(app, "cmd_tools", boom)
     app.handle_command("/tools")
     assert "命令执行失败：坏了" in out(app)
+
+
+def test_tasks_empty_list_and_completion(app):
+    app.handle_command("/tasks")
+    assert "暂无后台任务" in out(app)
+    assert "/tasks" in app.completion_words()
+    assert "/tasks kill" in app.completion_words()
+
+
+def test_tasks_list_does_not_consume_output_and_kill_needs_no_confirmation(app, monkeypatch):
+    tools = {t.name: t for t in app.rt.tools}
+    command = _py_exec(
+        app.rt.tool_ctx.shell_spec.kind, "import time; print('UNREAD_MARKER', flush=True); time.sleep(60)",
+    )
+    tools["run_shell"].invoke({"command": command, "description": "测试开发服务器", "run_in_background": True})
+    info = app.rt.tool_ctx.background.list_tasks()[0]
+    _wait_for_file(info.log_path)
+    app.handle_command("/tasks")
+    assert "bg-1" in out(app) and "运行中" in out(app)
+    assert "测试开发服务器" in out(app)
+    assert "后台任务 1" in app.status_line()
+    assert "UNREAD_MARKER" in tools["shell_output"].invoke({"task_id": "bg-1"}).text
+    monkeypatch.setattr(app.console, "input", lambda *a, **kw: pytest.fail("显式结束后台任务无需确认"))
+    app.handle_command("/tasks kill bg-1")
+    assert "已结束" in out(app)
+    assert app.rt.tool_ctx.background.running_count() == 0
+    assert _wait_pid_dead(info.pid)
+    assert "后台任务" not in app.status_line()
+    app.handle_command("/tasks")
+    assert "退出码" in out(app)
+
+
+@pytest.mark.parametrize("arg", ["unknown", "kill", "kill bg-1 extra"])
+def test_tasks_invalid_arguments(app, arg):
+    app.handle_command(f"/tasks {arg}")
+    assert "用法：/tasks" in out(app)
+
+
+def test_tasks_unknown_id(app):
+    app.handle_command("/tasks kill bg-99")
+    assert "找不到后台任务 bg-99" in out(app)
 
 
 def test_model_switch(app):

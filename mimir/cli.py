@@ -47,6 +47,7 @@ COMMANDS = [
     ("/think [级别]", "查看或设置推理强度（off/low/medium/high/xhigh）"),
     ("/usage", "查看 token 用量（当前会话 / 今天 / 全部）"),
     ("/tools", "查看可用工具"),
+    ("/tasks [kill <ID>]", "查看后台任务，或结束指定任务"),
     ("/approve on|off", "开启/关闭危险操作确认"),
     ("/config", "查看当前配置"),
     ("/clear", "清屏"),
@@ -310,7 +311,7 @@ class AgentCLI:
             return None
 
     def completion_words(self) -> list[str]:
-        words = [c.split()[0] for c, _ in COMMANDS] + ["/quit", "/approve on", "/approve off"]
+        words = [c.split()[0] for c, _ in COMMANDS] + ["/quit", "/approve on", "/approve off", "/tasks kill"]
         words += [f"/model {n}" for n in self.settings.models]
         words += [f"/think {lv}" for lv in REASONING_LEVELS]
         return words
@@ -359,9 +360,14 @@ class AgentCLI:
     def status_line(self) -> str:
         parts = [self.rt.model_config.model, f"推理 {self.rt.reasoning_level}",
                  short_path(self.settings.tools.workspace)]
-        shell = getattr(getattr(self.rt, "tool_ctx", None), "shell", None)
+        tool_ctx = getattr(self.rt, "tool_ctx", None)
+        shell = getattr(tool_ctx, "shell", None)
         if shell is not None and not shell.is_at_root:
             parts.append(f"Shell: {shell.relative_cwd}")
+        background = getattr(tool_ctx, "background", None)
+        count = background.running_count() if background is not None else 0
+        if count:
+            parts.append(f"后台任务 {count}")
         try:
             ratio = self._context_ratio()
         except Exception:
@@ -591,6 +597,7 @@ class AgentCLI:
             "/think": self.cmd_think, "/reasoning": self.cmd_think,
             "/usage": self.cmd_usage,
             "/tools": self.cmd_tools,
+            "/tasks": self.cmd_tasks,
             "/approve": self.cmd_approve,
             "/config": self.cmd_config,
             "/clear": self.cmd_clear,
@@ -807,6 +814,44 @@ class AgentCLI:
         self.console.print(table)
         if not self.rt.approval.enabled:
             self.console.print("[yellow]注意：危险操作确认已关闭[/]")
+
+    def cmd_tasks(self, arg: str) -> None:
+        background = self.rt.tool_ctx.background
+        if background is None:
+            self.console.print("[dim]Shell 已关闭，后台任务不可用[/]")
+            return
+        args = arg.split()
+        if args:
+            if len(args) != 2 or args[0].lower() != "kill":
+                self.console.print("[yellow]用法：/tasks 或 /tasks kill <任务ID>[/]")
+                return
+            from .tools.shell import format_background_output
+
+            try:
+                result = format_background_output(*background.stop(args[1]), self.settings.tools.max_output_chars)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.console.print(Text(f"错误：{exc}", style="red"))
+                return
+            self.console.print(Text(result.text, style="red" if result.is_error else ""))
+            return
+        tasks = background.list_tasks()
+        if not tasks:
+            self.console.print("[dim]暂无后台任务[/]")
+            return
+        table = Table(title="后台任务", title_justify="left")
+        for name in ("ID", "状态", "命令 / 说明", "启动目录"):
+            table.add_column(name)
+        for task in tasks:
+            state = "运行中" if task.running else ("已结束" if task.stop_reason else "已退出")
+            if not task.running:
+                state += f" · 退出码 {task.returncode}"
+            style = "yellow" if task.running else ("red" if task.error else "dim")
+            table.add_row(
+                Text(task.task_id, style="cyan"), Text(state, style=style),
+                Text(short(task.description or task.command, 100)), Text(short_path(task.cwd)),
+            )
+        self.console.print(table)
+        self.console.print("[dim]用 /tasks kill <任务ID> 结束任务[/]")
 
     def set_approval(self, enabled: bool) -> None:
         """开关危险操作确认。开启时清掉“本次运行始终允许”。只能在两轮之间调用：同一轮内策略不能变（见 approval.py）。"""
