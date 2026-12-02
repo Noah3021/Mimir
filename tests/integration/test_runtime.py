@@ -7,6 +7,8 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from mimir.agent import AgentRuntime
 from mimir.config import load_settings
 from tests.fakes import ScriptedChatModel, tool_call
+from tests.unit.test_shell_process import _pid_alive, _wait_pid_dead
+from tests.unit.test_tools_shell import _py_exec
 
 CONFIG = """
 agent:
@@ -137,6 +139,48 @@ def test_session_switch_keeps_background_and_resets_file_and_shell(rt, workspace
     assert rt.tool_ctx.background is background
     assert not rt.tool_ctx.files.is_tracked(path.resolve())
     assert rt.tool_ctx.shell.is_at_root
+
+
+def start_background(rt):
+    run = next(t for t in rt.tools if t.name == "run_shell")
+    command = _py_exec(rt.tool_ctx.shell_spec.kind, "import time; time.sleep(60)")
+    run.invoke({"command": command, "run_in_background": True})
+    return rt.tool_ctx.background.list_tasks()[-1]
+
+
+def test_running_background_survives_session_and_model_changes_and_closes(rt):
+    original_id = rt.thread_id
+    first = start_background(rt)
+    assert _pid_alive(first.pid)
+    rt.new_session()
+    rt.resume_session(original_id)
+    rt.switch_model("m2")
+    assert rt.tool_ctx.background.running_count() == 1
+    assert _pid_alive(first.pid)
+    second = start_background(rt)
+    assert second.task_id == "bg-2"
+    rt.close()
+    rt.close()
+    assert rt.tool_ctx.background.running_count() == 0
+    assert _wait_pid_dead(first.pid) and _wait_pid_dead(second.pid)
+    first.log_path.unlink()  # Windows 下同时确认日志文件句柄已释放
+
+
+def test_background_cleanup_registered_for_exit(rt, monkeypatch):
+    registered, removed = [], []
+    with monkeypatch.context() as patch:
+        patch.setattr("mimir.agent.atexit.register", registered.append)
+        patch.setattr("mimir.agent.atexit.unregister", removed.append)
+        runtime = AgentRuntime(rt.settings)
+        try:
+            assert runtime._close_background in registered
+            info = start_background(runtime)
+            registered[0]()
+            assert runtime.tool_ctx.background.running_count() == 0
+            assert _wait_pid_dead(info.pid)
+        finally:
+            runtime.close()
+        assert runtime._close_background in removed
 
 
 def test_tool_context_reset_resets_shell_and_tools_node_sets_call_id(make_graph):

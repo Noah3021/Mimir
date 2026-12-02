@@ -17,6 +17,8 @@ from mimir.agent import AgentRuntime
 from mimir.cli import AgentCLI, main
 from mimir.config import ConfigError, load_settings
 from tests.fakes import ScriptedChatModel, tool_call
+from tests.unit.test_shell_process import _wait_pid_dead
+from tests.unit.test_tools_shell import _py_exec
 
 CONFIG = """
 agent:
@@ -188,6 +190,27 @@ def test_sessions_resume_and_delete(app, monkeypatch):
     assert app.rt.thread_id != first  # 删的是当前会话，自动开新会话
 
 
+def test_delete_session_with_running_background_preserves_records_and_logs(app, monkeypatch):
+    app.run_turn("来源会话")
+    original_id = app.rt.thread_id
+    tools = {t.name: t for t in app.rt.tools}
+    command = _py_exec(app.rt.tool_ctx.shell_spec.kind, "import time; time.sleep(60)")
+    tools["run_shell"].invoke({"command": command, "run_in_background": True})
+    info = app.rt.tool_ctx.background.list_tasks()[0]
+    app.handle_command("/new")
+    answers(monkeypatch, app, "y")
+    app.handle_command(f"/delete {original_id}")
+    assert app.rt.store.find(original_id)
+    assert info.log_path.exists()
+    assert app.rt.transcript.path(original_id).exists()
+    assert app.rt.tool_ctx.background.running_count() == 1
+    assert "先用 /tasks kill" in out(app)
+    tools["kill_shell"].invoke({"task_id": info.task_id})
+    app.handle_command(f"/delete {original_id}")
+    assert app.rt.store.find(original_id) == []
+    assert not info.log_path.exists()
+
+
 def test_run_turn_approval_allow(app, models, monkeypatch, workspace):
     models["m1"].script = [tool_call("write_file", {"path": "a.txt", "content": "hi"}), "写好了"]
     answers(monkeypatch, app, "y")
@@ -223,6 +246,26 @@ def test_run_turn_model_error_is_reported(app, models):
 def test_main_single_prompt(config_file, workspace, capsys):
     assert main(["-c", str(config_file), "-w", str(workspace), "-p", "你好"]) == 0
     assert "来自 m1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("last_reply", ["已启动", RuntimeError("模型失败")])
+def test_single_prompt_cleans_background_on_completion_or_error(
+    config_file, workspace, models, monkeypatch, last_reply,
+):
+    runtimes = []
+
+    def create_runtime(*args, **kwargs):
+        runtime = AgentRuntime(*args, **kwargs)
+        runtimes.append(runtime)
+        command = _py_exec(runtime.tool_ctx.shell_spec.kind, "import time; time.sleep(60)")
+        models["m1"].script = [tool_call("run_shell", {"command": command, "run_in_background": True}), last_reply]
+        return runtime
+
+    monkeypatch.setattr(cli_mod, "AgentRuntime", create_runtime)
+    main(["-c", str(config_file), "-w", str(workspace), "-p", "启动后台任务"])
+    manager = runtimes[0].tool_ctx.background
+    assert manager.running_count() == 0
+    assert _wait_pid_dead(manager.list_tasks()[0].pid)
 
 
 def test_main_model_option(config_file, workspace, capsys):

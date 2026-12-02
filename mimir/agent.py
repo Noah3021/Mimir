@@ -1,6 +1,7 @@
 """智能体运行时：组装 模型 + 工具 + 记忆 + 图，管理当前会话、推理强度与用量统计。"""
 from __future__ import annotations
 
+import atexit
 import logging
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
@@ -62,6 +63,8 @@ class AgentRuntime:
         except Exception:
             self.store.close()
             raise
+        if self.tool_ctx.background is not None:
+            atexit.register(self._close_background)
 
     # ---------- 模型 / 推理 ----------
     @property
@@ -263,5 +266,13 @@ class AgentRuntime:
         except Exception:  # 记录失败不影响对话
             logger.exception("写入对话记录失败")
 
+    def _close_background(self) -> None:
+        if self.tool_ctx.background is not None:
+            self.tool_ctx.background.close()
+
     def close(self) -> None:
-        self.store.close()
+        atexit.unregister(self._close_background)
+        try:
+            self._close_background()
+        finally:
+            self.store.close()

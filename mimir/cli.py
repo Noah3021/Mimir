@@ -656,6 +656,15 @@ class AgentCLI:
         s = self._resolve_session(arg)
         if s is None:
             return
+        background = self.rt.tool_ctx.background
+        active = [t.task_id for t in background.list_tasks() if t.running and t.session_id == s.thread_id] \
+            if background is not None else []
+        if active:
+            self.console.print(Text(
+                f"会话仍有运行中的后台任务：{'、'.join(active)}。请先用 /tasks kill <任务ID> 结束后再删除。",
+                style="yellow",
+            ))
+            return
         ans = self.console.input(f"确认删除会话 {s.thread_id}（{escape(s.title)}）？[y/N] ").strip().lower()
         if ans not in ("y", "yes", "是"):
             return
