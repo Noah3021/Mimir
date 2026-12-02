@@ -181,3 +181,34 @@ def test_no_search_files_no_warning(cfg_dir, workspace, caplog):
     with caplog.at_level("WARNING", logger="mimir.config"):
         load(cfg_dir, BASE, workspace)
     assert "search_files" not in caplog.text
+
+
+# ---------- tools.shell ----------
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, "auto"),
+    ("auto", "auto"),
+    ("AUTO", "auto"),
+    ("null", "auto"),
+    ('""', "auto"),
+    ("cmd.exe", "cmd.exe"),
+    ("C:/Program Files/Git/bin/bash.exe", "C:/Program Files/Git/bin/bash.exe"),
+])
+def test_shell_executable_parsing(cfg_dir, workspace, raw, expected):
+    text = BASE if raw is None else BASE + f"tools:\n  shell:\n    executable: {raw}\n"
+    assert load(cfg_dir, text, workspace).tools.shell_executable == expected
+
+
+def test_shell_env_passthrough_and_output_dir(cfg_dir, workspace):
+    d = load(cfg_dir, BASE, workspace).tools
+    assert d.shell_env_passthrough == []
+    assert d.shell_output_dir == (cfg_dir / "data" / "tool-output").resolve()
+
+    custom = load(
+        cfg_dir,
+        BASE + "tools:\n  shell:\n    env_passthrough: [GITHUB_TOKEN, '  NPM_TOKEN  ', '']\n"
+               "    output_dir: logs/out\n",
+        workspace,
+    ).tools
+    assert custom.shell_env_passthrough == ["GITHUB_TOKEN", "NPM_TOKEN"]
+    assert custom.shell_output_dir == (cfg_dir / "logs" / "out").resolve()

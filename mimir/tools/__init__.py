@@ -17,11 +17,12 @@ def build_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTo
         ctx = ToolContext()
     # ripgrep 只查找一次：工具描述和后端选择在 AgentRuntime 的生命周期内都不变
     ctx.rg_path = find_ripgrep(cfg.search_ripgrep)
+    extra_read_dirs = (cfg.shell_output_dir,) if cfg.shell_output_dir is not None else ()
     tools: list[BaseTool] = [
         *build_basic_tools(),
-        *build_filesystem_tools(cfg, ctx),
-        *build_search_tools(cfg, ctx),
-        *build_shell_tools(cfg),
+        *build_filesystem_tools(cfg, ctx, extra_read_dirs=extra_read_dirs),
+        *build_search_tools(cfg, ctx, extra_read_dirs=extra_read_dirs),
+        *build_shell_tools(cfg, ctx),
     ]
     disabled = set(cfg.disabled)
     return [t for t in tools if t.name not in disabled]

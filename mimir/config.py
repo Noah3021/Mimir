@@ -142,8 +142,10 @@ class ToolsConfig:
     read_max_line_chars: int = 2000
     search_ripgrep: str = "auto"
     shell_enabled: bool = True
-    shell_executable: str | None = None
+    shell_executable: str | None = "auto"
     shell_timeout: int = 60
+    shell_env_passthrough: list[str] = field(default_factory=list)
+    shell_output_dir: Path | None = None
     blocked_patterns: list[str] = field(default_factory=list)
 
 
@@ -234,6 +236,16 @@ def _parse_ripgrep(value: Any) -> str:
     if not s:
         return "auto"
     return s.lower() if s.lower() in ("auto", "off") else s
+
+
+def _parse_shell_executable(value: Any) -> str:
+    """tools.shell.executable：null / 空串 / auto 均归一为 "auto"，其余原样保留路径或命令名。"""
+    if value is None:
+        return "auto"
+    s = str(value).strip()
+    if not s or s.lower() == "auto":
+        return "auto"
+    return s
 
 
 def _parse_model(name: str, raw: Any) -> ModelConfig:
@@ -400,8 +412,10 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
         read_max_line_chars=max(100, _to_number(rd.get("max_line_chars"), int, 2000, "tools.read.max_line_chars")),
         search_ripgrep=_parse_ripgrep(se.get("ripgrep")),
         shell_enabled=bool(sh.get("enabled", True)),
-        shell_executable=(str(sh["executable"]) if sh.get("executable") else None),
+        shell_executable=_parse_shell_executable(sh.get("executable")),
         shell_timeout=_to_number(sh.get("timeout"), int, 60, "tools.shell.timeout"),
+        shell_env_passthrough=[str(x).strip() for x in (sh.get("env_passthrough") or []) if str(x).strip()],
+        shell_output_dir=resolve_path(sh.get("output_dir"), "data/tool-output"),
         blocked_patterns=[str(x) for x in (sh.get("blocked_patterns") or [])],
     )
 

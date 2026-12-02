@@ -49,6 +49,7 @@ class AgentRuntime:
         # 项目上下文缓存：键为会话 ID。每个会话只收集一次（快照），会话内保持不变
         self._project_cache: tuple[str, ProjectContext] | None = None
         self.thread_id = SessionStore.new_session_id()
+        self.tool_ctx.session_id = self.thread_id
         self.model_name = ""
         self.graph = None
         try:
@@ -198,6 +199,7 @@ class AgentRuntime:
 
     def new_session(self) -> str:
         self.thread_id = SessionStore.new_session_id()
+        self.tool_ctx.session_id = self.thread_id
         self.tool_ctx.reset_session()
         return self.thread_id
 
@@ -207,6 +209,7 @@ class AgentRuntime:
         磁盘内容可能早已变化，所以和 new_session 一样清空 FileTracker 等会话绑定状态。
         """
         self.thread_id = thread_id
+        self.tool_ctx.session_id = thread_id
         self.tool_ctx.reset_session()
 
     def record_turn(self, user_input: str) -> None:

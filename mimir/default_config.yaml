@@ -87,8 +87,10 @@ tools:
     ripgrep: auto              # grep / glob 用的 ripgrep：auto = 先用 exe 自带的，再找 PATH 里的；也可填路径；off = 只用内置实现
   shell:
     enabled: true
-    executable: null           # null = 系统默认 shell（Windows 为 cmd.exe）；也可填 bash / pwsh 的路径
+    executable: auto           # auto = Windows 优先 Git Bash，其次 pwsh / powershell / cmd；null 与 auto 相同；想用 cmd 请填 cmd.exe
     timeout: 60                # 命令默认超时（秒）
+    env_passthrough: []        # 允许传给子进程的敏感变量名，例如 [GITHUB_TOKEN]
+    output_dir: data/tool-output   # 截断前的完整输出存放目录（相对用户配置目录）
     blocked_patterns:          # 命令包含这些片段时直接拒绝（比较前去掉空白、引号和转义符）
       - "rm -rf /"
       - "format c:"

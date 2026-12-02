@@ -13,6 +13,7 @@ from pydantic import Field
 
 from ..config import ToolsConfig
 from ._common import fail, set_meta, truncate_output
+from .context import ToolContext
 
 
 def _decode(data: bytes) -> str:
@@ -49,12 +50,12 @@ def find_blocked_pattern(command: str, patterns: list[str]) -> str | None:
     return None
 
 
-def build_shell_tools(cfg: ToolsConfig) -> list[BaseTool]:
+def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTool]:
     if not cfg.shell_enabled:
         return []
 
     root = cfg.workspace
-    executable = cfg.shell_executable
+    executable = None if cfg.shell_executable in (None, "", "auto") else cfg.shell_executable
     limit = cfg.max_output_chars
     if executable:
         shell_desc = executable
