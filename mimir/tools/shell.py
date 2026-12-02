@@ -409,6 +409,14 @@ _EMIT_INTERVAL = 0.05
 _EMIT_BYTES = 4096
 
 
+class BackgroundTasks:
+    """当前运行时共享的后台任务管理器。"""
+
+    def __init__(self, max_background: int):
+        self.max_background = max_background
+        self._next_id = 1
+
+
 @dataclass
 class ProcessResult:
     """run_process 的执行结果。stdout / stderr 保留原始 ANSI 序列，由上层决定是否剥离。"""
@@ -705,6 +713,7 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
     session = ShellSession(cfg.workspace)
     ctx.shell_spec = spec
     ctx.shell = session
+    ctx.background = BackgroundTasks(cfg.shell_max_background)
     limit = cfg.max_output_chars
 
     @tool

@@ -61,7 +61,9 @@ def test_basic_turn(rt, models):
 
 def test_switch_model_keeps_history(rt, models):
     turn(rt, "第一轮")
+    background = rt.tool_ctx.background
     rt.switch_model("m2")
+    assert rt.tool_ctx.background is background
     turn(rt, "第二轮")
     assert [m.content for m in rt.messages()] == ["第一轮", "来自 m1", "第二轮", "来自 m2"]
     sent = models["m2"].calls[0]
@@ -105,6 +107,36 @@ def test_new_session(rt):
     assert rt.messages() == []
     rt.resume_session(old)
     assert rt.tool_ctx.session_id == old
+
+
+@pytest.mark.parametrize("operation", ["new", "resume"])
+def test_session_switch_keeps_background_and_resets_file_and_shell(rt, workspace, tmp_path, operation):
+    turn(rt, "原会话")
+    original_id = rt.thread_id
+    rt.new_session()
+    background = rt.tool_ctx.background
+    assert background is not None
+    assert background.max_background == 4
+
+    path = workspace / "read.txt"
+    path.write_text("hello", encoding="utf-8")
+    read = next(t for t in rt.tools if t.name == "read_file")
+    read.invoke({"path": "read.txt"})
+    assert rt.tool_ctx.files.is_tracked(path.resolve())
+    sub = workspace / "sub"
+    sub.mkdir()
+    cwd_file = tmp_path / "cwd.txt"
+    cwd_file.write_text(str(sub), encoding="utf-8")
+    rt.tool_ctx.shell.update_from_file(cwd_file)
+    assert not rt.tool_ctx.shell.is_at_root
+
+    if operation == "new":
+        rt.new_session()
+    else:
+        rt.resume_session(original_id)
+    assert rt.tool_ctx.background is background
+    assert not rt.tool_ctx.files.is_tracked(path.resolve())
+    assert rt.tool_ctx.shell.is_at_root
 
 
 def test_tool_context_reset_resets_shell_and_tools_node_sets_call_id(make_graph):
