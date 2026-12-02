@@ -140,6 +140,7 @@ class ToolsConfig:
     max_output_chars: int = 8000
     read_max_lines: int = 500
     read_max_line_chars: int = 2000
+    search_ripgrep: str = "auto"
     shell_enabled: bool = True
     shell_executable: str | None = None
     shell_timeout: int = 60
@@ -217,6 +218,22 @@ def _to_number(value: Any, cast, default, field_name: str):
         return cast(value)
     except (TypeError, ValueError) as e:
         raise ConfigError(f"配置项 {field_name} 的值无效：{value!r}") from e
+
+
+def _parse_ripgrep(value: Any) -> str:
+    """tools.search.ripgrep：返回 "auto" / "off" / 路径字符串。
+
+    YAML 1.1 会把不加引号的 off / no 解析成 False、on / yes 解析成 True，这里还原成对应的取值；
+    路径是否存在不在这里检查，由 tools.search.locate_ripgrep 在构建工具时处理并提示。
+    """
+    if value is None or value is True:
+        return "auto"
+    if value is False:
+        return "off"
+    s = str(value).strip()
+    if not s:
+        return "auto"
+    return s.lower() if s.lower() in ("auto", "off") else s
 
 
 def _parse_model(name: str, raw: Any) -> ModelConfig:
@@ -361,19 +378,27 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
     if not ws.is_dir():
         raise ConfigError(f"工作目录不存在：{ws}")
     rd = t.get("read") or {}
+    se = t.get("search") or {}
     require_approval = [str(x) for x in (t.get("require_approval") or [])]
     if "edit_file" in require_approval and "multi_edit" not in require_approval:
         # 已有用户的 require_approval 显式覆盖了默认值，因而不包含新工具：自动把 multi_edit
         # 视为需要确认（它和 edit_file 的风险等级一致），并提示一声。
         require_approval.append("multi_edit")
         logger.info("tools.require_approval 中有 edit_file 但没有 multi_edit，已自动补上 multi_edit")
+    disabled = [str(x) for x in (t.get("disabled") or [])]
+    for key, names in (("disabled", disabled), ("require_approval", require_approval)):
+        if "search_files" in names:
+            # 工具已移除（需求文档第 4.7 节）：只提示，不报错，留在名单里也不影响任何工具
+            logger.warning("tools.%s 里的 search_files 已移除，可以删掉这一项："
+                           "按文件名查找请用 glob，按内容搜索请用 grep", key)
     tools = ToolsConfig(
         workspace=ws,
-        disabled=[str(x) for x in (t.get("disabled") or [])],
+        disabled=disabled,
         require_approval=require_approval,
         max_output_chars=_to_number(t.get("max_output_chars"), int, 8000, "tools.max_output_chars"),
         read_max_lines=max(1, _to_number(rd.get("max_lines"), int, 500, "tools.read.max_lines")),
         read_max_line_chars=max(100, _to_number(rd.get("max_line_chars"), int, 2000, "tools.read.max_line_chars")),
+        search_ripgrep=_parse_ripgrep(se.get("ripgrep")),
         shell_enabled=bool(sh.get("enabled", True)),
         shell_executable=(str(sh["executable"]) if sh.get("executable") else None),
         shell_timeout=_to_number(sh.get("timeout"), int, 60, "tools.shell.timeout"),

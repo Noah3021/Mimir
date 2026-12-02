@@ -30,6 +30,10 @@ SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".idea", ".
 DEFAULT_READ_MAX_LINES = 500
 DEFAULT_READ_MAX_LINE_CHARS = 2000
 
+# list_directory：最多列出的总项数（depth > 1 时各层合计）和最大层数
+LIST_DIR_MAX_ENTRIES = 300
+LIST_DIR_MAX_DEPTH = 3
+
 
 class PathOutsideWorkspace(PermissionError):
     """路径超出工作目录（可预期的失败）。继承 PermissionError，兼容按 PermissionError 捕获的旧代码。"""
@@ -65,7 +69,7 @@ def _read_text_and_bytes(p: Path) -> tuple[str, str, bytes]:
     size = p.stat().st_size
     if size > MAX_FILE_BYTES:
         raise UnreadableFile(f"文件过大（{_human_size(size)}），超过 {_human_size(MAX_FILE_BYTES)} 限制，"
-                             f"无法按文本读写；需要查看局部内容时请用 search_files 按关键字定位")
+                             f"无法按文本读写；需要查看局部内容时请用 grep 按关键字定位")
     data = p.read_bytes()
     if b"\x00" in data[:8192]:
         raise UnreadableFile("疑似二进制文件，无法按文本读写")
@@ -463,31 +467,81 @@ def build_filesystem_tools(
         return "、".join(rel(p.parent / m) + ("/" if (p.parent / m).is_dir() else "") for m in matches)
 
     # ---------- list_directory ----------
+    # 在函数内导入：search.py 在模块顶层导入了本模块，放到顶层会循环导入
+    from .search import ignored_dirs
+
+    def list_children(dirpath: Path, show_hidden: bool) -> list[Path]:
+        entries = [e for e in dirpath.iterdir() if show_hidden or not e.name.startswith(".")]
+        entries.sort(key=lambda e: (not e.is_dir(), e.name.lower()))
+        return entries
+
+    def entry_line(e: Path, ignored: set[Path]) -> str:
+        if e in ignored:
+            return f"[D] {e.name}/  （已被 .gitignore 忽略）"
+        try:
+            st = e.stat()
+            mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            return f"[?] {e.name}"
+        if e.is_dir():
+            return f"[D] {e.name}/  {mtime}"
+        return f"[F] {e.name}  {_human_size(st.st_size)}  {mtime}"
+
     @tool
     def list_directory(
         path: Annotated[str, Field(description="目录路径（相对工作目录），默认为工作目录本身")] = ".",
         show_hidden: Annotated[bool, Field(description="是否显示以 . 开头的隐藏文件")] = False,
+        depth: Annotated[int, Field(description="列出的层数：1 只列本层；2-3 时以缩进树的形式同时列出子目录的内容（最大 3）")] = 1,  # noqa: E501
+        respect_gitignore: Annotated[bool, Field(description="是否遵守 .gitignore：被忽略的目录只显示一行、不展开（只在 git 仓库里生效）")] = True,  # noqa: E501
     ) -> str:
-        """列出目录下的文件和子目录（含大小、修改时间）。"""
+        """列出目录下的文件和子目录（含大小、修改时间）。需要了解多层结构时设置 depth，按文件名找文件请用 glob。"""
         d = resolve(path)
         if not d.is_dir():
             return fail(f"不是目录或不存在：{path}")
-        entries = [e for e in d.iterdir() if show_hidden or not e.name.startswith(".")]
-        entries.sort(key=lambda e: (not e.is_dir(), e.name.lower()))
-        lines = [f"目录 {rel(d)}（共 {len(entries)} 项）"]
-        for e in entries[:300]:
-            try:
-                st = e.stat()
-                mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
-            except OSError:
-                lines.append(f"[?] {e.name}")
-                continue
-            if e.is_dir():
-                lines.append(f"[D] {e.name}/  {mtime}")
-            else:
-                lines.append(f"[F] {e.name}  {_human_size(st.st_size)}  {mtime}")
-        if len(entries) > 300:
-            lines.append("...（仅显示前 300 项）")
+        depth = max(1, min(int(depth), LIST_DIR_MAX_DEPTH))
+        top = list_children(d, show_hidden)
+        # 先按层分配名额（广度优先），再按树的形式输出：总数受 LIST_DIR_MAX_ENTRIES 限制时，
+        # 优先保证浅层完整，不会让第一个大目录把名额全部占掉。
+        shown: dict[Path, list[Path]] = {d: top[:LIST_DIR_MAX_ENTRIES]}
+        total: dict[Path, int] = {d: len(top)}
+        budget = LIST_DIR_MAX_ENTRIES - len(shown[d])
+        ignored: set[Path] = set()
+        level = [d]
+        for lvl in range(1, depth + 1):
+            level_dirs = [e for parent in level for e in shown[parent] if e.is_dir()]
+            if respect_gitignore and level_dirs:
+                ignored |= ignored_dirs(root, level_dirs)
+            if lvl == depth:
+                break
+            next_level = []
+            for e in level_dirs:
+                # 符号链接不展开：可能指向工作目录之外；SKIP_DIRS（.git、node_modules 等）照旧不展开
+                if e in ignored or e.name in SKIP_DIRS or e.is_symlink():
+                    continue
+                try:
+                    kids = list_children(e, show_hidden)
+                except OSError:
+                    continue
+                total[e] = len(kids)
+                shown[e] = kids[:max(0, budget)]
+                budget -= len(shown[e])
+                next_level.append(e)
+            level = next_level
+
+        lines = [f"目录 {rel(d)}（共 {len(top)} 项）"]
+
+        def render(dirpath: Path, indent: str) -> None:
+            for e in shown[dirpath]:
+                lines.append(indent + entry_line(e, ignored))
+                if e in shown:
+                    render(e, indent + "  ")
+            rest = total[dirpath] - len(shown[dirpath])
+            if rest > 0 and dirpath != d:
+                lines.append(f"{indent}…（还有 {rest} 项）")
+
+        render(d, "")
+        if len(top) > LIST_DIR_MAX_ENTRIES:
+            lines.append("...（仅显示前 300 项）" if depth == 1 else f"…（还有 {len(top) - LIST_DIR_MAX_ENTRIES} 项）")
         return truncate_output("\n".join(lines), limit, keep="head")
 
     # ---------- read_file ----------
@@ -740,48 +794,7 @@ def build_filesystem_tools(
     def _multi_edit_preview(args: dict) -> str:
         return _edit_preview(str(args.get("path", "")), list(args.get("edits") or []))
 
-    # ---------- search_files（阶段 2 会移除，替换为 glob / grep） ----------
-    from fnmatch import fnmatch
-
-    @tool
-    def search_files(
-        pattern: Annotated[str, Field(description="文件名通配符，如 *.py、*.md、src/*.txt；默认匹配所有文件")] = "*",
-        keyword: Annotated[str, Field(description="可选：在文件内容中搜索的关键字（不区分大小写）")] = "",
-        max_results: Annotated[int, Field(description="最多返回的结果数")] = 50,
-    ) -> str:
-        """在工作目录中按文件名查找文件，或按关键字搜索文件内容（返回 路径:行号: 内容）。"""
-        results: list[str] = []
-        kw = keyword.lower()
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-            for name in filenames:
-                fp = Path(dirpath) / name
-                r = rel(fp)
-                if not (fnmatch(name, pattern) or fnmatch(r, pattern)
-                        or (pattern.startswith("**/") and fnmatch(r, pattern[3:]))):
-                    continue
-                if not kw:
-                    results.append(r)
-                else:
-                    try:
-                        text, _ = _read_text(fp)
-                    except (ValueError, OSError):
-                        continue
-                    for i, line in enumerate(text.splitlines(), 1):
-                        if kw in line.lower():
-                            results.append(f"{r}:{i}: {line.strip()[:200]}")
-                            if len(results) >= max_results:
-                                break
-                if len(results) >= max_results:
-                    break
-            if len(results) >= max_results:
-                break
-        if not results:
-            return "没有找到匹配的结果"
-        suffix = f"\n...（已达上限 {max_results} 条）" if len(results) >= max_results else ""
-        return truncate_output("\n".join(results) + suffix, limit, keep="head")
-
-    tools = [list_directory, read_file, write_file, edit_file, multi_edit, search_files]
+    tools = [list_directory, read_file, write_file, edit_file, multi_edit]
     # 路径超出工作目录、文件过大或是二进制属于可预期的失败（需求文档第 3.3 节）：转成“错误：……”的
     # ToolResult 返回给模型，而不是抛异常。在 StructuredTool.func 上包一层，不影响工具的参数 schema。
     for t in tools:
@@ -792,7 +805,6 @@ def build_filesystem_tools(
     set_meta(write_file, read_only=False, approval_default=True, preview=_write_preview)
     set_meta(edit_file, read_only=False, approval_default=True, preview=_edit_file_preview)
     set_meta(multi_edit, read_only=False, approval_default=True, preview=_multi_edit_preview)
-    set_meta(search_files, read_only=True)
 
     return tools
 

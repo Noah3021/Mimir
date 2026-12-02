@@ -49,7 +49,18 @@ jobs:
             requirements-dev.txt
             constraints.txt
       - run: pip install -r requirements-dev.txt -c constraints.txt
+      - name: 安装 ripgrep（只在 Ubuntu 上装）
+        # grep / glob 有 rg 和内置 Python 实现两种后端：Ubuntu 上装 rg 测 rg 后端，Windows 上不装、
+        # 测内置实现。rg 专属的测试在找不到 rg 时会跳过，所以下面用 MIMIR_TEST_REQUIRE_RG 防止
+        # Ubuntu 上 rg 没装上、这些测试被静默跳过
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
+          rg --version
       - run: python -m pytest --cov --cov-report=term
+        env:
+          MIMIR_TEST_REQUIRE_RG: ${{ runner.os == 'Linux' && '1' || '' }}
 
   test-latest:
     # 不锁版本，安装各依赖的最新版。只在每周定时和手动触发时运行，用来提前发现上游的不兼容改动；

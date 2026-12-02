@@ -149,3 +149,35 @@ def test_read_options(cfg_dir, workspace):
     assert (s.tools.read_max_lines, s.tools.read_max_line_chars) == (100, 300)
     d = load(cfg_dir, BASE, workspace).tools
     assert (d.read_max_lines, d.read_max_line_chars) == (500, 2000)
+
+
+# ---------- tools.search.ripgrep ----------
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, "auto"),                 # 不写 search 段：走默认配置
+    ("auto", "auto"),
+    ("AUTO", "auto"),
+    ("off", "off"),                 # YAML 1.1 会把不加引号的 off 解析成 False
+    ("'off'", "off"),
+    ("no", "off"),
+    ("on", "auto"),
+    ("C:/tools/rg.exe", "C:/tools/rg.exe"),
+])
+def test_search_ripgrep_parsing(cfg_dir, workspace, raw, expected):
+    text = BASE if raw is None else BASE + f"tools:\n  search:\n    ripgrep: {raw}\n"
+    assert load(cfg_dir, text, workspace).tools.search_ripgrep == expected
+
+
+@pytest.mark.parametrize("key", ["disabled", "require_approval"])
+def test_search_files_in_config_warns(cfg_dir, workspace, caplog, key):
+    """search_files 已移除：写在 disabled / require_approval 里只打警告，不报错（需求文档第 4.7 节）。"""
+    with caplog.at_level("WARNING", logger="mimir.config"):
+        s = load(cfg_dir, BASE + f"tools:\n  {key}: [search_files]\n", workspace)
+    assert "search_files" in getattr(s.tools, key)
+    assert "glob" in caplog.text and "grep" in caplog.text
+
+
+def test_no_search_files_no_warning(cfg_dir, workspace, caplog):
+    with caplog.at_level("WARNING", logger="mimir.config"):
+        load(cfg_dir, BASE, workspace)
+    assert "search_files" not in caplog.text

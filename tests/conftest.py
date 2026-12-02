@@ -54,3 +54,17 @@ def make_graph():
         )
 
     return factory
+
+
+def pytest_sessionstart(session):
+    """CI 的 Ubuntu 任务设置 MIMIR_TEST_REQUIRE_RG=1：这时 PATH 里必须有 rg。
+
+    rg 专属的测试在找不到 rg 时会跳过；不加这道检查的话，CI 里 rg 没装上也只会让这些测试
+    静默跳过，rg 后端实际上没被测到却显示全绿。
+    """
+    import os
+    import shutil
+
+    if os.environ.get("MIMIR_TEST_REQUIRE_RG") == "1" and shutil.which("rg") is None:
+        pytest.exit("MIMIR_TEST_REQUIRE_RG=1，但 PATH 里找不到 rg：rg 后端的测试会被全部跳过。"
+                    "请先安装 ripgrep（CI 里检查“安装 ripgrep”这一步）", returncode=1)
