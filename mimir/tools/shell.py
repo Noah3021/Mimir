@@ -732,6 +732,33 @@ class BackgroundTasks:
                 logger.exception("结束后台任务 %s 失败", task_id)
 
 
+def format_background_output(
+    info: BackgroundTaskInfo, text: str, omitted: bool, limit: int,
+) -> ToolResult:
+    """格式化后台任务快照和增量输出，保留已有日志文件。"""
+    state = "运行中" if info.running else ("已结束" if info.stop_reason else "已退出")
+    heading = f"后台任务 {info.task_id}：{state}"
+    if not info.running:
+        heading += f" · 退出码：{info.returncode}"
+    if info.stop_reason:
+        heading += f" · {info.stop_reason}"
+    parts = [heading]
+    if omitted:
+        parts.append("（较早输出已超出最近 1 MB 缓冲，完整内容请查看日志）")
+    if info.error:
+        parts.append(f"错误：{info.error}")
+    parts.append(text or "（暂无新增输出）")
+    note = f"\n完整输出已保存到 {info.log_path.as_posix()}"
+    limit = max(0, int(limit))
+    if len(note) >= limit:
+        content = truncate_output(note, limit)
+    else:
+        budget = limit - len(note)
+        content = truncate_output("\n".join(parts), budget, keep="head_tail")[:budget] + note
+    failed = bool(info.error or (not info.running and info.returncode and not info.stop_reason))
+    return ToolResult(content, is_error=failed)
+
+
 @dataclass
 class ProcessResult:
     """run_process 的执行结果。stdout / stderr 保留原始 ANSI 序列，由上层决定是否剥离。"""
@@ -1008,6 +1035,7 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
     ctx.shell_spec = spec
     ctx.shell = session
     ctx.background = BackgroundTasks(cfg.shell_max_background)
+    background = ctx.background
     limit = cfg.max_output_chars
 
     @tool
@@ -1015,14 +1043,36 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
         command: Annotated[str, Field(description="要执行的命令")],
         timeout: Annotated[int, Field(description="超时时间（秒）")] = cfg.shell_timeout,
         description: Annotated[str, Field(description="一句话说明这条命令要做什么（显示给用户）")] = "",
+        run_in_background: Annotated[bool, Field(description="是否后台运行：立即返回任务 ID，用 shell_output 查看输出、kill_shell 结束；timeout 只用于前台")] = False,  # noqa: E501
     ) -> str:
-        """在工作目录中执行 shell 命令，返回退出码、耗时、标准输出和标准错误。不要执行交互式或长时间常驻的命令。"""
+        """执行非交互式 shell 命令。前台等待结束并返回退出码、耗时和输出；开发服务器等常驻命令请设置 run_in_background=true，任务在 Mimir 退出时结束。"""  # noqa: E501
         _ = description  # 供调用行和审批面板展示给用户，不影响命令执行
         pat = find_blocked_pattern(command, cfg.blocked_patterns)
         if pat is not None:
             return fail(f"命令包含被禁止的片段 “{pat}”，已拒绝执行。请换一种不包含该片段的写法，或请用户手动执行。")
-        timeout = max(1, min(int(timeout), 600))
         cwd, pre_notice = session.current_cwd()
+        call_id = current_tool_call_id.get() or f"call-{uuid.uuid4().hex[:8]}"
+        if run_in_background:
+            if ctx.cancel_event.is_set():
+                return fail("操作已被用户中断，未启动后台任务")
+            if cfg.shell_output_dir is None:
+                return fail("后台任务需要日志目录，请配置 tools.shell.output_dir")
+            try:
+                info = background.start(
+                    spec.build_argv(command, track_cwd=False), command=command, cwd=cwd,
+                    env=build_child_env(passthrough=cfg.shell_env_passthrough),
+                    session_id=ctx.session_id, call_id=call_id, output_dir=cfg.shell_output_dir,
+                    description=description,
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                return fail(str(exc))
+            text = (f"已在后台启动，任务 ID：{info.task_id}。用 shell_output 查看输出，用 kill_shell 结束。"
+                    f"\n完整输出已保存到 {info.log_path.as_posix()}")
+            if pre_notice:
+                text += f"\n提示：{pre_notice}"
+            return text
+
+        timeout = max(1, min(int(timeout), 600))
         track_cwd = spec.kind != "cmd"
         cwd_file: Path | None = None
         if track_cwd:
@@ -1030,7 +1080,6 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
             os.close(fd)
             cwd_file = Path(raw_path)
 
-        call_id = current_tool_call_id.get() or f"call-{uuid.uuid4().hex[:8]}"
         from ..graph import _stream_writer
         writer = _stream_writer()
 
@@ -1113,6 +1162,27 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
             parts.append(f"提示：{n}")
         return truncate_output("\n".join(parts), limit, keep="head_tail", spill_to=spill_path)
 
+    @tool
+    def shell_output(
+        task_id: Annotated[str, Field(description="后台任务 ID，例如 bg-1")],
+        filter: Annotated[str, Field(description="可选正则，只返回新增输出中匹配的行；无匹配也消耗本次新增输出")] = "",  # noqa: E501
+    ) -> str:
+        """读取后台任务上次读取之后的新增输出，以及运行状态和退出码。任务完成不主动通知，请按需调用。"""  # noqa: E501
+        try:
+            return format_background_output(*background.read(task_id, filter), limit)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return fail(str(exc))
+
+    @tool
+    def kill_shell(
+        task_id: Annotated[str, Field(description="要结束的后台任务 ID，例如 bg-1")],
+    ) -> str:
+        """结束本次 Mimir 运行期间启动的后台任务进程树，返回最终状态和最后输出；已结束的任务可重复查询。"""  # noqa: E501
+        try:
+            return format_background_output(*background.stop(task_id), limit)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return fail(str(exc))
+
     cd_rule = (
         "工作目录（cd）会在多次 run_shell 调用间保持，但不能离开工作区；"
         "不保持环境变量、函数和别名。文件与搜索工具的相对路径始终相对工作区根目录，不受此影响。"
@@ -1124,4 +1194,6 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
         f"{spec.syntax_hint()}{cd_rule}"
     )
     set_meta(run_shell, read_only=False, approval_default=True)
-    return [run_shell]
+    set_meta(shell_output, read_only=True)
+    set_meta(kill_shell, read_only=False)
+    return [run_shell, shell_output, kill_shell]
