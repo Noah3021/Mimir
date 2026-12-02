@@ -61,6 +61,7 @@ jobs:
       - run: python -m pytest --cov --cov-report=term
         env:
           MIMIR_TEST_REQUIRE_RG: ${{ runner.os == 'Linux' && '1' || '' }}
+          MIMIR_TEST_REQUIRE_GIT_BASH: ${{ runner.os == 'Windows' && '1' || '' }}
 
   test-latest:
     # 不锁版本，安装各依赖的最新版。只在每周定时和手动触发时运行，用来提前发现上游的不兼容改动；
