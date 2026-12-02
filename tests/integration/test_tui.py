@@ -450,9 +450,11 @@ def test_footer_shows_shell_cwd_and_resets_on_new_session(cli, model, workspace)
     seen = {}
 
     def check_after_cd(ui, pipe):
+        assert wait_for(lambda: "Shell: sub" in plain(ui._footer_fragments()))
         seen["after_cd"] = plain(ui._footer_fragments())
 
     def check_after_new(ui, pipe):
+        assert wait_for(lambda: "Shell:" not in plain(ui._footer_fragments()))
         seen["after_new"] = plain(ui._footer_fragments())
 
     text = drive(cli, send("进子目录", 1), check_after_cd, send("/new", 2), check_after_new)

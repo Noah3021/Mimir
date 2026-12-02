@@ -123,5 +123,49 @@ if ($pathUpdated) {
     Write-Host "Note: PATH was just updated. New terminal windows will pick it up automatically; this window can already use the mimir command." -ForegroundColor Yellow
 }
 
+# Check for Git for Windows (Git Bash), recommended for Mimir's shell tool.
+$gitBashFound = $false
+$gitCmd = Get-Command git -ErrorAction SilentlyContinue
+if ($gitCmd) {
+    try {
+        $execPath = (& $gitCmd.Source --exec-path 2>$null | Select-Object -First 1)
+        if ($execPath) {
+            $dir = Split-Path -Parent $execPath.Trim()
+            while ($dir) {
+                if (Test-Path (Join-Path $dir "bin\bash.exe")) {
+                    $gitBashFound = $true
+                    break
+                }
+                $parent = Split-Path -Parent $dir
+                if ($parent -eq $dir) { break }
+                $dir = $parent
+            }
+        }
+    } catch {
+        # Ignore errors probing git; fall through to standard install paths.
+    }
+}
+if (-not $gitBashFound) {
+    $gitCandidates = @(
+        "C:\Program Files\Git\bin\bash.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\Git\bin\bash.exe")
+    )
+    if (${env:ProgramFiles(x86)}) {
+        $gitCandidates += (Join-Path ${env:ProgramFiles(x86)} "Git\bin\bash.exe")
+    }
+    foreach ($cand in $gitCandidates) {
+        if ($cand -and (Test-Path $cand)) {
+            $gitBashFound = $true
+            break
+        }
+    }
+}
+if (-not $gitBashFound) {
+    Write-Host ""
+    Write-Host "Tip: Git for Windows (Git Bash) was not detected. Mimir's shell tool will fall back to PowerShell." -ForegroundColor Yellow
+    Write-Host "For the best experience, install Git for Windows:" -ForegroundColor Yellow
+    Write-Host "  winget install Git.Git"
+}
+
 Write-Host ""
 Write-Host "Run 'mimir' to get started -- first run will walk you through setup."
