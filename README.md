@@ -133,7 +133,7 @@ models:
   - `agent.context`：上下文窗口管理，见下文“上下文管理”。
   - `agent.project`：项目说明文件和 git 状态，见下文“项目说明（MIMIR.md）”。
 - `models`：任意多个模型，`provider` 可选 `openai`（含 Gemini 及其他 OpenAI 兼容接口）/ `deepseek` / `anthropic`；值可用 `${ENV}` / `${ENV:默认值}` 引用环境变量；`context_window` 可单独设置窗口大小；额外字段（如 `use_responses_api`、`extra_body`）原样传给对应的模型类。
-- `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、`search.ripgrep`（`glob` / `grep` 使用的 ripgrep：`auto` 默认，优先用程序自带的 rg，找不到再用 PATH 里的；也可填路径或 PATH 命令名；`off` 只用内置实现，找不到时会打警告并自动退回内置实现）、Shell 超时与黑名单。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
+- `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、`search.ripgrep`（`glob` / `grep` 使用的 ripgrep：`auto` 默认，优先用程序自带的 rg，找不到再用 PATH 里的；也可填路径或 PATH 命令名；`off` 只用内置实现，找不到时会打警告并自动退回内置实现）、`shell`（`executable` 默认 `auto`，Windows 优先 Git Bash、其次 PowerShell / cmd，`null` 同 `auto`，想用 cmd 请显式填 `cmd.exe`；`timeout` 超时；`env_passthrough` 允许透传给子进程的敏感变量名；`output_dir` 超长输出落盘目录；`blocked_patterns` 危险片段黑名单）。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
 - `memory`：SQLite 数据库路径；`transcripts` 明文对话记录的开关与目录。
 - `cli` / `logging`：流式输出、显示工具调用/推理过程、输入历史、日志文件。
 
@@ -174,7 +174,7 @@ API Key 依次从当前目录的 `.env`、`~/.mimir/.env` 读取，系统环境�
 | `write_file` | 新建、覆盖或追加（保留原文件的编码和换行风格） | ✓ |
 | `edit_file` | 精确替换一处文本 | ✓ |
 | `multi_edit` | 同一文件按顺序替换多处，任一处失败则整体不写 | ✓ |
-| `run_shell` | 执行命令 | ✓ |
+| `run_shell` | 执行命令（Windows 默认 Git Bash；跨调用保持 `cd`；支持实时输出、Esc 立即中断进程树、密钥环境变量过滤、超长输出首尾截断并落盘） | ✓ |
 
 文件工具只能访问工作目录内的路径。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
 
@@ -225,7 +225,7 @@ Mimir/
     ├── agent.py             # 运行时组装
     ├── cli.py               # 富文本 CLI（逐行输出）与命令入口
     ├── tui.py               # 输入框固定在底部的交互界面
-    └── tools/               # 工具（basic / filesystem / shell）；_common 结果类型与截断，context 运行时上下文，file_tracker 读取登记
+    └── tools/               # 工具（basic / filesystem / search / shell）；_common 结果类型与截断，context 运行时上下文，file_tracker 读取登记
 ```
 
 ## 扩展
