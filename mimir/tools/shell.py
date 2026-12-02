@@ -11,8 +11,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -22,7 +24,15 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import Field
 
 from ..config import ToolsConfig
-from ._common import fail, set_meta, truncate_output
+from ._common import (
+    ToolResult,
+    current_tool_call_id,
+    fail,
+    sanitize_filename_part,
+    set_meta,
+    strip_ansi,
+    truncate_output,
+)
 from .context import ToolContext
 
 logger = logging.getLogger(__name__)
@@ -637,50 +647,180 @@ def find_blocked_pattern(command: str, patterns: list[str]) -> str | None:
     return None
 
 
+# ====================== 落盘输出清理 ======================
+
+def cleanup_expired_tool_outputs(output_dir: Path | None, *, max_age_days: int = 7) -> int:
+    """清理 tool-output 目录下超过 max_age_days 天的落盘输出文件及随之变空的会话目录。返回删除的文件数。"""
+    if output_dir is None or not output_dir.is_dir():
+        return 0
+    cutoff = time.time() - max(0, max_age_days) * 86400
+    removed = 0
+    try:
+        entries = list(output_dir.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.is_file():
+                if entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+                    removed += 1
+            elif entry.is_dir():
+                for child in list(entry.rglob("*")):
+                    try:
+                        if child.is_file() and child.stat().st_mtime < cutoff:
+                            child.unlink()
+                            removed += 1
+                    except OSError:
+                        pass
+                # 自底向上移除空子目录（不动 output_dir 本身）
+                try:
+                    if not any(entry.iterdir()):
+                        entry.rmdir()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return removed
+
+
+def delete_session_tool_outputs(output_dir: Path | None, thread_id: str) -> None:
+    """删除指定会话对应的 tool-output 子目录（/delete 会话时调用）。"""
+    if output_dir is None or not thread_id:
+        return
+    try:
+        base = output_dir.resolve()
+        target = (base / sanitize_filename_part(thread_id)).resolve()
+        if target != base and target.is_relative_to(base) and target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTool]:
     if not cfg.shell_enabled:
         return []
+    if ctx is None:
+        ctx = ToolContext()
 
-    root = cfg.workspace
-    executable = None if cfg.shell_executable in (None, "", "auto") else cfg.shell_executable
+    spec, _ = detect_shell(cfg.shell_executable)
+    session = ShellSession(cfg.workspace)
+    ctx.shell_spec = spec
+    ctx.shell = session
     limit = cfg.max_output_chars
-    if executable:
-        shell_desc = executable
-    else:
-        shell_desc = "cmd.exe" if os.name == "nt" else os.environ.get("SHELL", "/bin/sh")
 
     @tool
     def run_shell(
         command: Annotated[str, Field(description="要执行的命令")],
         timeout: Annotated[int, Field(description="超时时间（秒）")] = cfg.shell_timeout,
+        description: Annotated[str, Field(description="一句话说明这条命令要做什么（显示给用户）")] = "",
     ) -> str:
-        """在工作目录中执行 shell 命令，返回退出码、标准输出和标准错误。不要执行交互式或长时间常驻的命令。"""
+        """在工作目录中执行 shell 命令，返回退出码、耗时、标准输出和标准错误。不要执行交互式或长时间常驻的命令。"""
+        _ = description  # 供调用行和审批面板展示给用户，不影响命令执行
         pat = find_blocked_pattern(command, cfg.blocked_patterns)
         if pat is not None:
             return fail(f"命令包含被禁止的片段 “{pat}”，已拒绝执行。请换一种不包含该片段的写法，或请用户手动执行。")
         timeout = max(1, min(int(timeout), 600))
+        cwd, pre_notice = session.current_cwd()
+        track_cwd = spec.kind != "cmd"
+        cwd_file: Path | None = None
+        if track_cwd:
+            fd, raw_path = tempfile.mkstemp(prefix="mimir-cwd-", suffix=".txt")
+            os.close(fd)
+            cwd_file = Path(raw_path)
+
+        call_id = current_tool_call_id.get() or f"call-{uuid.uuid4().hex[:8]}"
+        from ..graph import _stream_writer
+        writer = _stream_writer()
+
+        def on_output(chunk: str) -> None:
+            writer({"type": "tool_output", "id": call_id, "text": chunk})
+
+        post_notice: str | None = None
         try:
-            if executable:
-                proc = subprocess.run([executable, "-c", command], cwd=root, capture_output=True,
-                                      timeout=timeout, stdin=subprocess.DEVNULL)
-            else:
-                proc = subprocess.run(command, shell=True, cwd=root, capture_output=True,
-                                      timeout=timeout, stdin=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired:
-            return fail(f"命令执行超时（{timeout} 秒），已终止。"
-                        "如果命令本身就需要更久，请调大 timeout 参数（最大 600）。")
-        out, err = _decode(proc.stdout).strip(), _decode(proc.stderr).strip()
-        parts = [f"退出码：{proc.returncode}"]
+            env = build_child_env(passthrough=cfg.shell_env_passthrough, cwd_file=cwd_file)
+            argv = spec.build_argv(command, track_cwd=track_cwd)
+            res = run_process(
+                argv,
+                cwd=cwd,
+                env=env,
+                timeout=timeout,
+                cancel_event=ctx.cancel_event,
+                on_output=on_output,
+            )
+            if track_cwd and not res.timed_out and not res.cancelled and cwd_file is not None:
+                post_notice = session.update_from_file(cwd_file)
+        finally:
+            if cwd_file is not None:
+                try:
+                    cwd_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        out = strip_ansi(res.stdout.replace("\r\n", "\n")).strip()
+        err = strip_ansi(res.stderr.replace("\r\n", "\n")).strip()
+        notices = [n for n in (pre_notice, post_notice) if n]
+        cwd_suffix = "" if session.is_at_root else f" · 当前目录：{session.relative_cwd}"
+
+        spill_path: Path | None = None
+        if cfg.shell_output_dir is not None:
+            safe_session = sanitize_filename_part(ctx.session_id or "default")
+            safe_call = sanitize_filename_part(call_id)
+            spill_path = cfg.shell_output_dir / safe_session / f"{safe_call}.log"
+
+        if res.timed_out:
+            parts = [f"命令执行超时（{timeout} 秒），已结束整个进程树 · 耗时 {res.elapsed:.1f}s{cwd_suffix}"]
+            if out:
+                parts.append(f"[stdout]\n{out}")
+            if err:
+                parts.append(f"[stderr]\n{err}")
+            if res.truncated_capture:
+                parts.append("（注意：单流输出超过 10 MB 采集上限，超出部分已丢弃）")
+            for n in notices:
+                parts.append(f"提示：{n}")
+            parts.append("如果命令本身就需要更久，请调大 timeout 参数（最大 600）。")
+            return ToolResult(
+                truncate_output("\n".join(parts), limit, keep="head_tail", spill_to=spill_path),
+                is_error=True,
+            )
+
+        if res.cancelled:
+            parts = [f"命令已被用户中断，已结束整个进程树 · 耗时 {res.elapsed:.1f}s{cwd_suffix}"]
+            if out:
+                parts.append(f"[stdout]\n{out}")
+            if err:
+                parts.append(f"[stderr]\n{err}")
+            if res.truncated_capture:
+                parts.append("（注意：单流输出超过 10 MB 采集上限，超出部分已丢弃）")
+            for n in notices:
+                parts.append(f"提示：{n}")
+            return ToolResult(
+                truncate_output("\n".join(parts), limit, keep="head_tail", spill_to=spill_path),
+                is_error=True,
+            )
+
+        parts = [f"退出码：{res.returncode} · 耗时 {res.elapsed:.1f}s{cwd_suffix}"]
         if out:
             parts.append(f"[stdout]\n{out}")
         if err:
             parts.append(f"[stderr]\n{err}")
         if not out and not err:
             parts.append("（无输出）")
-        text = "\n".join(parts)
-        # 阶段 3 改成 keep="head_tail" + spill_to（测试失败的汇总通常在末尾）；本阶段只统一截断实现
-        return truncate_output(text, limit, keep="head")
+        if res.truncated_capture:
+            parts.append("（注意：单流输出超过 10 MB 采集上限，超出部分已丢弃）")
+        for n in notices:
+            parts.append(f"提示：{n}")
+        return truncate_output("\n".join(parts), limit, keep="head_tail", spill_to=spill_path)
 
-    run_shell.description += f"\n当前系统：{platform.system()}，使用的 shell：{shell_desc}，请使用该 shell 的语法。"
+    cd_rule = (
+        "工作目录（cd）会在多次 run_shell 调用间保持，但不能离开工作区；"
+        "不保持环境变量、函数和别名。文件与搜索工具的相对路径始终相对工作区根目录，不受此影响。"
+        if spec.kind != "cmd"
+        else "不保持工作目录，也不保持环境变量、函数和别名。"
+    )
+    run_shell.description += (
+        f"\n当前系统：{platform.system()}，使用的 shell：{spec.display_name}（{spec.executable}）。"
+        f"{spec.syntax_hint()}{cd_rule}"
+    )
     set_meta(run_shell, read_only=False, approval_default=True)
     return [run_shell]

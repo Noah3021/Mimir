@@ -1106,7 +1106,7 @@ def build_search_tools(
     @tool
     def grep(
         pattern: Annotated[str, Field(description="正则表达式；字面量的 { } ( ) [ ] . * + ? | ^ $ \\ 要用反斜杠转义")],
-        path: Annotated[str, Field(description="搜索的文件或目录（相对工作目录），默认为工作目录本身")] = ".",
+        path: Annotated[str, Field(description="搜索的文件或目录（始终相对工作区根目录，不受 run_shell 的 cd 影响），默认为根目录")] = ".",  # noqa: E501
         glob: Annotated[str, Field(description="文件名过滤，如 *.py、*.{ts,tsx}；不含 / 时匹配任意层的文件名，含 / 时匹配相对工作目录的路径")] = "",  # noqa: E501
         type: Annotated[str, Field(description=f"文件类型（映射成扩展名），可选：{_TYPE_NAMES}")] = "",
         output_mode: Annotated[OutputMode, Field(description="files_with_matches：只列出命中的文件（按修改时间从新到旧）；content：列出命中行；count：每个文件的命中行数")] = "files_with_matches",  # noqa: E501
@@ -1195,7 +1195,7 @@ def _build_glob_tool(cfg: ToolsConfig, ctx: ToolContext | None, extra_read_dirs:
     @tool
     def glob(
         pattern: Annotated[str, Field(description="glob 模式，相对 path 匹配，如 **/*.py、mimir/**/test_*.py、*.{yaml,yml}；*.py 只匹配 path 这一层，递归请用 **/*.py")],  # noqa: E501
-        path: Annotated[str, Field(description="在哪个目录下查找（相对工作目录），默认为工作目录本身")] = ".",
+        path: Annotated[str, Field(description="在哪个目录下查找（始终相对工作区根目录，不受 run_shell 的 cd 影响），默认为根目录")] = ".",  # noqa: E501
         max_results: Annotated[int, Field(description="最多返回多少个结果")] = DEFAULT_MAX_RESULTS,
     ) -> str:
         """按文件名模式查找文件，结果按修改时间从新到旧排列，每行一个相对路径。遵守 .gitignore，跳过 .git/。按内容搜索请用 grep。"""  # noqa: E501

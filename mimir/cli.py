@@ -636,6 +636,11 @@ class AgentCLI:
             self.rt.transcript.delete(s.thread_id)
         except OSError:
             logger.exception("删除对话记录文件失败")
+        try:
+            from .tools.shell import delete_session_tool_outputs
+            delete_session_tool_outputs(self.settings.tools.shell_output_dir, s.thread_id)
+        except Exception:
+            logger.exception("删除工具输出目录失败")
         self.listing = [x for x in self.listing if x.thread_id != s.thread_id]
         self.console.print("[green]已删除[/]")
         if s.thread_id == self.rt.thread_id:

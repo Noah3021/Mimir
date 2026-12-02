@@ -14,6 +14,7 @@ from .project_context import ProjectContext, collect_project_context, latest_upd
 from .prompts import render_system_prompt
 from .tools import build_tools
 from .tools.context import ToolContext
+from .tools.shell import cleanup_expired_tool_outputs
 from .transcript import TranscriptWriter, now_iso
 from .usage import Usage, UsageStore, summarize
 
@@ -31,6 +32,10 @@ class AgentRuntime:
     ):
         self.settings = settings
         self.tool_ctx = ToolContext()
+        try:
+            cleanup_expired_tool_outputs(settings.tools.shell_output_dir)
+        except Exception:
+            logger.exception("清理过期工具输出文件失败")
         self.tools = build_tools(settings.tools, self.tool_ctx)
         self.approval = ApprovalPolicy(settings.tools.require_approval, enabled=approval_enabled)
         self.store = SessionStore(settings.memory.db_path)
