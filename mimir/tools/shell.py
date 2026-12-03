@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+import ctypes
 import fnmatch
 import locale
 import logging
@@ -19,6 +20,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from ctypes import wintypes
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, BinaryIO, Literal, TextIO
 
@@ -491,17 +493,173 @@ def _read_process_output(stream: BinaryIO, receive: Callable[[bytes, str], None]
 
 def _spawn_process(
     argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], merge_stderr: bool = False,
+    suspended: bool = False,
 ) -> subprocess.Popen[bytes]:
     """按统一进程组规则启动命令，后台任务可合并标准输出和标准错误。"""
     popen_kw: dict = {}
     if os.name == "nt":
-        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP
+        if suspended:
+            flags |= 0x00000004  # CREATE_SUSPENDED
+        popen_kw["creationflags"] = flags
     else:
         popen_kw["start_new_session"] = True
     return subprocess.Popen(
         list(argv), cwd=str(cwd), env=dict(env), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE, **popen_kw,
     )
+
+
+def _windows_job_api():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _create_windows_job() -> int:
+    """创建关闭时终止所有后代进程的 Windows Job Object。"""
+    class BasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
+
+    class ExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimitInformation),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = _windows_job_api()
+    handle = kernel32.CreateJobObjectW(None, None)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = ExtendedLimitInformation()
+    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        error = ctypes.get_last_error()
+        kernel32.CloseHandle(handle)
+        raise ctypes.WinError(error)
+    return int(handle)
+
+
+def _resume_suspended_process(pid: int) -> None:
+    """恢复刚创建且已加入 Job Object 的进程主线程。"""
+    class ThreadEntry32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", ctypes.c_long),
+            ("tpDeltaPri", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Thread32First.argtypes = (wintypes.HANDLE, ctypes.POINTER(ThreadEntry32))
+    kernel32.Thread32First.restype = wintypes.BOOL
+    kernel32.Thread32Next.argtypes = (wintypes.HANDLE, ctypes.POINTER(ThreadEntry32))
+    kernel32.Thread32Next.restype = wintypes.BOOL
+    kernel32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(entry)
+        found = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while found:
+            if entry.th32OwnerProcessID == pid:
+                thread = kernel32.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                if not thread:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    if kernel32.ResumeThread(thread) == 0xFFFFFFFF:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    return
+                finally:
+                    kernel32.CloseHandle(thread)
+            entry.dwSize = ctypes.sizeof(entry)
+            found = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+        raise OSError(f"找不到后台进程 {pid} 的主线程")
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+
+def _spawn_background_process(
+    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str],
+) -> tuple[subprocess.Popen[bytes], int | None]:
+    if os.name != "nt":
+        return _spawn_process(argv, cwd=cwd, env=env, merge_stderr=True), None
+
+    job = _create_windows_job()
+    proc = None
+    try:
+        proc = _spawn_process(argv, cwd=cwd, env=env, merge_stderr=True, suspended=True)
+        kernel32 = _windows_job_api()
+        if not kernel32.AssignProcessToJobObject(job, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        _resume_suspended_process(proc.pid)
+        return proc, job
+    except BaseException:
+        kernel32 = _windows_job_api()
+        kernel32.TerminateJobObject(job, 1)
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            if proc.stdout is not None:
+                proc.stdout.close()
+        kernel32.CloseHandle(job)
+        raise
+
+
+def _terminate_windows_job(handle: int) -> None:
+    kernel32 = _windows_job_api()
+    if not kernel32.TerminateJobObject(handle, 1):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _close_windows_job(handle: int) -> None:
+    _windows_job_api().CloseHandle(handle)
 
 
 @dataclass(frozen=True)
@@ -535,6 +693,7 @@ class _BackgroundTask:
     log_path: Path
     process: subprocess.Popen[bytes]
     log: TextIO
+    job_handle: int | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     chunks: deque[bytes] = field(default_factory=deque)
     buffer_size: int = 0
@@ -563,7 +722,7 @@ class BackgroundTasks:
         session_id: str, call_id: str, output_dir: Path, description: str = "",
     ) -> BackgroundTaskInfo:
         """创建进程并登记任务，立即返回快照。"""
-        proc = log = task = None
+        proc = log = task = job_handle = None
         try:
             with self._lock:
                 if self._closed:
@@ -579,11 +738,11 @@ class BackgroundTasks:
                     mode="w", encoding="utf-8", newline="", delete=False, dir=directory,
                     prefix=f"{sanitize_filename_part(call_id)}-{task_id}-", suffix=".log",
                 )
-                proc = _spawn_process(argv, cwd=cwd, env=env, merge_stderr=True)
+                proc, job_handle = _spawn_background_process(argv, cwd=cwd, env=env)
                 task = _BackgroundTask(
                     task_id=task_id, command=command, description=description, cwd=cwd,
                     session_id=session_id, call_id=call_id, started_at=time.time(),
-                    log_path=Path(log.name), process=proc, log=log,
+                    log_path=Path(log.name), process=proc, log=log, job_handle=job_handle,
                 )
                 task.thread = threading.Thread(target=self._collect, args=(task,), daemon=True, name=f"mimir-{task_id}")
                 self._tasks[task_id] = task
@@ -591,9 +750,20 @@ class BackgroundTasks:
                 task.thread.start()
         except BaseException:
             if proc is not None:
-                kill_process_tree(proc)
+                if job_handle is not None:
+                    _terminate_windows_job(job_handle)
+                else:
+                    kill_process_tree(proc)
+                if proc.poll() is None:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
                 if proc.stdout is not None:
                     proc.stdout.close()
+            if job_handle is not None:
+                _close_windows_job(job_handle)
             if log is not None:
                 log.close()
                 Path(log.name).unlink(missing_ok=True)
@@ -650,6 +820,9 @@ class BackgroundTasks:
                 with task.lock:
                     task.error = task.error or f"关闭后台输出失败：{exc}"
             with self._lock, task.lock:
+                if task.job_handle is not None:
+                    _close_windows_job(task.job_handle)
+                    task.job_handle = None
                 task.returncode = task.process.returncode
                 self._active.discard(task.task_id)
                 task.finished.set()
@@ -715,13 +888,18 @@ class BackgroundTasks:
     def stop(self, task_id: str, *, reason: str = "用户结束") -> tuple[BackgroundTaskInfo, str, bool]:
         """结束任务进程树，等待输出采集完成并读取最后输出。"""
         task = self._get(task_id)
+        job_terminated = False
         with task.lock:
             running = not task.finished.is_set()
             first_stop = running and not task.stop_reason
             if first_stop:
                 task.stop_reason = reason
+                if task.job_handle is not None:
+                    _terminate_windows_job(task.job_handle)
+                    job_terminated = True
         if first_stop:
-            kill_process_tree(task.process)
+            if not job_terminated:
+                kill_process_tree(task.process)
         if running:
             task.thread.join(timeout=5)
             if not task.finished.is_set():
