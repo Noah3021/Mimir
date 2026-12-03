@@ -50,7 +50,7 @@ def rt(tmp_path, workspace, model, monkeypatch):
     runtime.close()
 
 
-def run(rt, text="你好", *, ask=None, streaming=False, setup=None):
+def run(rt, text="你好", *, ask=None, ask_question=None, allow_questions=False, streaming=False, setup=None):
     events: list = []
     asked: list[dict] = []
 
@@ -58,7 +58,10 @@ def run(rt, text="你好", *, ask=None, streaming=False, setup=None):
         asked.append(value)
         return {"approved": True}, False
 
-    runner = turn.TurnRunner(rt, events.append, ask or default_ask, streaming=streaming)
+    runner = turn.TurnRunner(
+        rt, events.append, ask or default_ask, ask_question=ask_question,
+        allow_questions=allow_questions, streaming=streaming,
+    )
     if setup:
         setup(runner)
     end = runner.run(text)
@@ -123,6 +126,76 @@ def test_cancel_during_approval_skips_tool(rt, model, workspace):
     assert end.interrupted
     assert not (workspace / "a.txt").exists()
     assert "write_file" not in rt.approval.session_allowed
+
+
+def test_question_callback_returns_structured_answer(rt, model):
+    model.script = [tool_call("ask_user", {
+        "question": "选择方案",
+        "options": [{"label": "A", "description": "第一项"}, {"label": "B", "description": "第二项"}],
+    }, "question-1"), "已按选择继续"]
+    asked = []
+
+    def ask_question(value):
+        asked.append(value)
+        return {"selected": ["B"], "text": ""}
+
+    end, events, _ = run(rt, ask_question=ask_question, allow_questions=True)
+    result = next(m for m in rt.messages() if isinstance(m, ToolMessage))
+    assert asked[0]["type"] == "question" and asked[0]["id"] == "question-1"
+    assert result.content == '{"selected": ["B"], "text": ""}' and result.status == "success"
+    assert not end.interrupted and end.error is None
+    assert texts(events) == "已按选择继续"
+
+
+def test_question_escape_preserves_answer_and_cancels_rest_of_batch(rt, model, workspace):
+    model.script = [tool_calls(
+        ("ask_user", {
+            "question": "第一问",
+            "options": [{"label": "A", "description": "甲"}, {"label": "B", "description": "乙"}],
+        }, "question-1"),
+        ("ask_user", {
+            "question": "第二问",
+            "options": [{"label": "C", "description": "丙"}, {"label": "D", "description": "丁"}],
+        }, "question-2"),
+        ("write_file", {"path": "never.txt", "content": "no"}, "write-1"),
+    ), "继续"]
+    asked = []
+
+    def ask_question(value):
+        asked.append(value["id"])
+        return {"selected": ["B"], "text": ""} if value["id"] == "question-1" else None
+
+    end, _, _ = run(rt, ask_question=ask_question, allow_questions=True)
+    results = {m.tool_call_id: m for m in rt.messages() if isinstance(m, ToolMessage)}
+    assert asked == ["question-1", "question-2"]
+    assert results["question-1"].content == '{"selected": ["B"], "text": ""}'
+    assert results["question-1"].status == "success"
+    assert results["question-2"].content == '{"selected": [], "text": "用户未回答"}'
+    assert results["question-2"].status == "error"
+    assert results["write-1"].status == "error" and "未执行" in results["write-1"].content
+    assert not (workspace / "never.txt").exists()
+    assert end.interrupted and end.error is None
+    assert rt.state().next == () and rt.repair_dangling_tool_calls() == 0
+
+    model.script = ["继续执行"]
+    end2, _, _ = run(rt, "继续任务")
+    assert not end2.interrupted and end2.error is None
+    assert len(model.calls) == 2
+
+
+def test_noninteractive_question_returns_assumption_prompt_without_waiting(rt, model):
+    model.script = [tool_call("ask_user", {
+        "question": "选择方案",
+        "options": [{"label": "A", "description": "第一项"}, {"label": "B", "description": "第二项"}],
+    }, "question-1"), "我会说明假设"]
+    callback_calls = []
+    end, events, _ = run(
+        rt, ask_question=lambda value: callback_calls.append(value), allow_questions=False,
+    )
+    result = next(m for m in rt.messages() if isinstance(m, ToolMessage))
+    assert result.content == "当前无法询问用户，请根据已有信息自行做出合理选择，并在回答中说明你的假设"
+    assert result.status == "success" and callback_calls == []
+    assert not end.interrupted and end.error is None and texts(events) == "我会说明假设"
 
 
 def test_keyboard_interrupt_counts_as_interrupted(rt, model):

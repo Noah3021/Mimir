@@ -4,11 +4,12 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
+from pydantic import ValidationError
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from mimir.tools import build_tools
 from mimir.tools._common import ToolResult
-from mimir.tools.collaboration import build_collaboration_tools
+from mimir.tools.collaboration import AskUserArgs, build_collaboration_tools, question_answer
 
 
 @pytest.fixture
@@ -75,6 +76,41 @@ def test_todo_invalid_arguments_return_error(todo_write, arguments, expected):
 def test_todo_registration_and_disabled(tools_config):
     cfg = dataclasses.replace(tools_config, shell_enabled=False)
     names = {t.name for t in build_tools(cfg)}
-    assert "todo_write" in names
-    disabled = {t.name for t in build_tools(dataclasses.replace(cfg, disabled=["todo_write"]))}
-    assert disabled == names - {"todo_write"}
+    assert {"todo_write", "ask_user"} <= names
+    disabled = {t.name for t in build_tools(dataclasses.replace(cfg, disabled=["todo_write", "ask_user"]))}
+    assert disabled == names - {"todo_write", "ask_user"}
+
+
+def test_ask_user_schema_and_answer_order():
+    ask_user = next(t for t in build_collaboration_tools() if t.name == "ask_user")
+    schema = convert_to_openai_tool(ask_user)["function"]["parameters"]
+    assert schema["required"] == ["question", "options"]
+    assert schema["properties"]["options"]["minItems"] == 2
+    assert schema["properties"]["options"]["maxItems"] == 4
+    assert schema["properties"]["multi_select"]["default"] is False
+    assert ask_user.metadata["read_only"] is True
+
+    args = AskUserArgs.model_validate({
+        "question": "选择方案",
+        "options": [
+            {"label": "A", "description": "第一项"},
+            {"label": "B", "description": "第二项"},
+            {"label": "C", "description": "第三项"},
+        ],
+        "multi_select": True,
+    })
+    assert question_answer(args, {"selected": ["C", "A"], "text": "补充"}) == {
+        "selected": ["A", "C"], "text": "补充",
+    }
+
+
+@pytest.mark.parametrize("payload", [
+    {"question": " ", "options": [{"label": "A", "description": "a"},
+                                      {"label": "B", "description": "b"}]},
+    {"question": "选择", "options": [{"label": "A", "description": "a"}]},
+    {"question": "选择", "options": [{"label": "A", "description": "a"},
+                                      {"label": "A", "description": "b"}]},
+])
+def test_ask_user_rejects_invalid_question(payload):
+    with pytest.raises(ValidationError):
+        AskUserArgs.model_validate(payload)

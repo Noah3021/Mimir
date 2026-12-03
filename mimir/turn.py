@@ -110,6 +110,7 @@ Event = (
 Emit = Callable[[Event], None]
 # 危险操作确认：收到 interrupt 的值（tool / args / id），返回 (决定, 是否本次运行始终允许该工具)
 Approver = Callable[[dict], tuple[Any, bool]]
+Questioner = Callable[[dict], dict | None]
 
 
 class TurnCancelled(Exception):
@@ -118,10 +119,21 @@ class TurnCancelled(Exception):
 
 # ====================== 执行 ======================
 class TurnRunner:
-    def __init__(self, runtime: Any, emit: Emit, ask: Approver, *, streaming: bool = True):
+    def __init__(
+        self,
+        runtime: Any,
+        emit: Emit,
+        ask: Approver,
+        *,
+        ask_question: Questioner | None = None,
+        allow_questions: bool = False,
+        streaming: bool = True,
+    ):
         self.rt = runtime
         self.emit = emit
         self.ask = ask
+        self.ask_question = ask_question
+        self.allow_questions = allow_questions and ask_question is not None
         self.streaming = streaming
         self._cancel = threading.Event()
 
@@ -145,6 +157,7 @@ class TurnRunner:
         if ctx is not None and not self._cancel.is_set():
             ctx.cancel_event.clear()
         config = rt.run_config()
+        config["configurable"]["allow_user_questions"] = self.allow_questions
         started = time.perf_counter()
         rt.begin_turn()
         try:
@@ -154,6 +167,8 @@ class TurnRunner:
 
         payload: Any = None
         always_allow: set[str] = set()
+        question_answers: dict[str, dict] = {}
+        pending_question_id: str | None = None
         interrupted, error = False, None
         try:
             while True:
@@ -166,19 +181,54 @@ class TurnRunner:
                 if not interrupts:
                     break
                 value = interrupts[0].value or {}
-                decision, always = self.ask(value)
-                self._check_cancel()  # 确认期间被中断：不再继续执行
-                if always:
-                    always_allow.add(value.get("tool", ""))
-                payload = Command(resume=decision)
+                if value.get("type") == "question":
+                    pending_question_id = str(value.get("id") or "")
+                    answer = self.ask_question(value) if self.allow_questions else None
+                    if answer is None:
+                        self.cancel()
+                        raise TurnCancelled
+                    from .tools.collaboration import AskUserArgs, question_answer
+
+                    args = AskUserArgs.model_validate({
+                        "question": value.get("question"),
+                        "options": value.get("options"),
+                        "multi_select": value.get("multi_select", False),
+                    })
+                    answer = question_answer(args, answer)
+                    question_answers[pending_question_id] = answer
+                    pending_question_id = None
+                    self._check_cancel()
+                    payload = Command(resume=answer)
+                else:
+                    decision, always = self.ask(value)
+                    self._check_cancel()  # 确认期间被中断：不再继续执行
+                    if always:
+                        always_allow.add(value.get("tool", ""))
+                    payload = Command(resume=decision)
         except (KeyboardInterrupt, TurnCancelled):
             self.cancel()
             interrupted = True
+            if question_answers or pending_question_id:
+                try:
+                    rt.repair_dangling_tool_calls(
+                        answered_questions=question_answers,
+                        unanswered_question_id=pending_question_id,
+                    )
+                except Exception:
+                    logger.exception("修复已回答问题的工具调用失败")
         except Exception as e:
             from langgraph.errors import GraphRecursionError
             if not isinstance(e, GraphRecursionError):
                 logger.exception("对话出错")
             error = e
+            if pending_question_id:
+                try:
+                    rt.repair_dangling_tool_calls(
+                        answered_questions=question_answers,
+                        unanswered_question_id=pending_question_id,
+                    )
+                except Exception:
+                    logger.exception("修复未回答问题的工具调用失败")
         finally:
             for name in always_allow:  # 一轮结束后再更新策略，避免中断恢复时重放不一致
                 rt.approval.allow(name)

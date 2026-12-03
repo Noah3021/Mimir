@@ -209,15 +209,37 @@ class AgentRuntime:
             ints = [i for t in st.tasks for i in getattr(t, "interrupts", ())]
         return list(ints)
 
-    def repair_dangling_tool_calls(self) -> int:
-        """上一轮被中断时，可能留下没有结果的工具调用，补上“已取消”的结果，否则接口会报错。"""
+    def repair_dangling_tool_calls(
+        self,
+        *,
+        answered_questions: dict[str, dict] | None = None,
+        unanswered_question_id: str | None = None,
+    ) -> int:
+        """补齐中断轮次里未完成的工具调用，保留已经收到的问题回答。"""
         msgs = self.messages()
         if not msgs or not isinstance(msgs[-1], AIMessage) or not msgs[-1].tool_calls:
             return 0
-        tool_msgs = [
-            ToolMessage("操作已被用户中断，未执行。", tool_call_id=tc["id"], name=tc["name"], status="error")
-            for tc in msgs[-1].tool_calls
-        ]
+        from .tools.collaboration import AskUserArgs, question_answer, question_answer_json
+
+        answered_questions = answered_questions or {}
+        tool_msgs = []
+        for tc in msgs[-1].tool_calls:
+            call_id, name = tc["id"], tc["name"]
+            if name == "ask_user" and call_id in answered_questions:
+                args = AskUserArgs.model_validate(tc["args"])
+                answer = question_answer(args, answered_questions[call_id])
+                tool_msgs.append(ToolMessage(
+                    question_answer_json(answer), tool_call_id=call_id, name=name,
+                ))
+            elif name == "ask_user" and call_id == unanswered_question_id:
+                tool_msgs.append(ToolMessage(
+                    question_answer_json({"selected": [], "text": "用户未回答"}),
+                    tool_call_id=call_id, name=name, status="error",
+                ))
+            else:
+                tool_msgs.append(ToolMessage(
+                    "操作已被用户中断，未执行。", tool_call_id=call_id, name=name, status="error",
+                ))
         self.graph.update_state(self.run_config(), {"messages": tool_msgs}, as_node="tools")
         return len(tool_msgs)
 

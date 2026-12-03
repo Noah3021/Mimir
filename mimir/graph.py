@@ -29,6 +29,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
+from pydantic import ValidationError
 
 try:
     from langgraph.config import get_stream_writer
@@ -249,6 +250,7 @@ def build_agent_graph(
     on_usage: Callable[[AIMessage], None] | None = None,
     cancel_event: threading.Event | None = None,
     todo_nudge_calls: int = 10,
+    questions_enabled: bool = True,
 ):
     tools_by_name = {t.name: t for t in tools}
     model = llm.bind_tools(list(tools)) if tools else llm
@@ -399,13 +401,66 @@ def build_agent_graph(
         response.response_metadata["agent_profile"] = profile
         return {"messages": [response]}
 
-    def tools_node(state: AgentState):
+    def tools_node(state: AgentState, config: RunnableConfig):
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
 
-        # 阶段 1：逐个审批（只有 interrupt，没有副作用，可安全重放）
+        # 阶段 1：先校验，再按调用顺序处理审批和提问；不执行任何副作用。
         decisions: dict[str, tuple[bool, str]] = {}
+        prepared_results: dict[str, ToolMessage] = {}
+        configurable = (config or {}).get("configurable", {})
+        allow_questions = configurable.get("allow_user_questions", questions_enabled)
         for tc in calls:
+            name, call_id = tc["name"], tc["id"]
+            tool = tools_by_name.get(name)
+            if tool is None:
+                prepared_results[call_id] = ToolMessage(
+                    f"错误：不存在工具 {name}", tool_call_id=call_id, name=name, status="error",
+                )
+                continue
+            from .tools.collaboration import AskUserArgs
+
+            try:
+                if name == "ask_user":
+                    question_args = AskUserArgs.model_validate(tc.get("args") or {})
+                else:
+                    tool.get_input_schema().model_validate(tc.get("args") or {})
+            except ValidationError as exc:
+                error = exc.errors()[0]
+                location = ".".join(str(part) for part in error["loc"])
+                prepared_results[call_id] = ToolMessage(
+                    f"错误：参数不合法（{location}）：{error['msg']}",
+                    tool_call_id=call_id, name=name, status="error",
+                )
+                continue
+
+            if name == "ask_user":
+                from .tools.collaboration import question_answer, question_answer_json
+
+                if not allow_questions:
+                    prepared_results[call_id] = ToolMessage(
+                        "当前无法询问用户，请根据已有信息自行做出合理选择，并在回答中说明你的假设",
+                        tool_call_id=call_id, name=name,
+                    )
+                    continue
+                answer = interrupt({
+                    "type": "question", "question": question_args.question,
+                    "options": [option.model_dump() for option in question_args.options],
+                    "multi_select": question_args.multi_select, "id": call_id,
+                })
+                try:
+                    normalized = question_answer(question_args, answer)
+                except ValueError as exc:
+                    prepared_results[call_id] = ToolMessage(
+                        f"错误：问题回答格式不合法：{exc}",
+                        tool_call_id=call_id, name=name, status="error",
+                    )
+                else:
+                    prepared_results[call_id] = ToolMessage(
+                        question_answer_json(normalized), tool_call_id=call_id, name=name,
+                    )
+                continue
+
             if approval.needs(tc["name"]):
                 decision = interrupt({"type": "approval", "tool": tc["name"], "args": tc["args"], "id": tc["id"]})
                 decisions[tc["id"]] = _normalize_decision(decision)
@@ -417,6 +472,9 @@ def build_agent_graph(
         todo_nudge_sent = state.get("todo_nudge_sent", False)
 
         def execute(call: dict) -> tuple[ToolMessage, dict | None]:
+            prepared = prepared_results.get(call["id"])
+            if prepared is not None:
+                return prepared, None
             if cancel_event.is_set():
                 return _cancelled_tool_result(call)
             return _execute_tool_call(

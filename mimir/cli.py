@@ -255,7 +255,14 @@ class StreamPrinter:
 
 # ====================== CLI 主体 ======================
 class AgentCLI:
-    def __init__(self, runtime: AgentRuntime, console: Console):
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        console: Console,
+        *,
+        ask_question=None,
+        allow_questions: bool = False,
+    ):
         self.rt = runtime
         self.console = console
         self.settings: Settings = runtime.settings
@@ -264,6 +271,8 @@ class AgentCLI:
         self._status = ""  # 输入框下方的状态栏，每次等待输入前刷新
         self._runner: TurnRunner | None = None  # 正在执行的一轮对话
         self.approver = self._ask_approval  # 危险操作确认；新界面运行时换成底部的选择框
+        self.questioner = ask_question
+        self.allow_questions = allow_questions
         self.session = self._make_prompt_session()
 
     # ---------- 输入 ----------
@@ -452,7 +461,11 @@ class AgentCLI:
     def run_turn(self, user_input: str) -> None:
         """执行一轮对话。执行逻辑在 TurnRunner 里，这里只负责显示它发出的事件。"""
         self.console.print()
-        self._runner = TurnRunner(self.rt, self.on_event, self.approver, streaming=self.settings.cli.stream)
+        self._runner = TurnRunner(
+            self.rt, self.on_event, self.approver,
+            ask_question=self.questioner, allow_questions=self.allow_questions,
+            streaming=self.settings.cli.stream,
+        )
         try:
             self._runner.run(user_input)
         finally:
@@ -1071,7 +1084,7 @@ def main(argv: list[str] | None = None) -> int:
         console.print(f"[red]配置错误：[/]{escape(str(e))}")
         return 1
 
-    cli = AgentCLI(runtime, console)
+    cli = AgentCLI(runtime, console, allow_questions=not args.prompt and sys.stdin.isatty())
     try:
         if args.resume or args.cont:
             sessions = runtime.store.find(args.resume) if args.resume else runtime.store.list(1)
