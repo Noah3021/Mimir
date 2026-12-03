@@ -122,6 +122,7 @@ class FooterState(NamedTuple):
     context: tuple[int, int] | None
     session: Usage | None
     shell_cwd: str | None = None
+    background_count: int = 0
 
 
 TOOL_OUTPUT_MAX_LINES = 5
@@ -359,9 +360,13 @@ class FixedInputUI:
             return 80, 24
 
     async def _tick(self) -> None:
-        """回答期间定时重画，让等待动画转起来。"""
+        """定时刷新动画、提示和后台任务数量。"""
         while True:
             await asyncio.sleep(0.12)
+            count = self._current_background_count()
+            if count != self.footer_state.background_count:
+                self.footer_state = self.footer_state._replace(background_count=count)
+                self.app.invalidate()
             if self.hint and time.monotonic() >= self.hint_until:
                 self.hint = ""
                 self.app.invalidate()
@@ -480,8 +485,11 @@ class FixedInputUI:
         return shell.relative_cwd
 
     def _sync_shell_cwd(self) -> None:
-        enabled, usage, session, _ = (*self.footer_state, None)[:4]
-        self.footer_state = FooterState(enabled, usage, session, self._current_shell_cwd())
+        self.footer_state = self.footer_state._replace(shell_cwd=self._current_shell_cwd())
+
+    def _current_background_count(self) -> int:
+        background = getattr(getattr(self.cli.rt, "tool_ctx", None), "background", None)
+        return background.running_count() if background is not None else 0
 
     def end_stream(self) -> None:
         self.clear_tool_output()
@@ -575,14 +583,16 @@ class FixedInputUI:
         return out
 
     def _footer_fragments(self) -> StyleAndTextTuples:
-        """底部一行，从左到右：审批状态 │ 上下文进度条 │ 缓存命中（│ Shell: 子目录）（│ 临时提示）。"""
-        enabled, usage, session, shell_cwd = (*self.footer_state, None)[:4]
+        """底部一行：审批 │ 上下文 │ 缓存（│ Shell: 子目录）（│ 后台任务 N）（│ 临时提示）。"""
+        enabled, usage, session, shell_cwd, background_count = self.footer_state
         sep = ("class:rule", "  │  ")
         out: StyleAndTextTuples = [("class:approval", "  审批：开启")] if enabled \
             else [("class:approval-off", "  审批：关闭")]
         out += [sep, *context_bar(usage), sep, *cache_text(session)]
         if shell_cwd:
             out += [sep, ("class:dim", f"Shell: {shell_cwd}")]
+        if background_count:
+            out += [sep, ("class:dim", f"后台任务 {background_count}")]
         if self.hint:
             out += [sep, ("class:ctx-mid", self.hint)]
         return out
@@ -668,8 +678,7 @@ class FixedInputUI:
             return
         enable = not self.cli.rt.approval.enabled
         self.cli.set_approval(enable)
-        _, usage, session, shell_cwd = (*self.footer_state, None)[:4]
-        self.footer_state = FooterState(enable, usage, session, shell_cwd)
+        self.footer_state = self.footer_state._replace(approval_enabled=enable)
         self._set_hint("已开启危险操作确认" if enable else "已关闭危险操作确认，写文件和执行命令将不再询问")
 
     def _set_hint(self, text: str, seconds: float = 3.0) -> None:
@@ -842,4 +851,7 @@ class FixedInputUI:
         except Exception:
             logger.exception("计算上下文占用失败")
             usage = session = None
-        return FooterState(self.cli.rt.approval.enabled, usage, session, self._current_shell_cwd())
+        return FooterState(
+            self.cli.rt.approval.enabled, usage, session,
+            self._current_shell_cwd(), self._current_background_count(),
+        )

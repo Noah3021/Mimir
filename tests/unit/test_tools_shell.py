@@ -81,6 +81,12 @@ def fake_run_process(monkeypatch):
 
 # ---------- 基础功能 ----------
 
+def test_background_manager_created_with_configured_limit(tools_config):
+    _, ctx = _shell_tool(tools_config, shell_max_background=2)
+    assert ctx.background is not None
+    assert ctx.background.max_background == 2
+
+
 def test_echo_exit_code_stderr_and_metadata(tools_config):
     run, ctx = _shell_tool(tools_config)
     kind = ctx.shell_spec.kind

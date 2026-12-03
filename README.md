@@ -105,6 +105,8 @@ API Key（输入时不显示）：**********
 | `/think [级别]` | 查看/设置推理强度（按模型分别记忆） |
 | `/usage` | Token 用量与缓存命中率 |
 | `/tools` | 可用工具 |
+| `/tasks` | 查看后台任务、运行状态和启动目录 |
+| `/tasks kill <ID>` | 结束指定后台任务及其子进程 |
 | `/approve on\|off` | 开关危险操作确认 |
 | `/config` | 当前配置 |
 | `/clear` | 清屏 |
@@ -133,7 +135,7 @@ models:
   - `agent.context`：上下文窗口管理，见下文“上下文管理”。
   - `agent.project`：项目说明文件和 git 状态，见下文“项目说明（MIMIR.md）”。
 - `models`：任意多个模型，`provider` 可选 `openai`（含 Gemini 及其他 OpenAI 兼容接口）/ `deepseek` / `anthropic`；值可用 `${ENV}` / `${ENV:默认值}` 引用环境变量；`context_window` 可单独设置窗口大小；额外字段（如 `use_responses_api`、`extra_body`）原样传给对应的模型类。
-- `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、`search.ripgrep`（`glob` / `grep` 使用的 ripgrep：`auto` 默认，优先用程序自带的 rg，找不到再用 PATH 里的；也可填路径或 PATH 命令名；`off` 只用内置实现，找不到时会打警告并自动退回内置实现）、`shell`（`executable` 默认 `auto`，Windows 优先 Git Bash、其次 PowerShell / cmd，`null` 同 `auto`，想用 cmd 请显式填 `cmd.exe`；`timeout` 超时；`env_passthrough` 允许透传给子进程的敏感变量名；`output_dir` 超长输出落盘目录；`blocked_patterns` 危险片段黑名单）。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
+- `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、`search.ripgrep`（`glob` / `grep` 使用的 ripgrep：`auto` 默认，优先用程序自带的 rg，找不到再用 PATH 里的；也可填路径或 PATH 命令名；`off` 只用内置实现，找不到时会打警告并自动退回内置实现）、`shell`（`executable` 默认 `auto`，Windows 优先 Git Bash、其次 PowerShell / cmd，`null` 同 `auto`，想用 cmd 请显式填 `cmd.exe`；`timeout` 仅用于前台；`max_background` 为后台运行数量上限，默认 4，必须为正整数；`env_passthrough` 允许透传给子进程的敏感变量名；`output_dir` 保存前台超长输出与后台完整日志；`blocked_patterns` 危险片段黑名单）。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
 - `memory`：SQLite 数据库路径；`transcripts` 明文对话记录的开关与目录。
 - `cli` / `logging`：流式输出、显示工具调用/推理过程、输入历史、日志文件。
 
@@ -174,11 +176,30 @@ API Key 依次从当前目录的 `.env`、`~/.mimir/.env` 读取，系统环境�
 | `write_file` | 新建、覆盖或追加（保留原文件的编码和换行风格） | ✓ |
 | `edit_file` | 精确替换一处文本 | ✓ |
 | `multi_edit` | 同一文件按顺序替换多处，任一处失败则整体不写 | ✓ |
-| `run_shell` | 执行命令（Windows 默认 Git Bash；跨调用保持 `cd`；支持实时输出、Esc 立即中断进程树、密钥环境变量过滤、超长输出首尾截断并落盘） | ✓ |
+| `run_shell` | 前台或后台执行命令；前台支持实时输出和 Esc 中断，`run_in_background=true` 时立即返回任务 ID；Windows 默认 Git Bash | ✓ |
+| `shell_output` | 读取后台任务新增输出、状态和退出码，可用正则过滤 | |
+| `kill_shell` | 结束本次 Mimir 启动的后台任务进程树，返回最后输出 | |
 
-文件工具只能访问工作目录内的路径。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
+文件与搜索工具可读取工作目录及配置的工具输出目录，写入仍限于工作目录。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
 
 确认写文件时，确认框里显示的是改动的 diff（新建文件显示前 40 行）；如果预计会失败（比如原文对不上），会直接提示原因。确认时可输入 `y` 允许、`n` 拒绝、`a` 本次运行始终允许，或直接输入意见（拒绝并反馈给助手）。`/tools` 列出所有工具、是否只读、是否需要确认。
+
+### 后台命令
+
+可以要求助手“在后台启动开发服务器”。助手通过 `run_shell(run_in_background=true)` 启动后，会返回 `bg-1` 这样的任务 ID。你可以使用：
+
+```text
+/tasks
+/tasks kill bg-1
+```
+
+- 后台命令使用启动时的当前目录，内部的 `cd` 不改变前台目录；前台仍按原规则跨调用保持目录（cmd 除外）。
+- `tools.shell.max_background` 默认 4，只计算运行中的任务；自然退出后释放名额，退出码和未读输出仍可查询。
+- `shell_output` 返回上次读取后的新增输出；`filter` 只返回匹配的行，无匹配也推进读取位置。`/tasks` 列表不消费日志。
+- 后台 stdout / stderr 合并采集，内存保留最近 1 MB，完整日志持续写入 `tools.shell.output_dir`，可用 `read_file` / `grep` 回读。
+- `timeout` 只限制前台命令。Esc 中断当前轮次，已经启动的后台任务继续运行；`/new`、`/resume` 和切换模型也保留任务。
+- Mimir 退出时结束所有后台任务，`-p` 单次模式同样如此；重新启动 Mimir 不恢复任务进程。
+- 删除来源会话前，需先结束其运行中的任务；删除会话时一并移除其已结束任务记录和日志。
 
 ## 从源码运行（开发）
 

@@ -1,6 +1,8 @@
 """Shell 命令工具：在工作目录中执行命令。"""
 from __future__ import annotations
 
+import codecs
+import ctypes
 import fnmatch
 import locale
 import logging
@@ -15,10 +17,12 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from ctypes import wintypes
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, Literal
+from typing import Annotated, BinaryIO, Literal, TextIO
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import Field
@@ -66,21 +70,24 @@ class ShellSpec:
             return [self.executable, "-c", cmd]
         if self.kind == "pwsh":
             if track_cwd:
-                cmd = (
-                    "$global:LASTEXITCODE = 0\n"
-                    "$__mimir_ok = $false\n"
+                body = (
                     "try {\n"
                     f"{command}\n"
                     "$__mimir_ok = $?\n"
                     "} finally {\n"
                     f"{_PWSH_CWD_FINALLY}\n"
                     "}\n"
-                    "if (-not $__mimir_ok) { "
-                    "if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } else { exit 1 } "
-                    "}"
                 )
             else:
-                cmd = command
+                body = f"{command}\n$__mimir_ok = $?\n"
+            cmd = (
+                "$global:LASTEXITCODE = 0\n"
+                "$__mimir_ok = $false\n"
+                f"{body}"
+                "if (-not $__mimir_ok) { "
+                "if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } else { exit 1 } "
+                "}"
+            )
             return [self.executable, "-NoProfile", "-NonInteractive", "-Command", cmd]
         # cmd：没有可靠的退出钩子，不包装
         return [self.executable, "/d", "/s", "/c", command]
@@ -407,6 +414,535 @@ class ShellSession:
 DEFAULT_MAX_CAPTURE_BYTES = 10 * 1024 * 1024
 _EMIT_INTERVAL = 0.05
 _EMIT_BYTES = 4096
+_BACKGROUND_BUFFER_BYTES = 1024 * 1024
+
+
+class _StreamDecoder:
+    """增量解码子进程输出，UTF-8 失败时沿用本地编码回退。"""
+
+    def __init__(self):
+        self._decoder = codecs.getincrementaldecoder("utf-8")()
+
+    def decode(self, data: bytes, *, final: bool = False) -> str:
+        pending = self._decoder.getstate()[0]
+        try:
+            return self._decoder.decode(data, final=final)
+        except UnicodeDecodeError:
+            encoding = locale.getpreferredencoding(False) or "utf-8"
+            self._decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+            return self._decoder.decode(pending + data, final=final)
+
+
+class _AnsiStripper:
+    """按流剥离 ANSI 控制序列，保留跨块的解析状态。"""
+
+    def __init__(self):
+        self._state = "text"
+
+    def feed(self, text: str) -> str:
+        out = []
+        for char in text:
+            if self._state == "text":
+                if char == "\x1b":
+                    self._state = "escape"
+                else:
+                    out.append(char)
+            elif self._state == "escape":
+                if char == "[":
+                    self._state = "csi"
+                elif char == "]":
+                    self._state = "osc"
+                elif char in "()":
+                    self._state = "charset"
+                else:
+                    self._state = "text"
+            elif self._state == "csi":
+                if "@" <= char <= "~":
+                    self._state = "text"
+            elif self._state == "osc":
+                if char == "\x07":
+                    self._state = "text"
+                elif char == "\x1b":
+                    self._state = "osc_escape"
+            elif self._state == "osc_escape":
+                if char == "\\":
+                    self._state = "text"
+                elif char != "\x1b":
+                    self._state = "osc"
+            else:  # 字符集选择的最后一个字符
+                self._state = "text"
+        return "".join(out)
+
+
+def _read_process_output(stream: BinaryIO, receive: Callable[[bytes, str], None]) -> None:
+    """读取二进制管道，把原始字节和增量解码后的文本交给采集方。"""
+    decoder = _StreamDecoder()
+    read_fn = getattr(stream, "read1", stream.read)
+    while True:
+        try:
+            chunk = read_fn(4096)
+        except (OSError, ValueError):
+            break
+        if not chunk:
+            break
+        receive(chunk, decoder.decode(chunk))
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        receive(b"", tail)
+
+
+def _spawn_process(
+    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], merge_stderr: bool = False,
+    suspended: bool = False,
+) -> subprocess.Popen[bytes]:
+    """按统一进程组规则启动命令，后台任务可合并标准输出和标准错误。"""
+    popen_kw: dict = {}
+    if os.name == "nt":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP
+        if suspended:
+            flags |= 0x00000004  # CREATE_SUSPENDED
+        popen_kw["creationflags"] = flags
+    else:
+        popen_kw["start_new_session"] = True
+    return subprocess.Popen(
+        list(argv), cwd=str(cwd), env=dict(env), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE, **popen_kw,
+    )
+
+
+def _windows_job_api():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _create_windows_job() -> int:
+    """创建关闭时终止所有后代进程的 Windows Job Object。"""
+    class BasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
+
+    class ExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimitInformation),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = _windows_job_api()
+    handle = kernel32.CreateJobObjectW(None, None)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = ExtendedLimitInformation()
+    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        error = ctypes.get_last_error()
+        kernel32.CloseHandle(handle)
+        raise ctypes.WinError(error)
+    return int(handle)
+
+
+def _resume_suspended_process(pid: int) -> None:
+    """恢复刚创建且已加入 Job Object 的进程主线程。"""
+    class ThreadEntry32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", ctypes.c_long),
+            ("tpDeltaPri", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Thread32First.argtypes = (wintypes.HANDLE, ctypes.POINTER(ThreadEntry32))
+    kernel32.Thread32First.restype = wintypes.BOOL
+    kernel32.Thread32Next.argtypes = (wintypes.HANDLE, ctypes.POINTER(ThreadEntry32))
+    kernel32.Thread32Next.restype = wintypes.BOOL
+    kernel32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(entry)
+        found = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while found:
+            if entry.th32OwnerProcessID == pid:
+                thread = kernel32.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                if not thread:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    if kernel32.ResumeThread(thread) == 0xFFFFFFFF:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    return
+                finally:
+                    kernel32.CloseHandle(thread)
+            entry.dwSize = ctypes.sizeof(entry)
+            found = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+        raise OSError(f"找不到后台进程 {pid} 的主线程")
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+
+def _spawn_background_process(
+    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str],
+) -> tuple[subprocess.Popen[bytes], int | None]:
+    if os.name != "nt":
+        return _spawn_process(argv, cwd=cwd, env=env, merge_stderr=True), None
+
+    job = _create_windows_job()
+    proc = None
+    try:
+        proc = _spawn_process(argv, cwd=cwd, env=env, merge_stderr=True, suspended=True)
+        kernel32 = _windows_job_api()
+        if not kernel32.AssignProcessToJobObject(job, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        _resume_suspended_process(proc.pid)
+        return proc, job
+    except BaseException:
+        kernel32 = _windows_job_api()
+        kernel32.TerminateJobObject(job, 1)
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            if proc.stdout is not None:
+                proc.stdout.close()
+        kernel32.CloseHandle(job)
+        raise
+
+
+def _terminate_windows_job(handle: int) -> None:
+    kernel32 = _windows_job_api()
+    if not kernel32.TerminateJobObject(handle, 1):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _close_windows_job(handle: int) -> None:
+    _windows_job_api().CloseHandle(handle)
+
+
+@dataclass(frozen=True)
+class BackgroundTaskInfo:
+    """后台任务的只读快照，供工具和界面查询。"""
+
+    task_id: str
+    command: str
+    description: str
+    cwd: Path
+    session_id: str
+    call_id: str
+    started_at: float
+    log_path: Path
+    pid: int
+    running: bool
+    returncode: int | None
+    stop_reason: str
+    error: str
+
+
+@dataclass
+class _BackgroundTask:
+    task_id: str
+    command: str
+    description: str
+    cwd: Path
+    session_id: str
+    call_id: str
+    started_at: float
+    log_path: Path
+    process: subprocess.Popen[bytes]
+    log: TextIO
+    job_handle: int | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    chunks: deque[bytes] = field(default_factory=deque)
+    buffer_size: int = 0
+    output_end: int = 0
+    read_position: int = 0
+    returncode: int | None = None
+    stop_reason: str = ""
+    error: str = ""
+    thread: threading.Thread | None = None
+    finished: threading.Event = field(default_factory=threading.Event)
+
+
+class BackgroundTasks:
+    """当前运行时共享的后台任务管理器。"""
+
+    def __init__(self, max_background: int):
+        self.max_background = max_background
+        self._next_id = 1
+        self._lock = threading.Lock()
+        self._tasks: dict[str, _BackgroundTask] = {}
+        self._active: set[str] = set()
+        self._closed = False
+
+    def start(
+        self, argv: Sequence[str], *, command: str, cwd: Path, env: Mapping[str, str],
+        session_id: str, call_id: str, output_dir: Path, description: str = "",
+    ) -> BackgroundTaskInfo:
+        """创建进程并登记任务，立即返回快照。"""
+        proc = log = task = job_handle = None
+        try:
+            with self._lock:
+                if self._closed:
+                    raise ValueError("后台任务管理器已关闭")
+                if len(self._active) >= self.max_background:
+                    running = "、".join(t.task_id for t in self._tasks.values() if t.task_id in self._active)
+                    raise ValueError(f"后台任务已达到上限 {self.max_background}，正在运行：{running}。请先结束任务")
+                task_id = f"bg-{self._next_id}"
+                self._next_id += 1
+                directory = output_dir / sanitize_filename_part(session_id or "default")
+                directory.mkdir(parents=True, exist_ok=True)
+                log = tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", newline="", delete=False, dir=directory,
+                    prefix=f"{sanitize_filename_part(call_id)}-{task_id}-", suffix=".log",
+                )
+                proc, job_handle = _spawn_background_process(argv, cwd=cwd, env=env)
+                task = _BackgroundTask(
+                    task_id=task_id, command=command, description=description, cwd=cwd,
+                    session_id=session_id, call_id=call_id, started_at=time.time(),
+                    log_path=Path(log.name), process=proc, log=log, job_handle=job_handle,
+                )
+                task.thread = threading.Thread(target=self._collect, args=(task,), daemon=True, name=f"mimir-{task_id}")
+                self._tasks[task_id] = task
+                self._active.add(task_id)
+                task.thread.start()
+        except BaseException:
+            if proc is not None:
+                if job_handle is not None:
+                    _terminate_windows_job(job_handle)
+                else:
+                    kill_process_tree(proc)
+                if proc.poll() is None:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            if job_handle is not None:
+                _close_windows_job(job_handle)
+            if log is not None:
+                log.close()
+                Path(log.name).unlink(missing_ok=True)
+            if task is not None:
+                with self._lock:
+                    self._tasks.pop(task.task_id, None)
+                    self._active.discard(task.task_id)
+            raise
+        return self._info(task)
+
+    @staticmethod
+    def _append(task: _BackgroundTask, text: str) -> None:
+        data = text.encode("utf-8")
+        task.chunks.append(data)
+        task.buffer_size += len(data)
+        task.output_end += len(data)
+        while task.buffer_size > _BACKGROUND_BUFFER_BYTES:
+            first = task.chunks.popleft()
+            excess = task.buffer_size - _BACKGROUND_BUFFER_BYTES
+            if len(first) <= excess:
+                task.buffer_size -= len(first)
+                continue
+            kept = first[excess:]
+            # 缓冲起点保持在 UTF-8 字符边界，读取时不产生半个中文字符
+            while kept and kept[0] & 0xC0 == 0x80:
+                kept = kept[1:]
+            task.buffer_size -= len(first) - len(kept)
+            if kept:
+                task.chunks.appendleft(kept)
+
+    def _collect(self, task: _BackgroundTask) -> None:
+        cleaner = _AnsiStripper()
+
+        def receive(raw: bytes, text: str) -> None:
+            plain = cleaner.feed(text)
+            if plain:
+                with task.lock:
+                    self._append(task, plain)
+                    task.log.write(plain)
+                    task.log.flush()
+
+        try:
+            _read_process_output(task.process.stdout, receive)
+            task.process.wait()
+        except Exception as exc:
+            with task.lock:
+                task.error = f"采集后台输出失败：{exc}"
+            kill_process_tree(task.process)
+        finally:
+            try:
+                task.process.stdout.close()
+                task.log.close()
+            except OSError as exc:
+                with task.lock:
+                    task.error = task.error or f"关闭后台输出失败：{exc}"
+            with self._lock, task.lock:
+                if task.job_handle is not None:
+                    _close_windows_job(task.job_handle)
+                    task.job_handle = None
+                task.returncode = task.process.returncode
+                self._active.discard(task.task_id)
+                task.finished.set()
+
+    def _get(self, task_id: str) -> _BackgroundTask:
+        with self._lock:
+            task = self._tasks.get(task_id)
+        if task is None:
+            raise ValueError(f"找不到后台任务 {task_id}，请用 /tasks 查看任务 ID")
+        return task
+
+    @staticmethod
+    def _info_locked(task: _BackgroundTask) -> BackgroundTaskInfo:
+        return BackgroundTaskInfo(
+            task_id=task.task_id, command=task.command, description=task.description,
+            cwd=task.cwd, session_id=task.session_id, call_id=task.call_id,
+            started_at=task.started_at, log_path=task.log_path, pid=task.process.pid,
+            running=not task.finished.is_set(), returncode=task.returncode,
+            stop_reason=task.stop_reason, error=task.error,
+        )
+
+    def _info(self, task: _BackgroundTask) -> BackgroundTaskInfo:
+        with task.lock:
+            return self._info_locked(task)
+
+    def list_tasks(self) -> list[BackgroundTaskInfo]:
+        """按启动顺序列出任务，不消费输出。"""
+        with self._lock:
+            tasks = list(self._tasks.values())
+        return [self._info(task) for task in tasks]
+
+    def running_count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+    def discard_session(self, session_id: str) -> None:
+        """移除来源会话已经结束的任务记录。"""
+        with self._lock:
+            self._tasks = {
+                task_id: task for task_id, task in self._tasks.items()
+                if task.session_id != session_id or not task.finished.is_set()
+            }
+
+    def read(self, task_id: str, filter: str = "") -> tuple[BackgroundTaskInfo, str, bool]:
+        """返回任务快照、新增输出、是否因环形缓冲覆盖而省略过内容。"""
+        try:
+            pattern = re.compile(filter) if filter else None
+        except re.error as exc:
+            raise ValueError(f"正则语法错误：{exc}") from exc
+        task = self._get(task_id)
+        with task.lock:
+            start = task.output_end - task.buffer_size
+            omitted = task.read_position < start
+            offset = max(task.read_position, start) - start
+            data = b"".join(task.chunks)[offset:]
+            task.read_position = task.output_end
+            info = self._info_locked(task)
+        text = data.decode("utf-8")
+        if pattern is not None:
+            text = "".join(line for line in text.splitlines(keepends=True) if pattern.search(line))
+        return info, text, omitted
+
+    def stop(self, task_id: str, *, reason: str = "用户结束") -> tuple[BackgroundTaskInfo, str, bool]:
+        """结束任务进程树，等待输出采集完成并读取最后输出。"""
+        task = self._get(task_id)
+        job_terminated = False
+        with task.lock:
+            running = not task.finished.is_set()
+            first_stop = running and not task.stop_reason
+            if first_stop:
+                task.stop_reason = reason
+                if task.job_handle is not None:
+                    _terminate_windows_job(task.job_handle)
+                    job_terminated = True
+        if first_stop:
+            if not job_terminated:
+                kill_process_tree(task.process)
+        if running:
+            task.thread.join(timeout=5)
+            if not task.finished.is_set():
+                raise RuntimeError(f"后台任务 {task_id} 的输出线程尚未结束")
+        return self.read(task_id)
+
+    def close(self) -> None:
+        """关闭管理器并结束全部后台任务，允许重复调用。"""
+        with self._lock:
+            self._closed = True
+            tasks = [task_id for task_id in self._tasks if task_id in self._active]
+        for task_id in tasks:
+            try:
+                self.stop(task_id, reason="Mimir 退出")
+            except Exception:
+                logger.exception("结束后台任务 %s 失败", task_id)
+
+
+def format_background_output(
+    info: BackgroundTaskInfo, text: str, omitted: bool, limit: int,
+) -> ToolResult:
+    """格式化后台任务快照和增量输出，保留已有日志文件。"""
+    state = "运行中" if info.running else ("已结束" if info.stop_reason else "已退出")
+    heading = f"后台任务 {info.task_id}：{state}"
+    if not info.running:
+        heading += f" · 退出码：{info.returncode}"
+    if info.stop_reason:
+        heading += f" · {info.stop_reason}"
+    parts = [heading]
+    if omitted:
+        parts.append("（较早输出已超出最近 1 MB 缓冲，完整内容请查看日志）")
+    if info.error:
+        parts.append(f"错误：{info.error}")
+    parts.append(text or "（暂无新增输出）")
+    note = f"\n完整输出已保存到 {info.log_path.as_posix()}"
+    limit = max(0, int(limit))
+    if len(note) >= limit:
+        content = truncate_output(note, limit)
+    else:
+        budget = limit - len(note)
+        content = truncate_output("\n".join(parts), budget, keep="head_tail")[:budget] + note
+    failed = bool(info.error or (not info.running and info.returncode and not info.stop_reason))
+    return ToolResult(content, is_error=failed)
 
 
 @dataclass
@@ -479,22 +1015,8 @@ def run_process(
     max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
 ) -> ProcessResult:
     """启动独立进程组执行 argv，双线程读 stdout/stderr 防死锁，支持超时、取消中断与实时输出合并。"""
-    popen_kw: dict = {}
-    if os.name == "nt":
-        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kw["start_new_session"] = True
-
     started = time.monotonic()
-    proc = subprocess.Popen(
-        list(argv),
-        cwd=str(cwd),
-        env=dict(env),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        **popen_kw,
-    )
+    proc = _spawn_process(argv, cwd=cwd, env=env)
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
@@ -523,32 +1045,25 @@ def run_process(
 
     def reader(stream, target: list[bytes]) -> None:
         captured = 0
-        read_fn = getattr(stream, "read1", stream.read)
-        while True:
-            try:
-                chunk = read_fn(4096)
-            except (OSError, ValueError):
-                break
-            if not chunk:
-                break
-            if captured < max_capture_bytes:
-                remain = max_capture_bytes - captured
-                if len(chunk) <= remain:
-                    target.append(chunk)
-                    captured += len(chunk)
-                else:
+
+        def receive(chunk: bytes, text: str) -> None:
+            nonlocal captured
+            if chunk:
+                if captured < max_capture_bytes:
+                    remain = max_capture_bytes - captured
                     target.append(chunk[:remain])
-                    captured = max_capture_bytes
+                    captured += min(len(chunk), remain)
+                    if len(chunk) > remain:
+                        truncated_flag[0] = True
+                else:
+                    # 超出采集上限后继续抽干管道，避免子进程阻塞
                     truncated_flag[0] = True
-            else:
-                # 超出采集上限后仍持续抽干管道，避免子进程阻塞在写管道上
-                truncated_flag[0] = True
-            if on_output is not None:
-                text = _decode(chunk)
-                if text:
-                    with emit_lock:
-                        emit_buf.append(text)
-                        emit_size[0] += len(text)
+            if on_output is not None and text:
+                with emit_lock:
+                    emit_buf.append(text)
+                    emit_size[0] += len(text)
+
+        _read_process_output(stream, receive)
 
     t_out = threading.Thread(target=reader, args=(proc.stdout, out_chunks), daemon=True)
     t_err = threading.Thread(target=reader, args=(proc.stderr, err_chunks), daemon=True)
@@ -705,6 +1220,8 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
     session = ShellSession(cfg.workspace)
     ctx.shell_spec = spec
     ctx.shell = session
+    ctx.background = BackgroundTasks(cfg.shell_max_background)
+    background = ctx.background
     limit = cfg.max_output_chars
 
     @tool
@@ -712,14 +1229,36 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
         command: Annotated[str, Field(description="要执行的命令")],
         timeout: Annotated[int, Field(description="超时时间（秒）")] = cfg.shell_timeout,
         description: Annotated[str, Field(description="一句话说明这条命令要做什么（显示给用户）")] = "",
+        run_in_background: Annotated[bool, Field(description="是否后台运行：立即返回任务 ID，用 shell_output 查看输出、kill_shell 结束；timeout 只用于前台")] = False,  # noqa: E501
     ) -> str:
-        """在工作目录中执行 shell 命令，返回退出码、耗时、标准输出和标准错误。不要执行交互式或长时间常驻的命令。"""
+        """执行非交互式 shell 命令。前台等待结束并返回退出码、耗时和输出；开发服务器等常驻命令请设置 run_in_background=true，任务在 Mimir 退出时结束。"""  # noqa: E501
         _ = description  # 供调用行和审批面板展示给用户，不影响命令执行
         pat = find_blocked_pattern(command, cfg.blocked_patterns)
         if pat is not None:
             return fail(f"命令包含被禁止的片段 “{pat}”，已拒绝执行。请换一种不包含该片段的写法，或请用户手动执行。")
-        timeout = max(1, min(int(timeout), 600))
         cwd, pre_notice = session.current_cwd()
+        call_id = current_tool_call_id.get() or f"call-{uuid.uuid4().hex[:8]}"
+        if run_in_background:
+            if ctx.cancel_event.is_set():
+                return fail("操作已被用户中断，未启动后台任务")
+            if cfg.shell_output_dir is None:
+                return fail("后台任务需要日志目录，请配置 tools.shell.output_dir")
+            try:
+                info = background.start(
+                    spec.build_argv(command, track_cwd=False), command=command, cwd=cwd,
+                    env=build_child_env(passthrough=cfg.shell_env_passthrough),
+                    session_id=ctx.session_id, call_id=call_id, output_dir=cfg.shell_output_dir,
+                    description=description,
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                return fail(str(exc))
+            text = (f"已在后台启动，任务 ID：{info.task_id}。用 shell_output 查看输出，用 kill_shell 结束。"
+                    f"\n完整输出已保存到 {info.log_path.as_posix()}")
+            if pre_notice:
+                text += f"\n提示：{pre_notice}"
+            return text
+
+        timeout = max(1, min(int(timeout), 600))
         track_cwd = spec.kind != "cmd"
         cwd_file: Path | None = None
         if track_cwd:
@@ -727,7 +1266,6 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
             os.close(fd)
             cwd_file = Path(raw_path)
 
-        call_id = current_tool_call_id.get() or f"call-{uuid.uuid4().hex[:8]}"
         from ..graph import _stream_writer
         writer = _stream_writer()
 
@@ -810,6 +1348,27 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
             parts.append(f"提示：{n}")
         return truncate_output("\n".join(parts), limit, keep="head_tail", spill_to=spill_path)
 
+    @tool
+    def shell_output(
+        task_id: Annotated[str, Field(description="后台任务 ID，例如 bg-1")],
+        filter: Annotated[str, Field(description="可选正则，只返回新增输出中匹配的行；无匹配也消耗本次新增输出")] = "",  # noqa: E501
+    ) -> str:
+        """读取后台任务上次读取之后的新增输出，以及运行状态和退出码。任务完成不主动通知，请按需调用。"""  # noqa: E501
+        try:
+            return format_background_output(*background.read(task_id, filter), limit)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return fail(str(exc))
+
+    @tool
+    def kill_shell(
+        task_id: Annotated[str, Field(description="要结束的后台任务 ID，例如 bg-1")],
+    ) -> str:
+        """结束本次 Mimir 运行期间启动的后台任务进程树，返回最终状态和最后输出；已结束的任务可重复查询。"""  # noqa: E501
+        try:
+            return format_background_output(*background.stop(task_id), limit)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return fail(str(exc))
+
     cd_rule = (
         "工作目录（cd）会在多次 run_shell 调用间保持，但不能离开工作区；"
         "不保持环境变量、函数和别名。文件与搜索工具的相对路径始终相对工作区根目录，不受此影响。"
@@ -821,4 +1380,6 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
         f"{spec.syntax_hint()}{cd_rule}"
     )
     set_meta(run_shell, read_only=False, approval_default=True)
-    return [run_shell]
+    set_meta(shell_output, read_only=True)
+    set_meta(kill_shell, read_only=False)
+    return [run_shell, shell_output, kill_shell]

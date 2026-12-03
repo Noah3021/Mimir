@@ -212,3 +212,15 @@ def test_shell_env_passthrough_and_output_dir(cfg_dir, workspace):
     ).tools
     assert custom.shell_env_passthrough == ["GITHUB_TOKEN", "NPM_TOKEN"]
     assert custom.shell_output_dir == (cfg_dir / "logs" / "out").resolve()
+
+
+@pytest.mark.parametrize("raw, expected", [(None, 4), ("1", 1), ("8", 8), ("'6'", 6)])
+def test_shell_max_background(cfg_dir, workspace, raw, expected):
+    text = BASE if raw is None else BASE + f"tools:\n  shell:\n    max_background: {raw}\n"
+    assert load(cfg_dir, text, workspace).tools.shell_max_background == expected
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "1.5", "true", "false", "many"])
+def test_shell_max_background_invalid(cfg_dir, workspace, raw):
+    with pytest.raises(ConfigError, match=r"tools\.shell\.max_background"):
+        load(cfg_dir, BASE + f"tools:\n  shell:\n    max_background: {raw}\n", workspace)

@@ -1,13 +1,18 @@
 """人工确认：interrupt / resume。核心是“副作用只发生一次”和多个确认的顺序。"""
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.types import Command
 
 from mimir.approval import ApprovalPolicy
+from mimir.tools.context import ToolContext
+from mimir.tools.shell import build_shell_tools
 from tests.fakes import ScriptedChatModel, pending_interrupts, run_config, tool_call, tool_calls
+from tests.unit.test_tools_shell import _default_test_shell, _py_exec
 
 
 @pytest.fixture
@@ -115,3 +120,27 @@ def test_approval_disabled(make_graph, tools, side_effects):
     graph = make_graph(model, tools=tools, approval=ApprovalPolicy(["danger"], enabled=False))
     graph.invoke({"messages": [HumanMessage("做")]}, CFG)
     assert side_effects == [7]
+
+
+def test_background_start_waits_for_all_approvals_and_is_not_replayed(make_graph, tools_config, tmp_path):
+    cfg = dataclasses.replace(tools_config, shell_executable=_default_test_shell(), shell_output_dir=tmp_path / "logs")
+    ctx = ToolContext(session_id="approval-session")
+    shell_tools = build_shell_tools(cfg, ctx)
+    command = _py_exec(ctx.shell_spec.kind, "print('once')")
+    args = {"command": command, "run_in_background": True}
+    model = ScriptedChatModel(script=[tool_calls(("run_shell", args, "b1"), ("run_shell", args, "b2")), "完成"])
+    graph = make_graph(model, tools=shell_tools, approval=ApprovalPolicy(["run_shell"]))
+    try:
+        graph.invoke({"messages": [HumanMessage("启动两个任务")]}, CFG)
+        assert pending_interrupts(graph, CFG)[0].value["id"] == "b1"
+        assert ctx.background.list_tasks() == []
+        graph.invoke(Command(resume={"approved": True}), CFG)
+        assert pending_interrupts(graph, CFG)[0].value["id"] == "b2"
+        assert ctx.background.list_tasks() == []
+        final = graph.invoke(Command(resume={"approved": True}), CFG)
+        assert final["messages"][-1].content == "完成"
+        assert [t.task_id for t in ctx.background.list_tasks()] == ["bg-1", "bg-2"]
+        assert [t.call_id for t in ctx.background.list_tasks()] == ["b1", "b2"]
+        assert [m.tool_call_id for m in final["messages"] if isinstance(m, ToolMessage)] == ["b1", "b2"]
+    finally:
+        ctx.background.close()

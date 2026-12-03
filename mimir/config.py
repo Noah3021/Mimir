@@ -144,6 +144,7 @@ class ToolsConfig:
     shell_enabled: bool = True
     shell_executable: str | None = "auto"
     shell_timeout: int = 60
+    shell_max_background: int = 4
     shell_env_passthrough: list[str] = field(default_factory=list)
     shell_output_dir: Path | None = None
     blocked_patterns: list[str] = field(default_factory=list)
@@ -403,6 +404,10 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
             # 工具已移除（需求文档第 4.7 节）：只提示，不报错，留在名单里也不影响任何工具
             logger.warning("tools.%s 里的 search_files 已移除，可以删掉这一项："
                            "按文件名查找请用 glob，按内容搜索请用 grep", key)
+    raw_max_background = sh.get("max_background")
+    max_background = _to_number(raw_max_background, int, 4, "tools.shell.max_background")
+    if isinstance(raw_max_background, (bool, float)) or max_background < 1:
+        raise ConfigError("配置项 tools.shell.max_background 必须为正整数")
     tools = ToolsConfig(
         workspace=ws,
         disabled=disabled,
@@ -414,6 +419,7 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
         shell_enabled=bool(sh.get("enabled", True)),
         shell_executable=_parse_shell_executable(sh.get("executable")),
         shell_timeout=_to_number(sh.get("timeout"), int, 60, "tools.shell.timeout"),
+        shell_max_background=max_background,
         shell_env_passthrough=[str(x).strip() for x in (sh.get("env_passthrough") or []) if str(x).strip()],
         shell_output_dir=resolve_path(sh.get("output_dir"), "data/tool-output"),
         blocked_patterns=[str(x) for x in (sh.get("blocked_patterns") or [])],

@@ -88,9 +88,10 @@ tools:
   shell:
     enabled: true
     executable: auto           # auto = Windows 优先 Git Bash，其次 pwsh / powershell / cmd；null 与 auto 相同；想用 cmd 请填 cmd.exe
-    timeout: 60                # 命令默认超时（秒）
+    timeout: 60                # 前台命令默认超时（秒）
+    max_background: 4          # 同时运行的后台任务上限
     env_passthrough: []        # 允许传给子进程的敏感变量名，例如 [GITHUB_TOKEN]
-    output_dir: data/tool-output   # 截断前的完整输出存放目录（相对用户配置目录）
+    output_dir: data/tool-output   # 前台超长输出与后台完整日志目录（相对用户配置目录）
     blocked_patterns:          # 命令包含这些片段时直接拒绝（比较前去掉空白、引号和转义符）
       - "rm -rf /"
       - "format c:"

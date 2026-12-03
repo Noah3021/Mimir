@@ -12,12 +12,15 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
+from mimir import cli as cli_mod
 from mimir.agent import AgentRuntime
 from mimir.cli import AgentCLI, banner_renderable
 from mimir.config import load_settings
-from mimir.tui import FixedInputUI, cache_text, context_bar
+from mimir.tui import FixedInputUI, FooterState, cache_text, context_bar
 from mimir.usage import Usage
-from tests.fakes import ScriptedChatModel, tool_call
+from tests.fakes import ScriptedChatModel, tool_call, tool_calls
+from tests.unit.test_shell_process import _wait_for_file, _wait_pid_dead
+from tests.unit.test_tools_shell import _py_exec
 
 CONFIG = """
 agent:
@@ -156,13 +159,24 @@ def test_cache_text_is_session_cumulative():
 def test_footer_order(cli):
     """底部一行从左到右：审批 │ 上下文 │ 缓存，紧挨着排，不再把进度条推到最右边。"""
     ui = FixedInputUI(cli, output=RecordingOutput())
-    ui.footer_state = (True, (16_000, 128_000), Usage(input=16_000, cache_read=12_000))
+    ui.footer_state = FooterState(True, (16_000, 128_000), Usage(input=16_000, cache_read=12_000))
     text = plain(ui._footer_fragments())
     assert text.startswith("  审批：开启  │  上下文 ")
     assert text.index("上下文") < text.index("缓存 75% · 命中 12.0k")
     assert "   " not in text.split("│")[-1].strip()  # 末尾没有填充空格
-    ui.footer_state = (False, None, None)
+    ui.footer_state = FooterState(False, None, None)
     assert plain(ui._footer_fragments()) == "  审批：关闭  │  上下文 —  │  缓存 —"
+
+
+def test_footer_background_count_preserved_when_other_fields_change(cli):
+    ui = FixedInputUI(cli, output=RecordingOutput())
+    ui.footer_state = FooterState(True, None, None, "sub", 2)
+    assert "Shell: sub  │  后台任务 2" in plain(ui._footer_fragments())
+    ui.end_stream()
+    assert ui.footer_state.background_count == 2
+    ui.toggle_approval()
+    assert ui.footer_state.background_count == 2
+    assert "后台任务 2" in plain(ui._footer_fragments())
 
 
 def render(renderable, width):
@@ -461,3 +475,57 @@ def test_footer_shows_shell_cwd_and_resets_on_new_session(cli, model, workspace)
     assert "进入子目录" in text
     assert "Shell: sub" in seen["after_cd"]
     assert "Shell:" not in seen["after_new"]
+
+
+def test_background_count_updates_while_idle_and_survives_new_session(cli, model, tmp_path):
+    gate = tmp_path / "finish-background"
+    script = (
+        "import pathlib, time\n"
+        "print('ready', flush=True)\n"
+        f"while not pathlib.Path({gate.as_posix()!r}).exists(): time.sleep(0.02)\n"
+    )
+    kind = cli.rt.tool_ctx.shell_spec.kind
+    model.script = [tool_calls(
+        ("run_shell", {"command": _py_exec(kind, script), "run_in_background": True}, "bg-start-1"),
+        ("run_shell", {"command": _py_exec(kind, "import time; time.sleep(60)"),
+                       "run_in_background": True}, "bg-start-2"),
+    ), "两个任务已启动"]
+
+    def check_two(ui, pipe):
+        first = cli.rt.tool_ctx.background.list_tasks()[0]
+        assert "ready" in _wait_for_file(first.log_path)
+        assert wait_for(lambda: not ui.running and ui.footer_state.background_count == 2)
+        assert "后台任务 2" in plain(ui._footer_fragments())
+
+    def finish_while_idle(ui, pipe):
+        assert wait_for(lambda: not ui.running and ui.footer_state.background_count == 1)
+        calls = len(model.calls)
+        assert not ui.hint
+        gate.write_text("done", encoding="utf-8")
+        assert wait_for(lambda: ui.footer_state.background_count == 0)
+        assert "后台任务" not in plain(ui._footer_fragments())
+        assert len(model.calls) == calls
+        assert not ui.running
+
+    drive(cli, send("启动后台任务", 1), check_two, send("/new", 2), check_two,
+          send("/tasks kill bg-2", 3), finish_while_idle)
+
+
+@pytest.mark.parametrize("keys", ["/exit\r", "\x03\x03", "\x04"], ids=["exit-command", "ctrl-c-twice", "ctrl-d"])
+def test_main_tui_exit_cleans_background(cli, monkeypatch, keys):
+    run = next(t for t in cli.rt.tools if t.name == "run_shell")
+    command = _py_exec(cli.rt.tool_ctx.shell_spec.kind, "import time; time.sleep(60)")
+    run.invoke({"command": command, "run_in_background": True})
+    info = cli.rt.tool_ctx.background.list_tasks()[0]
+
+    def exit_with_keys(ui, pipe):
+        pipe.send_text(keys)
+        assert wait_for(lambda: ui.exiting)
+
+    monkeypatch.setattr(cli_mod, "load_settings", lambda *a, **kw: cli.settings)
+    monkeypatch.setattr(cli_mod, "setup_logging", lambda settings: None)
+    monkeypatch.setattr(cli_mod, "_create_runtime", lambda *a: cli.rt)
+    monkeypatch.setattr(AgentCLI, "loop", lambda self: drive(self, exit_with_keys))
+    assert cli_mod.main([]) == 0
+    assert cli.rt.tool_ctx.background.running_count() == 0
+    assert _wait_pid_dead(info.pid)

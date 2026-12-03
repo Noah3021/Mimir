@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import date
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -48,17 +49,18 @@ def test_format_usage_line():
 
 
 def test_usage_store():
-    store = UsageStore(sqlite3.connect(":memory:"))
-    msgs = [ai("a1"), HumanMessage("q"), ai("a2", inp=50, out=5, agent_profile="other", model_name="m-2")]
-    assert store.record("t1", msgs, profile="main", model_id="m-1") == 2
-    assert store.record("t1", msgs, profile="main", model_id="m-1") == 0  # 按 message_id 去重
-    store.record("t2", [ai("a3")], profile="main", model_id="m-1")
+    with closing(sqlite3.connect(":memory:")) as connection:
+        store = UsageStore(connection)
+        msgs = [ai("a1"), HumanMessage("q"), ai("a2", inp=50, out=5, agent_profile="other", model_name="m-2")]
+        assert store.record("t1", msgs, profile="main", model_id="m-1") == 2
+        assert store.record("t1", msgs, profile="main", model_id="m-1") == 0  # 按 message_id 去重
+        store.record("t2", [ai("a3")], profile="main", model_id="m-1")
 
-    rows = {r.profile: r for r in store.by_model(thread_id="t1")}
-    assert set(rows) == {"main", "other"}
-    assert rows["main"].model == "m-1" and rows["main"].usage.input == 100
-    assert rows["other"].model == "m-2" and rows["other"].usage.calls == 1
+        rows = {r.profile: r for r in store.by_model(thread_id="t1")}
+        assert set(rows) == {"main", "other"}
+        assert rows["main"].model == "m-1" and rows["main"].usage.input == 100
+        assert rows["other"].model == "m-2" and rows["other"].usage.calls == 1
 
-    all_main = [r for r in store.by_model(day=date.today().isoformat()) if r.profile == "main"][0]
-    assert all_main.usage.calls == 2
-    assert store.by_model(day="1999-01-01") == []
+        all_main = [r for r in store.by_model(day=date.today().isoformat()) if r.profile == "main"][0]
+        assert all_main.usage.calls == 2
+        assert store.by_model(day="1999-01-01") == []
