@@ -279,3 +279,67 @@ def test_sigint_during_tools_saves_results_and_restores_handler(rt, model, works
     assert rt.state().next == () and len(model.calls) == 1
     assert len([e for e in events if isinstance(e, turn.ToolResult)]) == 2
     assert signal.getsignal(signal.SIGINT) is original_handler
+
+
+def test_resume_snapshot_once_combines_project_update_and_keeps_records_raw(rt, model, workspace):
+    from mimir.project_context import PROJECT_UPDATE_KEY
+    from mimir.todo import TODO_REMINDER_KEY, todo_reminder_of
+
+    todos = [{"content": "继续修改", "status": "in_progress"}]
+    rt.settings.agent.todo_nudge_calls = 1
+    rt.switch_model(rt.model_name)
+    model.script = [tool_call("todo_write", {"todos": todos}),
+                    tool_call("calculator", {"expression": "1+1"}), "已记录"]
+    run(rt, "开始任务")
+    assert rt.state().values["todo_nudge_sent"] is True
+    rt.resume_session(rt.thread_id)
+    (workspace / "MIMIR.md").write_text("新增项目规则", encoding="utf-8")
+    model.script = ["继续执行"]
+    run(rt, "恢复后问题")
+    snapshot = next(m for m in rt.messages() if m.content == "恢复后问题")
+    assert todo_reminder_of(snapshot) == {"kind": "snapshot", "todos": todos}
+    assert PROJECT_UPDATE_KEY in snapshot.additional_kwargs
+    first_sent = next(m for m in model.calls[-1] if m.id == snapshot.id)
+    assert "<system-reminder>" in first_sent.content and "新增项目规则" in first_sent.content
+    assert TODO_REMINDER_KEY not in first_sent.additional_kwargs
+    assert PROJECT_UPDATE_KEY not in first_sent.additional_kwargs
+
+    rt.switch_model(rt.model_name)
+    run(rt, "下一条问题")
+    later = next(m for m in model.calls[-1] if m.id == snapshot.id)
+    assert later.content == first_sent.content
+    snapshots = [m for m in rt.messages() if (todo_reminder_of(m) or {}).get("kind") == "snapshot"]
+    assert len(snapshots) == 1
+    assert rt.state().values["todo_calls_since_update"] == 1 and rt.state().values["todo_nudge_sent"] is True
+    assert all(TODO_REMINDER_KEY not in m.additional_kwargs for call in model.calls for m in call)
+    transcript = rt.transcript.path(rt.thread_id).read_text(encoding="utf-8")
+    assert TODO_REMINDER_KEY not in transcript and "<system-reminder>" not in transcript
+
+
+def test_cancel_before_resume_turn_keeps_pending_snapshot(rt, model):
+    from mimir.todo import todo_reminder_of
+
+    todos = [{"content": "继续任务", "status": "pending"}]
+    model.script = [tool_call("todo_write", {"todos": todos}), "已记录"]
+    run(rt)
+    rt.resume_session(rt.thread_id)
+    previous_count = len(rt.messages())
+    end, _, _ = run(rt, setup=lambda runner: runner.cancel())
+    assert end.interrupted and len(rt.messages()) == previous_count
+    run(rt, "恢复后的第一条")
+    message = next(m for m in rt.messages() if m.content == "恢复后的第一条")
+    assert todo_reminder_of(message)["todos"] == todos
+
+
+def test_new_session_clears_pending_resume_snapshot(rt, model):
+    from mimir.todo import todo_reminder_of
+
+    model.script = [tool_call("todo_write", {"todos": [{"content": "旧任务", "status": "pending"}]}), "已记录"]
+    run(rt)
+    rt.resume_session(rt.thread_id)
+    rt.new_session()
+    run(rt, "新会话")
+    assert all(todo_reminder_of(m) is None for m in rt.messages())
+    rt.resume_session(rt.thread_id)
+    run(rt, "恢复空清单")
+    assert all(todo_reminder_of(m) is None for m in rt.messages())

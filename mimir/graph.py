@@ -39,8 +39,9 @@ from .approval import ApprovalPolicy
 from .config import ContextConfig
 from .context import ContextPlan, estimate_message_tokens, estimate_text_tokens, history_budget, plan_context
 from .project_context import ProjectContext, inject_context, inject_updates, latest_update
-from .summary import build_summary_request, split_chunks, summary_block
+from .summary import build_summary_request, split_chunks, summary_block, todo_summary_block
 from .tool_clearing import clear_boundary, clear_old_tool_outputs
+from .todo import inject_todo_reminders, with_todo_reminder
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,8 @@ class AgentState(MessagesState):
     summary_cut: int    # messages[:summary_cut] 已由摘要代替，不再发送
     clear_before: int   # messages[:clear_before] 中的大段工具输出发送时替换为占位文字
     todos: list[dict]   # 当前会话的完整任务清单
+    todo_calls_since_update: int  # 上次成功更新清单之后的工具调用数
+    todo_nudge_sent: bool         # 当前更新周期是否已经提醒
 
 
 def message_text(msg: BaseMessage) -> str:
@@ -245,6 +248,7 @@ def build_agent_graph(
     max_stream_retries: int = 5,
     on_usage: Callable[[AIMessage], None] | None = None,
     cancel_event: threading.Event | None = None,
+    todo_nudge_calls: int = 10,
 ):
     tools_by_name = {t.name: t for t in tools}
     model = llm.bind_tools(list(tools)) if tools else llm
@@ -284,17 +288,29 @@ def build_agent_graph(
                         "delay": delay, "error": f"{type(e).__name__}: {e}"})
                 time.sleep(delay)
 
+    def message_cost(message: BaseMessage) -> int:
+        return estimate_message_tokens(inject_todo_reminders(inject_updates([message]))[0])
+
+    def cleared_message_cost(message: BaseMessage) -> int:
+        return message_cost(clear_old_tool_outputs([message], 1, min_chars=ctx.clear_min_chars)[0])
+
     def plan(state: AgentState) -> tuple[ContextPlan, int, int]:
         summary, cut, cb = context_state(state)
-        msgs = inject_updates(state["messages"])  # 项目说明更新提醒计入对应用户消息的 token
+        msgs = state["messages"]
+        todos = state.get("todos", [])
+        snapshot_reserve = 0
+        if todos and msgs:
+            snapshot = with_todo_reminder(msgs[-1], "snapshot", todos)
+            snapshot_reserve = max(0, message_cost(snapshot) - message_cost(msgs[-1]))
         overhead = (estimate_text_tokens(system_prompt()) + tools_tokens
                     + estimate_text_tokens(project_text(state["messages"], cut)))
         high, low = history_budget(window, ctx.high, ctx.low, reserve=ctx.output_reserve, overhead=overhead)
         p = plan_context(
             msgs, high=high, low=low, cut=cut, clear_before=cb,
-            summary_tokens=estimate_text_tokens(summary_block(summary)), summary_reserve=summary_reserve,
-            cleared_cost=(lambda m: estimate_message_tokens(
-                clear_old_tool_outputs([m], 1, min_chars=ctx.clear_min_chars)[0])) if clearing else None,
+            summary_tokens=estimate_text_tokens(summary_block(summary)),
+            summary_reserve=summary_reserve + snapshot_reserve,
+            cost=message_cost,
+            cleared_cost=cleared_message_cost if clearing else None,
             clear_boundary=(lambda end: clear_boundary(msgs[:end], ctx.clear_keep_turns)) if clearing else None,
         )
         return p, high, low
@@ -307,10 +323,14 @@ def build_agent_graph(
         _, cut, cb = context_state(state)
         return "compact" if (p.cut, p.clear_before) != (cut, cb) else "agent"
 
-    def summarize(previous: str, msgs: Sequence[BaseMessage], chunk_budget: int, config: RunnableConfig) -> str:
+    def summarize(
+        previous: str, msgs: Sequence[BaseMessage], chunk_budget: int, config: RunnableConfig,
+        todos: Sequence[dict] | None,
+    ) -> str:
         summary = previous
         for chunk in split_chunks(msgs, chunk_budget):
-            resp = invoke_with_retry(llm, build_summary_request(summary, chunk, ctx.summary_chars), config)
+            request = build_summary_request(summary, chunk, ctx.summary_chars, todos=todos)
+            resp = invoke_with_retry(llm, request, config)
             resp.response_metadata["agent_profile"] = profile
             if on_usage is not None:
                 on_usage(resp)
@@ -334,16 +354,25 @@ def build_agent_graph(
         writer = _stream_writer()
         n = p.cut - cut
         writer({"type": "compact", "stage": "start", "messages": n})
-        chunk_budget = max(2000, low - summary_reserve)
+        todos = state.get("todos", [])
+        chunk_budget = max(1, max(2000, low - summary_reserve) - estimate_text_tokens(todo_summary_block(todos)))
         try:
-            new_summary, ok, error = summarize(summary, state["messages"][cut:p.cut], chunk_budget, config), True, ""
+            new_summary, ok, error = summarize(
+                summary, state["messages"][cut:p.cut], chunk_budget, config, todos,
+            ), True, ""
         except GraphBubbleUp:
             raise
         except Exception as e:  # 摘要失败时退化为直接省略，避免请求超出上下文窗口
             logger.exception("生成对话摘要失败")
             note = f"（另有 {n} 条更早的消息因摘要生成失败而被省略。）"
             new_summary, ok, error = f"{summary}\n\n{note}".strip(), False, f"{type(e).__name__}: {e}"
-        after = estimate_text_tokens(summary_block(new_summary)) + p.tokens - summary_reserve
+        msgs = list(state["messages"])
+        if todos:
+            msgs[-1] = with_todo_reminder(msgs[-1], "snapshot", todos)
+            update["messages"] = [msgs[-1]]
+        if p.clear_before:
+            msgs = clear_old_tool_outputs(msgs, p.clear_before, min_chars=ctx.clear_min_chars)
+        after = estimate_text_tokens(summary_block(new_summary)) + sum(message_cost(m) for m in msgs[p.cut:])
         logger.info("上下文压缩：%s前 %d 条消息（第 %d~%d 条），清理第 %d 条之前的旧工具输出，约 %d → %d tokens"
                     "（高水位 %d / 低水位 %d，窗口 %d）", "摘要" if ok else "省略", p.cut, cut, p.cut - 1,
                     p.clear_before, p.before, after, high, low, window)
@@ -363,6 +392,7 @@ def build_agent_graph(
         # 项目说明更新提醒拼在记录它的那条用户消息前面；项目上下文拼在（压缩后剩余的）第一条用户消息前面。
         # 两者都只影响发送内容，不改动状态里的消息
         history = inject_updates(history)
+        history = inject_todo_reminders(history)
         history = inject_context(history, project_text(state["messages"], cut))
         messages = [SystemMessage(system_prompt() + summary_block(summary)), *history]
         response = invoke_with_retry(model, messages, config)
@@ -383,6 +413,8 @@ def build_agent_graph(
         # 阶段 2：执行
         results: list[ToolMessage] = []
         state_updates: dict[str, Any] = {}
+        todo_calls = state.get("todo_calls_since_update", 0)
+        todo_nudge_sent = state.get("todo_nudge_sent", False)
 
         def execute(call: dict) -> tuple[ToolMessage, dict | None]:
             if cancel_event.is_set():
@@ -406,7 +438,18 @@ def build_agent_graph(
                     results.append(message)
                     if state_update:
                         state_updates.update(state_update)
-        return {**state_updates, "messages": results}
+                    if message.name == "todo_write":
+                        if message.status == "success":
+                            todo_calls, todo_nudge_sent = 0, False
+                    else:
+                        todo_calls += 1
+        todos = state_updates.get("todos", state.get("todos", []))
+        if todos and any(item["status"] != "completed" for item in todos):
+            if todo_calls >= todo_nudge_calls and not todo_nudge_sent:
+                results[-1] = with_todo_reminder(results[-1], "nudge", todos)
+                todo_nudge_sent = True
+        return {**state_updates, "messages": results,
+                "todo_calls_since_update": todo_calls, "todo_nudge_sent": todo_nudge_sent}
 
     def route(state: AgentState) -> str:
         if cancel_event.is_set():

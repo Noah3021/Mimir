@@ -152,12 +152,14 @@ class TurnRunner:
         except Exception:
             logger.exception("修复中断的工具调用失败")
 
-        payload: Any = {"messages": [self._user_message(user_input)]}
+        payload: Any = None
         always_allow: set[str] = set()
         interrupted, error = False, None
         try:
             while True:
                 self._check_cancel()
+                if payload is None:
+                    payload = {"messages": [self._user_message(user_input)]}
                 self._stream(payload, config)
                 self._check_cancel()
                 interrupts = rt.pending_interrupts()
@@ -198,15 +200,19 @@ class TurnRunner:
     def _user_message(self, user_input: str) -> HumanMessage:
         # 项目说明（MIMIR.md）在会话中途变化时，把最新内容记在本轮用户消息上，发送时附带提醒
         from .project_context import PROJECT_UPDATE_KEY
+        from .todo import with_todo_reminder
         update = None
         try:
             update = self.rt.check_project_update()
         except Exception:
             logger.exception("检查项目说明更新失败")
-        if not update:
-            return HumanMessage(user_input)
-        self.emit(ProjectUpdated(file=update["file"], deleted=not update["text"]))
-        return HumanMessage(user_input, additional_kwargs={PROJECT_UPDATE_KEY: update})
+        kwargs = {}
+        if update:
+            self.emit(ProjectUpdated(file=update["file"], deleted=not update["text"]))
+            kwargs[PROJECT_UPDATE_KEY] = update
+        message = HumanMessage(user_input, additional_kwargs=kwargs)
+        snapshot = self.rt.take_todo_snapshot()
+        return with_todo_reminder(message, "snapshot", snapshot) if snapshot else message
 
     def _stream(self, payload: Any, config: dict) -> None:
         modes = ["messages", "updates", "custom"] if self.streaming else ["updates", "custom"]

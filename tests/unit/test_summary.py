@@ -11,6 +11,7 @@ from mimir.summary import (
     render_message,
     split_chunks,
     summary_block,
+    todo_summary_block,
 )
 
 
@@ -81,3 +82,15 @@ def test_summary_block():
     block = summary_block("  内容  ")
     assert SUMMARY_HEADING in block
     assert block.endswith("内容")
+
+
+def test_summary_request_receives_full_current_todos():
+    todos = [{"content": f"任务 {i}：" + "完整描述" * 20, "status": "pending"} for i in range(30)]
+    block = todo_summary_block(todos)
+    _, request = build_summary_request("旧摘要", "历史中的工具参数已截短", 500, todos=todos)
+    assert block in request.content
+    assert all(item["content"] in request.content for item in todos)
+    assert "以此为准" in block and "各项状态" in request.content
+    _, cleared = build_summary_request("旧清单", "清空了任务", 500, todos=[])
+    assert "清单为空" in cleared.content
+    assert todo_summary_block(None) == ""

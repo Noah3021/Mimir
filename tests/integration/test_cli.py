@@ -73,6 +73,26 @@ def out(app: AgentCLI) -> str:
     return app.console.file.getvalue()
 
 
+def test_history_and_transcript_keep_todo_reminders_internal(app):
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from mimir.todo import TODO_REMINDER_KEY, with_todo_reminder
+
+    todos = [{"content": "只在提醒中的任务", "status": "pending"}]
+    messages = [
+        with_todo_reminder(HumanMessage("用户正文"), "snapshot", todos),
+        tool_call("read_file", {"path": "a.txt"}, "read"),
+        with_todo_reminder(ToolMessage("工具结果", tool_call_id="read", name="read_file"), "nudge", todos),
+    ]
+    app.rt.graph.update_state(app.rt.run_config(), {"messages": messages}, as_node="tools")
+    app.rt.sync_transcript()
+    app.handle_command("/history")
+    transcript = app.rt.transcript.path(app.rt.thread_id).read_text(encoding="utf-8")
+    assert "用户正文" in out(app) and "工具结果" in out(app)
+    for text in (out(app), transcript):
+        assert TODO_REMINDER_KEY not in text and "<system-reminder>" not in text
+        assert "只在提醒中的任务" not in text
+
+
 def answers(monkeypatch, app, *replies):
     """依次回答 console.input 的提问。"""
     it = iter(replies)

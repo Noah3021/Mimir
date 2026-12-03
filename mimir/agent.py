@@ -54,6 +54,7 @@ class AgentRuntime:
         self._prompt_cache: tuple[tuple[str, str], str] | None = None
         # 项目上下文缓存：键为会话 ID。每个会话只收集一次（快照），会话内保持不变
         self._project_cache: tuple[str, ProjectContext] | None = None
+        self._todo_snapshot_pending = False
         self.thread_id = SessionStore.new_session_id()
         self.tool_ctx.session_id = self.thread_id
         self.model_name = ""
@@ -97,6 +98,7 @@ class AgentRuntime:
             max_stream_retries=self.settings.agent.stream_retries,
             on_usage=self._extra_calls.append,  # 摘要请求不进入消息历史，单独记录用量
             cancel_event=self.tool_ctx.cancel_event,
+            todo_nudge_calls=self.settings.agent.todo_nudge_calls,
         )
         self.model_name = name
         logger.info("使用模型 %s (%s)，推理强度 %s", name, mc.model, self.reasoning_for(name))
@@ -192,6 +194,14 @@ class AgentRuntime:
         values = self.state().values or {}
         return list(values.get("todos", []))
 
+    def take_todo_snapshot(self) -> list[dict] | None:
+        """恢复后的第一条用户消息取一次当前清单。"""
+        if not self._todo_snapshot_pending:
+            return None
+        todos = self.todos()
+        self._todo_snapshot_pending = False
+        return todos or None
+
     def pending_interrupts(self) -> list:
         st = self.state()
         ints = getattr(st, "interrupts", None)
@@ -212,6 +222,7 @@ class AgentRuntime:
         return len(tool_msgs)
 
     def new_session(self) -> str:
+        self._todo_snapshot_pending = False
         self.thread_id = SessionStore.new_session_id()
         self.tool_ctx.session_id = self.thread_id
         self.tool_ctx.reset_session()
@@ -225,6 +236,7 @@ class AgentRuntime:
         self.thread_id = thread_id
         self.tool_ctx.session_id = thread_id
         self.tool_ctx.reset_session()
+        self._todo_snapshot_pending = True
 
     def record_turn(self, user_input: str) -> None:
         title = " ".join(user_input.split())[:40] or "(空)"
