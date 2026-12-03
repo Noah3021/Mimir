@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
+from langgraph.errors import GraphBubbleUp
 
 from mimir.graph import (
     _adapt_for_profile,
+    _execute_tool_call,
     _normalize_decision,
     context_state,
     extract_chunk,
@@ -108,3 +111,23 @@ def test_adapt_for_profile():
 def test_context_state_defaults():
     assert context_state({}) == ("", 0, 0)
     assert context_state({"summary": "s", "summary_cut": 3, "clear_before": 2}) == ("s", 3, 2)
+
+
+def test_tool_control_flow_propagates_and_restores_call_id():
+    from mimir.tools._common import current_tool_call_id
+
+    @tool
+    def bubble() -> str:
+        """抛出图控制流异常。"""
+        assert current_tool_call_id.get() == "c1"
+        raise GraphBubbleUp("暂停")
+
+    token = current_tool_call_id.set("outer")
+    try:
+        with pytest.raises(GraphBubbleUp, match="暂停"):
+            _execute_tool_call(
+                {"name": "bubble", "args": {}, "id": "c1"}, {"bubble": bubble}, (True, ""), 8000,
+            )
+        assert current_tool_call_id.get() == "outer"
+    finally:
+        current_tool_call_id.reset(token)

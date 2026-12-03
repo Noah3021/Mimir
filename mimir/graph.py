@@ -128,6 +128,44 @@ def _to_text(output: Any) -> tuple[str, bool]:
         return str(output), False
 
 
+def _execute_tool_call(
+    call: dict,
+    tools_by_name: dict[str, BaseTool],
+    decision: tuple[bool, str],
+    max_output_chars: int,
+) -> tuple[ToolMessage, dict | None]:
+    """执行一次调用，返回工具消息与成功时的状态更新，状态由调用方统一合并。"""
+    from .tools._common import ToolResult, current_tool_call_id, truncate_output
+
+    name, call_id = call["name"], call["id"]
+    approved, feedback = decision
+    if not approved:
+        content = "用户拒绝执行此操作。"
+        content += f"用户反馈：{feedback}" if feedback else "请询问用户下一步怎么做，不要重复尝试相同操作。"
+        return ToolMessage(content, tool_call_id=call_id, name=name, status="error"), None
+    tool = tools_by_name.get(name)
+    if tool is None:
+        return ToolMessage(f"错误：不存在工具 {name}", tool_call_id=call_id, name=name, status="error"), None
+
+    state_update = None
+    token = current_tool_call_id.set(call_id)
+    try:
+        result = tool.invoke(call["args"])
+        output, is_error = _to_text(result)
+        status = "error" if is_error else "success"
+        if isinstance(result, ToolResult) and not is_error:
+            state_update = result.state_update
+    except GraphBubbleUp:
+        raise
+    except Exception as e:  # 工具异常反馈给模型，而不是中断整个对话
+        logger.exception("工具 %s 执行失败", name)
+        output, status = f"工具执行出错：{type(e).__name__}: {e}", "error"
+    finally:
+        current_tool_call_id.reset(token)
+    output = truncate_output(output, max_output_chars)
+    return ToolMessage(output, tool_call_id=call_id, name=name, status=status), state_update
+
+
 def _normalize_decision(decision: Any) -> tuple[bool, str]:
     if isinstance(decision, dict):
         return bool(decision.get("approved")), str(decision.get("feedback") or "")
@@ -296,8 +334,6 @@ def build_agent_graph(
         return {"messages": [response]}
 
     def tools_node(state: AgentState):
-        from .tools._common import current_tool_call_id, truncate_output
-
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
 
@@ -310,32 +346,15 @@ def build_agent_graph(
 
         # 阶段 2：执行
         results: list[ToolMessage] = []
+        state_updates: dict[str, Any] = {}
         for tc in calls:
-            name, call_id = tc["name"], tc["id"]
-            approved, feedback = decisions.get(call_id, (True, ""))
-            if not approved:
-                content = "用户拒绝执行此操作。"
-                content += f"用户反馈：{feedback}" if feedback else "请询问用户下一步怎么做，不要重复尝试相同操作。"
-                results.append(ToolMessage(content, tool_call_id=call_id, name=name, status="error"))
-                continue
-            tool = tools_by_name.get(name)
-            if tool is None:
-                results.append(ToolMessage(f"错误：不存在工具 {name}", tool_call_id=call_id, name=name, status="error"))
-                continue
-            token = current_tool_call_id.set(call_id)
-            try:
-                text, is_error = _to_text(tool.invoke(tc["args"]))
-                output, status = text, ("error" if is_error else "success")
-            except GraphBubbleUp:
-                raise
-            except Exception as e:  # 工具异常反馈给模型，而不是中断整个对话
-                logger.exception("工具 %s 执行失败", name)
-                output, status = f"工具执行出错：{type(e).__name__}: {e}", "error"
-            finally:
-                current_tool_call_id.reset(token)
-            output = truncate_output(output, max_tool_output_chars)
-            results.append(ToolMessage(output, tool_call_id=call_id, name=name, status=status))
-        return {"messages": results}
+            message, state_update = _execute_tool_call(
+                tc, tools_by_name, decisions.get(tc["id"], (True, "")), max_tool_output_chars,
+            )
+            results.append(message)
+            if state_update:
+                state_updates.update(state_update)
+        return {**state_updates, "messages": results}
 
     def route(state: AgentState) -> str:
         last = state["messages"][-1]

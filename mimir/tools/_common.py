@@ -43,7 +43,7 @@ class ToolResult:
     text: 返回给模型的文本。
     is_error: 是否为“可预期的失败”（参数不合法、文件不存在、未读先改等）。
         tools_node 据此把 ToolMessage 的 status 设为 error，供将来的死循环检测统计连续失败次数。
-    state_update: 需要合并进图状态的更新（阶段 5 的 todo_write 用；本阶段先定义好字段，tools_node 先不处理）。
+    state_update: 成功时由 tools_node 按原调用顺序合并进图状态的更新；错误结果中的更新不生效。
     """
     text: str
     is_error: bool = False

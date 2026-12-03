@@ -4,8 +4,10 @@ from __future__ import annotations
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
 
+from mimir.tools._common import ToolResult
 from tests.conftest import SYSTEM_PROMPT
 from tests.fakes import ScriptedChatModel, run_config, tool_call, tool_calls
 
@@ -136,3 +138,82 @@ def test_tool_result_is_error_sets_status_error(make_graph):
     r = {m.tool_call_id: m for m in out["messages"] if isinstance(m, ToolMessage)}
     assert r["c1"].status == "error" and r["c1"].content == "错误：文件不存在：x.txt"
     assert r["c2"].status == "success" and r["c2"].content == "好的"
+
+
+@pytest.mark.parametrize("first_error, last_error, expected_summary, expected_cut", [
+    (False, False, "第二次更新", 1),
+    (False, True, "第一次更新", 1),
+    (True, False, "第二次更新", 0),
+    (True, True, "原摘要", 0),
+])
+def test_tool_state_updates_order_and_checkpoint(
+    make_graph, first_error, last_error, expected_summary, expected_cut,
+):
+    executed = []
+    updates = [{"summary": "第一次更新", "summary_cut": 1}, {"summary": "第二次更新"}]
+    errors = [first_error, last_error]
+
+    @tool
+    def update_summary(index: int) -> ToolResult:
+        """返回摘要状态更新。"""
+        executed.append(index)
+        return ToolResult(f"更新 {index}", is_error=errors[index], state_update=updates[index])
+
+    @tool
+    def plain_mapping() -> dict:
+        """返回普通字典，不更新图状态。"""
+        return {"summary": "普通字典"}
+
+    model = ScriptedChatModel(script=[tool_calls(
+        ("update_summary", {"index": 0}, "first"),
+        ("boom", {}, "failed"),
+        ("update_summary", {"index": 1}, "last"),
+        ("plain_mapping", {}, "plain"),
+    ), "完成"])
+    saver = InMemorySaver()
+    tools = [update_summary, boom, plain_mapping]
+    graph = make_graph(model, tools=tools, checkpointer=saver)
+    out = graph.invoke({"messages": [HumanMessage("更新摘要")], "summary": "原摘要"}, run_config())
+
+    assert executed == [0, 1]
+    assert out["summary"] == expected_summary
+    assert out.get("summary_cut", 0) == expected_cut
+    results = [m for m in out["messages"] if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in results] == ["first", "failed", "last", "plain"]
+    assert [m.status for m in results] == [
+        "error" if first_error else "success", "error", "error" if last_error else "success", "success",
+    ]
+    assert results[-1].content == '{"summary": "普通字典"}'
+    restored = make_graph(ScriptedChatModel(), tools=tools, checkpointer=saver)
+    saved = restored.get_state(run_config()).values
+    assert saved["summary"] == expected_summary
+    assert saved.get("summary_cut", 0) == expected_cut
+
+
+def test_tool_call_context_isolated_after_success_and_error(make_graph):
+    from mimir.tools._common import current_tool_call_id
+
+    observed = []
+
+    @tool
+    def probe(fail: bool = False) -> str:
+        """记录当前调用身份。"""
+        observed.append(current_tool_call_id.get())
+        if fail:
+            raise ValueError("失败")
+        return current_tool_call_id.get()
+
+    model = ScriptedChatModel(script=[tool_calls(
+        ("probe", {}, "first"), ("probe", {"fail": True}, "failed"), ("probe", {}, "last"),
+    ), "完成"])
+    token = current_tool_call_id.set("outer")
+    try:
+        out = ask(make_graph(model, tools=[probe]))
+        assert current_tool_call_id.get() == "outer"
+    finally:
+        current_tool_call_id.reset(token)
+    assert observed == ["first", "failed", "last"]
+    results = [m for m in out["messages"] if isinstance(m, ToolMessage)]
+    assert [(m.tool_call_id, m.status) for m in results] == [
+        ("first", "success"), ("failed", "error"), ("last", "success"),
+    ]
