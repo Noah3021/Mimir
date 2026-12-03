@@ -685,6 +685,8 @@ class AgentCLI:
             delete_session_tool_outputs(self.settings.tools.shell_output_dir, s.thread_id)
         except Exception:
             logger.exception("删除工具输出目录失败")
+        if background is not None:
+            background.discard_session(s.thread_id)
         self.listing = [x for x in self.listing if x.thread_id != s.thread_id]
         self.console.print("[green]已删除[/]")
         if s.thread_id == self.rt.thread_id:

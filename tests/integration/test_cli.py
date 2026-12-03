@@ -252,6 +252,8 @@ def test_delete_session_with_running_background_preserves_records_and_logs(app, 
     app.handle_command(f"/delete {original_id}")
     assert app.rt.store.find(original_id) == []
     assert not info.log_path.exists()
+    assert app.rt.tool_ctx.background.list_tasks() == []
+    assert tools["shell_output"].invoke({"task_id": info.task_id}).is_error
 
 
 def test_run_turn_approval_allow(app, models, monkeypatch, workspace):

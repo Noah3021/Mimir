@@ -685,6 +685,14 @@ class BackgroundTasks:
         with self._lock:
             return len(self._active)
 
+    def discard_session(self, session_id: str) -> None:
+        """移除来源会话已经结束的任务记录。"""
+        with self._lock:
+            self._tasks = {
+                task_id: task for task_id, task in self._tasks.items()
+                if task.session_id != session_id or not task.finished.is_set()
+            }
+
     def read(self, task_id: str, filter: str = "") -> tuple[BackgroundTaskInfo, str, bool]:
         """返回任务快照、新增输出、是否因环形缓冲覆盖而省略过内容。"""
         try:

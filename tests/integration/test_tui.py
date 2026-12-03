@@ -12,12 +12,14 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
+from mimir import cli as cli_mod
 from mimir.agent import AgentRuntime
 from mimir.cli import AgentCLI, banner_renderable
 from mimir.config import load_settings
 from mimir.tui import FixedInputUI, FooterState, cache_text, context_bar
 from mimir.usage import Usage
 from tests.fakes import ScriptedChatModel, tool_call, tool_calls
+from tests.unit.test_shell_process import _wait_for_file, _wait_pid_dead
 from tests.unit.test_tools_shell import _py_exec
 
 CONFIG = """
@@ -480,7 +482,7 @@ def test_background_count_updates_while_idle_and_survives_new_session(cli, model
     script = (
         "import pathlib, time\n"
         "print('ready', flush=True)\n"
-        f"while not pathlib.Path({str(gate)!r}).exists(): time.sleep(0.02)\n"
+        f"while not pathlib.Path({gate.as_posix()!r}).exists(): time.sleep(0.02)\n"
     )
     kind = cli.rt.tool_ctx.shell_spec.kind
     model.script = [tool_calls(
@@ -490,6 +492,8 @@ def test_background_count_updates_while_idle_and_survives_new_session(cli, model
     ), "两个任务已启动"]
 
     def check_two(ui, pipe):
+        first = cli.rt.tool_ctx.background.list_tasks()[0]
+        assert "ready" in _wait_for_file(first.log_path)
         assert wait_for(lambda: not ui.running and ui.footer_state.background_count == 2)
         assert "后台任务 2" in plain(ui._footer_fragments())
 
@@ -505,3 +509,23 @@ def test_background_count_updates_while_idle_and_survives_new_session(cli, model
 
     drive(cli, send("启动后台任务", 1), check_two, send("/new", 2), check_two,
           send("/tasks kill bg-2", 3), finish_while_idle)
+
+
+@pytest.mark.parametrize("keys", ["/exit\r", "\x03\x03", "\x04"], ids=["exit-command", "ctrl-c-twice", "ctrl-d"])
+def test_main_tui_exit_cleans_background(cli, monkeypatch, keys):
+    run = next(t for t in cli.rt.tools if t.name == "run_shell")
+    command = _py_exec(cli.rt.tool_ctx.shell_spec.kind, "import time; time.sleep(60)")
+    run.invoke({"command": command, "run_in_background": True})
+    info = cli.rt.tool_ctx.background.list_tasks()[0]
+
+    def exit_with_keys(ui, pipe):
+        pipe.send_text(keys)
+        assert wait_for(lambda: ui.exiting)
+
+    monkeypatch.setattr(cli_mod, "load_settings", lambda *a, **kw: cli.settings)
+    monkeypatch.setattr(cli_mod, "setup_logging", lambda settings: None)
+    monkeypatch.setattr(cli_mod, "_create_runtime", lambda *a: cli.rt)
+    monkeypatch.setattr(AgentCLI, "loop", lambda self: drive(self, exit_with_keys))
+    assert cli_mod.main([]) == 0
+    assert cli.rt.tool_ctx.background.running_count() == 0
+    assert _wait_pid_dead(info.pid)

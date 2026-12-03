@@ -20,7 +20,7 @@ class ToolContext:
     rg_path: Path | None = None
     # 当前会话 ID，供工具输出落盘按会话分目录；AgentRuntime 在初始化 / 切换会话时同步更新
     session_id: str = ""
-    # 本轮中断信号：TurnRunner.run 开始时 clear，cancel() 时 set，子进程轮询以立刻中止
+    # 本轮中断信号：TurnRunner.run 开始时 clear，cancel() 时 set，前台子进程轮询以立刻中止
     cancel_event: threading.Event = field(default_factory=threading.Event)
     # Shell 会话状态（工作目录保持）与检测到的 ShellSpec
     shell: ShellSession | None = None

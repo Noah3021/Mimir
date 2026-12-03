@@ -121,10 +121,10 @@ def test_quick_failure_keeps_exit_code_and_unread_output(make_background, worksp
 
 def test_ring_buffer_is_bounded_and_log_remains_complete(make_background, workspace, tmp_path):
     manager = make_background()
-    payload = "中" * 400000
-    script = "import sys; sys.stdout.buffer.write(('中' * 400000).encode('utf-8')); sys.stdout.flush()"
+    payload = "中" * 4000000
+    script = "import sys; sys.stdout.buffer.write(('中' * 4000000).encode('utf-8')); sys.stdout.flush()"
     info = start(manager, workspace, tmp_path, script)
-    wait_finished(manager, info.task_id, timeout=10)
+    wait_finished(manager, info.task_id, timeout=20)
     state, text, omitted = manager.read(info.task_id)
     assert omitted is True
     assert 0 < len(text.encode("utf-8")) <= 1024 * 1024
@@ -157,6 +157,22 @@ def test_start_failure_releases_slot_and_removes_log(make_background, workspace,
         start(manager, workspace, tmp_path, "print('no')")
     assert manager.running_count() == 0 and manager.list_tasks() == []
     assert not list((tmp_path / "output").rglob("*.log"))
+
+
+def test_log_open_failure_does_not_start_process(make_background, workspace, tmp_path, monkeypatch):
+    manager = make_background()
+
+    def fail_log(**kwargs):
+        raise PermissionError("日志目录不可写")
+
+    def unexpected_spawn(*args, **kwargs):
+        raise AssertionError("日志打开失败时不应启动进程")
+
+    monkeypatch.setattr("mimir.tools.shell.tempfile.NamedTemporaryFile", fail_log)
+    monkeypatch.setattr("mimir.tools.shell._spawn_process", unexpected_spawn)
+    with pytest.raises(PermissionError, match="日志目录不可写"):
+        start(manager, workspace, tmp_path, "print('no')")
+    assert manager.running_count() == 0 and manager.list_tasks() == []
 
 
 def test_stop_and_close_kill_process_tree(make_background, workspace, tmp_path):
