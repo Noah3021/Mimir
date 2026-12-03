@@ -187,6 +187,11 @@ class AgentRuntime:
         values = self.state().values or {}
         return list(values.get("messages", []))
 
+    def todos(self) -> list[dict]:
+        """读取当前会话的任务清单，尚无清单的会话返回空列表。"""
+        values = self.state().values or {}
+        return list(values.get("todos", []))
+
     def pending_interrupts(self) -> list:
         st = self.state()
         ints = getattr(st, "interrupts", None)

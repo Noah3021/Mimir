@@ -49,6 +49,7 @@ class AgentState(MessagesState):
     summary: str        # 早期对话摘要（拼接在系统提示词后面）
     summary_cut: int    # messages[:summary_cut] 已由摘要代替，不再发送
     clear_before: int   # messages[:clear_before] 中的大段工具输出发送时替换为占位文字
+    todos: list[dict]   # 当前会话的完整任务清单
 
 
 def message_text(msg: BaseMessage) -> str:

@@ -111,6 +111,48 @@ def test_new_session(rt):
     assert rt.tool_ctx.session_id == old
 
 
+def test_todos_follow_session_model_and_runtime_restart(rt, models):
+    assert rt.todos() == []
+    turn(rt, "已有会话")
+    assert "todos" not in rt.state().values and rt.todos() == []
+
+    first = [{"content": "读取代码", "status": "completed"}, {"content": "修改", "status": "in_progress"}]
+    models["m1"].script = [tool_call("todo_write", {"todos": first}), "已记录"]
+    turn(rt, "安排任务")
+    original_session = rt.thread_id
+    assert rt.todos() == first
+
+    rt.switch_model("m2")
+    assert rt.todos() == first
+    updated = [{"content": "验证修改", "status": "pending"}]
+    models["m2"].script = [tool_call("todo_write", {"todos": updated}), "已更新"]
+    turn(rt, "继续任务")
+    assert rt.todos() == updated
+
+    other_session = rt.new_session()
+    assert rt.todos() == []
+    other = [{"content": "另一个任务", "status": "pending"}]
+    models["m2"].script = [tool_call("todo_write", {"todos": other}), "已记录"]
+    turn(rt, "另一项任务")
+    assert rt.todos() == other
+    rt.resume_session(original_session)
+    assert rt.todos() == updated
+    rt.resume_session(other_session)
+    assert rt.todos() == other
+    models["m2"].script = [tool_call("todo_write", {"todos": []}), "已清空"]
+    turn(rt, "清空任务")
+    assert rt.todos() == []
+
+    reopened = AgentRuntime(rt.settings)
+    try:
+        reopened.resume_session(original_session)
+        assert reopened.todos() == updated
+        reopened.resume_session(other_session)
+        assert reopened.todos() == []
+    finally:
+        reopened.close()
+
+
 @pytest.mark.parametrize("operation", ["new", "resume"])
 def test_session_switch_keeps_background_and_resets_file_and_shell(rt, workspace, tmp_path, operation):
     turn(rt, "原会话")
