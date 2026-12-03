@@ -3,13 +3,14 @@
 界面只负责显示事件、回答危险操作确认，不直接接触 LangGraph。同一套执行逻辑可以配不同的界面：
 现在的逐行输出、输入框固定在底部的界面，以及以后的无头模式。
 
-中断：界面调用 `TurnRunner.cancel()`（可以从其他线程调用），执行方在收到下一段数据、
-或确认返回后停止，本轮以 `TurnEnd(interrupted=True)` 结束。在主线程运行时按 Ctrl+C
-产生的 KeyboardInterrupt 也按中断处理。
+中断：界面调用 `TurnRunner.cancel()`（可以从其他线程调用），模型输出或确认阶段停止请求；
+工具执行阶段先收尾并保存本批结果，再结束本轮。本轮以 `TurnEnd(interrupted=True)` 结束，
+KeyboardInterrupt 也按中断处理。
 """
 from __future__ import annotations
 
 import logging
+import signal
 import threading
 import time
 from collections.abc import Callable
@@ -158,6 +159,7 @@ class TurnRunner:
             while True:
                 self._check_cancel()
                 self._stream(payload, config)
+                self._check_cancel()
                 interrupts = rt.pending_interrupts()
                 if not interrupts:
                     break
@@ -168,6 +170,7 @@ class TurnRunner:
                     always_allow.add(value.get("tool", ""))
                 payload = Command(resume=decision)
         except (KeyboardInterrupt, TurnCancelled):
+            self.cancel()
             interrupted = True
         except Exception as e:
             from langgraph.errors import GraphRecursionError
@@ -209,22 +212,51 @@ class TurnRunner:
         modes = ["messages", "updates", "custom"] if self.streaming else ["updates", "custom"]
         self.emit(Status(THINKING))
         stream = self.rt.graph.stream(payload, config, stream_mode=modes)
+        previous_sigint = None
+
+        def defer_sigint() -> None:
+            nonlocal previous_sigint
+            if previous_sigint is None and threading.current_thread() is threading.main_thread():
+                previous_sigint = signal.signal(signal.SIGINT, lambda signum, frame: self.cancel())
+
+        def restore_sigint() -> None:
+            nonlocal previous_sigint
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
+                previous_sigint = None
+
         try:
+            if isinstance(payload, Command):
+                defer_sigint()
             for mode, data in stream:
-                self._check_cancel()
                 if mode == "messages":
                     chunk, meta = data
+                    if meta.get("langgraph_node") != "tools":
+                        restore_sigint()
+                        self._check_cancel()
                     if meta.get("langgraph_node") == "agent" and isinstance(chunk, (AIMessageChunk, AIMessage)):
                         self._emit_content(chunk)
                 elif mode == "custom" and isinstance(data, dict):
+                    if data.get("type") in {"retry", "compact"}:
+                        restore_sigint()
+                        self._check_cancel()
                     self._on_custom(data)
                 elif mode == "updates" and isinstance(data, dict):
+                    if "agent" in data:
+                        restore_sigint()
+                        if any(isinstance(m, AIMessage) and m.tool_calls
+                               for m in (data["agent"] or {}).get("messages", [])):
+                            defer_sigint()
+                    # 工具取消后仍消费节点结果，让图完成 checkpoint 后自然结束。
                     self._on_update(data)
                     self.rt.sync_transcript()  # 每个节点完成后立即追加，时间戳更准确
         finally:
-            close = getattr(stream, "close", None)
-            if close is not None:
-                close()
+            try:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
+            finally:
+                restore_sigint()
 
     def _emit_content(self, m: AIMessage | AIMessageChunk) -> None:
         reasoning, text = extract_chunk(m)
@@ -256,6 +288,8 @@ class TurnRunner:
                 continue
             msgs = value.get("messages") or []
             if node == "agent":
+                if self.cancelled:
+                    continue
                 for m in msgs:
                     if not isinstance(m, AIMessage):
                         continue

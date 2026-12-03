@@ -1,12 +1,18 @@
 """TurnRunner：一轮对话产生的事件、危险操作确认回调、中断和出错。"""
 from __future__ import annotations
 
+import signal
+import threading
+
 import pytest
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import tool
 
 from mimir import turn
 from mimir.agent import AgentRuntime
 from mimir.config import load_settings
-from tests.fakes import ScriptedChatModel, tool_call
+from mimir.tools._common import ToolResult, set_meta
+from tests.fakes import ScriptedChatModel, tool_call, tool_calls
 
 CONFIG = """
 agent:
@@ -167,9 +173,109 @@ def test_tool_output_streamed_and_cancel_interrupts_subprocess(rt, model):
     outputs = [e for e in events if isinstance(e, turn.ToolOutput)]
     assert outputs and outputs[0].call_id == "call-shell-1"
     assert "LIVE_READY" in "".join(e.text for e in outputs)
+    results = [m for m in rt.messages() if isinstance(m, ToolMessage)]
+    assert len(results) == 1 and results[0].tool_call_id == "call-shell-1"
+    assert results[0].status == "error" and "已被用户中断" in results[0].content
+    assert rt.state().next == () and len(model.calls) == 1
+    assert rt.repair_dangling_tool_calls() == 0
 
     # 下一轮开始时 cancel_event 自动清空，不影响后续执行
     model.script = ["恢复正常"]
     end2, _, _ = run(rt, "下一轮")
     assert not end2.interrupted
     assert not rt.tool_ctx.cancel_event.is_set()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_cancel_parallel_batch_preserves_completed_results(rt, model, workspace, streaming):
+    barrier = threading.Barrier(8)
+    lock = threading.Lock()
+    entered = []
+    writes = []
+    events = []
+
+    @tool
+    def write_step(index: int) -> ToolResult:
+        """写入当前步骤并返回状态更新。"""
+        writes.append(index)
+        (workspace / f"step-{index}.txt").write_text("完成", encoding="utf-8")
+        return ToolResult(f"写入 {index}", state_update={"summary": f"写入 {index}"})
+
+    @tool
+    def read_step(index: int) -> ToolResult:
+        """八个读取开始后取消，排队读取不应进入。"""
+        with lock:
+            entered.append(index)
+        barrier.wait(5)
+        if index == 0:
+            runner.cancel()
+        assert rt.tool_ctx.cancel_event.wait(5)
+        return ToolResult(f"读取 {index}", state_update={"summary": f"读取 {index}"})
+
+    set_meta(write_step, read_only=False)
+    set_meta(read_step, read_only=True)
+    rt.tools.extend([write_step, read_step])
+    rt.switch_model(rt.model_name)
+    calls = tool_calls(
+        ("write_step", {"index": 0}, "written"),
+        *(("read_step", {"index": i}, f"read-{i}") for i in range(12)),
+        ("write_step", {"index": 1}, "not-written"),
+    )
+    model.script = [calls, "不应请求"]
+    runner = turn.TurnRunner(rt, events.append, lambda value: ({"approved": True}, False), streaming=streaming)
+    end = runner.run("执行后取消")
+
+    assert end.interrupted and end.error is None
+    assert set(entered) == set(range(8))
+    assert writes == [0]
+    assert (workspace / "step-0.txt").read_text(encoding="utf-8") == "完成"
+    assert not (workspace / "step-1.txt").exists()
+    results = [m for m in rt.messages() if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in results] == ["written", *(f"read-{i}" for i in range(12)), "not-written"]
+    assert all(m.status == "success" for m in results[:9])
+    assert all(m.status == "error" and "未执行" in m.content for m in results[9:])
+    assert len([e for e in events if isinstance(e, turn.ToolResult)]) == 14
+    assert rt.state().values["summary"] == "读取 7"
+    assert rt.state().next == () and len(model.calls) == 1
+    assert rt.repair_dangling_tool_calls() == 0
+
+    model.script = ["继续"]
+    end2, _, _ = run(rt, "下一轮")
+    assert not end2.interrupted and end2.error is None
+    assert writes == [0] and len(model.calls) == 2
+
+
+@pytest.mark.parametrize("require_approval", [False, True])
+def test_sigint_during_tools_saves_results_and_restores_handler(rt, model, workspace, require_approval):
+    original_handler = signal.getsignal(signal.SIGINT)
+    written = []
+
+    @tool
+    def write_step(index: int) -> ToolResult:
+        """模拟工具执行期间的 Ctrl+C。"""
+        written.append(index)
+        (workspace / f"step-{index}.txt").write_text("完成", encoding="utf-8")
+        handler = signal.getsignal(signal.SIGINT)
+        assert handler is not original_handler and callable(handler)
+        handler(signal.SIGINT, None)
+        return ToolResult("写入完成", state_update={"summary": "已完成写入"})
+
+    set_meta(write_step, read_only=False)
+    rt.tools.append(write_step)
+    rt.switch_model(rt.model_name)
+    if require_approval:
+        rt.approval.required.add("write_step")
+    model.script = [tool_calls(
+        ("write_step", {"index": 0}, "written"), ("write_step", {"index": 1}, "cancelled"),
+    ), "不应请求"]
+    end, events, asked = run(rt, "写入时取消")
+
+    assert end.interrupted and end.error is None
+    assert written == [0] and not (workspace / "step-1.txt").exists()
+    assert len(asked) == (2 if require_approval else 0)
+    results = [m for m in rt.messages() if isinstance(m, ToolMessage)]
+    assert [(m.tool_call_id, m.status) for m in results] == [("written", "success"), ("cancelled", "error")]
+    assert rt.state().values["summary"] == "已完成写入"
+    assert rt.state().next == () and len(model.calls) == 1
+    assert len([e for e in events if isinstance(e, turn.ToolResult)]) == 2
+    assert signal.getsignal(signal.SIGINT) is original_handler

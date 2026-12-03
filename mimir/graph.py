@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import Any
 from collections.abc import Callable, Sequence
 
@@ -166,6 +169,30 @@ def _execute_tool_call(
     return ToolMessage(output, tool_call_id=call_id, name=name, status=status), state_update
 
 
+def _group_tool_calls(calls: Sequence[dict], tools_by_name: dict[str, BaseTool]) -> list[list[dict]]:
+    """连续只读调用并行成组，其余调用与消费日志游标的 shell_output 单独成组。"""
+    groups: list[list[dict]] = []
+    reads: list[dict] = []
+    for call in calls:
+        tool = tools_by_name.get(call["name"])
+        if tool is not None and (tool.metadata or {}).get("read_only") and call["name"] != "shell_output":
+            reads.append(call)
+        else:
+            if reads:
+                groups.append(reads)
+                reads = []
+            groups.append([call])
+    if reads:
+        groups.append(reads)
+    return groups
+
+
+def _cancelled_tool_result(call: dict) -> tuple[ToolMessage, None]:
+    return ToolMessage(
+        "操作已被用户中断，未执行。", tool_call_id=call["id"], name=call["name"], status="error",
+    ), None
+
+
 def _normalize_decision(decision: Any) -> tuple[bool, str]:
     if isinstance(decision, dict):
         return bool(decision.get("approved")), str(decision.get("feedback") or "")
@@ -216,6 +243,7 @@ def build_agent_graph(
     max_tool_output_chars: int = 8000,
     max_stream_retries: int = 5,
     on_usage: Callable[[AIMessage], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ):
     tools_by_name = {t.name: t for t in tools}
     model = llm.bind_tools(list(tools)) if tools else llm
@@ -223,6 +251,7 @@ def build_agent_graph(
     window = context_window or ctx.window
     tools_tokens = _tools_overhead(tools)
     clearing = ctx.clear_keep_turns > 0
+    cancel_event = cancel_event or threading.Event()
     # 新摘要的预估 token（摘要按 summary_chars 字控制长度，按最坏情况 1 字 1 token 计）
     summary_reserve = estimate_text_tokens(summary_block("中" * ctx.summary_chars))
 
@@ -271,6 +300,8 @@ def build_agent_graph(
 
     def route_in(state: AgentState) -> str:
         """进入 agent 前判断是否需要压缩（只在越过高水位时为真）。"""
+        if cancel_event.is_set():
+            return END
         p, _, _ = plan(state)
         _, cut, cb = context_state(state)
         return "compact" if (p.cut, p.clear_before) != (cut, cb) else "agent"
@@ -289,6 +320,8 @@ def build_agent_graph(
         return summary
 
     def compact_node(state: AgentState, config: RunnableConfig):
+        if cancel_event.is_set():
+            return {}
         p, high, low = plan(state)
         summary, cut, cb = context_state(state)
         update: dict[str, Any] = {"clear_before": p.clear_before}
@@ -319,6 +352,8 @@ def build_agent_graph(
         return update
 
     def agent_node(state: AgentState, config: RunnableConfig):
+        if cancel_event.is_set():
+            return {}
         summary, cut, cb = context_state(state)
         msgs = state["messages"]
         if cb:
@@ -347,16 +382,34 @@ def build_agent_graph(
         # 阶段 2：执行
         results: list[ToolMessage] = []
         state_updates: dict[str, Any] = {}
-        for tc in calls:
-            message, state_update = _execute_tool_call(
-                tc, tools_by_name, decisions.get(tc["id"], (True, "")), max_tool_output_chars,
+
+        def execute(call: dict) -> tuple[ToolMessage, dict | None]:
+            if cancel_event.is_set():
+                return _cancelled_tool_result(call)
+            return _execute_tool_call(
+                call, tools_by_name, decisions.get(call["id"], (True, "")), max_tool_output_chars,
             )
-            results.append(message)
-            if state_update:
-                state_updates.update(state_update)
+
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="mimir-tool") as executor:
+            for group in _group_tool_calls(calls, tools_by_name):
+                if len(group) == 1 or cancel_event.is_set():
+                    outputs = [execute(call) for call in group]
+                else:
+                    futures = [executor.submit(copy_context().run, execute, call) for call in group]
+                    outputs = []
+                    for call, future in zip(group, futures, strict=True):
+                        if cancel_event.is_set():
+                            future.cancel()
+                        outputs.append(_cancelled_tool_result(call) if future.cancelled() else future.result())
+                for message, state_update in outputs:
+                    results.append(message)
+                    if state_update:
+                        state_updates.update(state_update)
         return {**state_updates, "messages": results}
 
     def route(state: AgentState) -> str:
+        if cancel_event.is_set():
+            return END
         last = state["messages"][-1]
         return "tools" if isinstance(last, AIMessage) and last.tool_calls else END
 
@@ -364,8 +417,8 @@ def build_agent_graph(
     graph.add_node("compact", compact_node)
     graph.add_node("agent", agent_node)
     graph.add_node("tools", tools_node)
-    graph.add_conditional_edges(START, route_in, ["compact", "agent"])
+    graph.add_conditional_edges(START, route_in, ["compact", "agent", END])
     graph.add_edge("compact", "agent")
     graph.add_conditional_edges("agent", route, ["tools", END])
-    graph.add_conditional_edges("tools", route_in, ["compact", "agent"])
+    graph.add_conditional_edges("tools", route_in, ["compact", "agent", END])
     return graph.compile(checkpointer=checkpointer)

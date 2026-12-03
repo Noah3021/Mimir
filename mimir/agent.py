@@ -96,6 +96,7 @@ class AgentRuntime:
             max_tool_output_chars=self.settings.tools.max_output_chars,
             max_stream_retries=self.settings.agent.stream_retries,
             on_usage=self._extra_calls.append,  # 摘要请求不进入消息历史，单独记录用量
+            cancel_event=self.tool_ctx.cancel_event,
         )
         self.model_name = name
         logger.info("使用模型 %s (%s)，推理强度 %s", name, mc.model, self.reasoning_for(name))
