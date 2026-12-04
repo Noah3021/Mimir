@@ -16,6 +16,7 @@ from .prompts import render_system_prompt
 from .tools import build_tools
 from .tools.context import ToolContext
 from .tools.shell import cleanup_expired_tool_outputs
+from .tools.web import web_fetch_needs_approval
 from .transcript import TranscriptWriter, now_iso
 from .usage import Usage, UsageStore, summarize
 
@@ -38,7 +39,8 @@ class AgentRuntime:
         except Exception:
             logger.exception("清理过期工具输出文件失败")
         self.tools = build_tools(settings.tools, self.tool_ctx)
-        self.approval = ApprovalPolicy(settings.tools.require_approval, enabled=approval_enabled)
+        self.approval = ApprovalPolicy(settings.tools.require_approval, enabled=approval_enabled,
+                                       arg_rules={"web_fetch": web_fetch_needs_approval})
         self.store = SessionStore(settings.memory.db_path)
         self.usage = UsageStore(self.store.conn)
         self.transcript = TranscriptWriter(

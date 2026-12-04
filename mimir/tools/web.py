@@ -13,9 +13,13 @@ from urllib import request as urllib_request
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+from langchain_core.tools import BaseTool, tool
+from pydantic import BaseModel, Field
 
 from .. import __version__
 from ..config import ToolsConfig
+from ._common import ToolResult, fail, set_meta, truncate_output
+from .context import ToolContext
 
 _DROP_TAGS = {"script", "style", "nav", "footer", "noscript", "template", "svg", "iframe"}
 _VOID_TAGS = {
@@ -339,8 +343,12 @@ def _decode_fetch_body(data: bytes, content_type: str) -> str:
 
 def _wrap_external_data(text: str, source: str) -> str:
     source = source.replace('"', "%22")
-    text = re.sub(r"</external-data", r"<\\/external-data", text, flags=re.IGNORECASE)
+    text = _escape_external_data(text)
     return f'<external-data source="{source}">\n{text}\n</external-data>'
+
+
+def _escape_external_data(text: str) -> str:
+    return re.sub(r"</external-data", r"<\\/external-data", text, flags=re.IGNORECASE)
 
 
 def _request_failure(url: str, error: httpx.RequestError) -> FetchResult:
@@ -431,3 +439,73 @@ def fetch_url(
                     return result
             except httpx.RequestError as e:
                 return _request_failure(current, e)
+
+
+def web_fetch_needs_approval(args: dict) -> bool:
+    """超长 URL 或查询参数可能带出数据，转为人工确认。"""
+    url = str(args.get("url") or "")
+    if len(url) > 2000:
+        return True
+    try:
+        return len(urlsplit(url).query) > 500
+    except ValueError:
+        return False  # 无效 URL 由请求层报告，不需要用户确认。
+
+
+def _format_web_content(body: str, source: str, limit: int) -> ToolResult:
+    """先转义、再截断正文，给外部数据标签留足预算。"""
+    escaped = _escape_external_data(body)
+    budget = limit - len(_wrap_external_data("", source))
+    clipped = truncate_output(escaped, max(0, budget), keep="head")
+    if budget < 0 or len(clipped) > budget:
+        return fail("输出预算不足以容纳网页来源、闭合标签和截断提示，请增大 max_chars 或缩短 URL")
+    return ToolResult(_wrap_external_data(clipped, source))
+
+
+def build_web_tools(
+    cfg: ToolsConfig,
+    ctx: ToolContext | None = None,
+    *,
+    client: httpx.Client | None = None,
+    resolver: Callable = socket.getaddrinfo,
+) -> list[BaseTool]:
+    if not cfg.web_enabled:
+        return []
+    cache = (ctx if ctx is not None else ToolContext()).web_cache
+
+    class WebFetchArgs(BaseModel):
+        """网页地址与单次输出预算。"""
+
+        url: str = Field(min_length=1, description="要读取的 http / https 网页地址")
+        max_chars: int = Field(default=cfg.max_output_chars, gt=0, strict=True,
+                               description="返回的最大字符数，必须为正整数")
+
+    @tool(args_schema=WebFetchArgs)
+    def web_fetch(url: str, max_chars: int = cfg.max_output_chars) -> ToolResult:
+        """抓取网页，用于查文档、查报错和读取网页正文。HTML 转为 Markdown，结果在 <external-data> 中；默认拒绝访问内网或本机地址。"""  # noqa: E501
+        limit = min(max_chars, cfg.max_output_chars)
+        entry = cache.get(url)
+        if entry is None:
+            result = fetch_url(url, cfg=cfg, client=client, resolver=resolver)
+            if result.message:
+                if result.is_error and result.text:
+                    prefix = result.message.split("\n", 1)[0] + "\n"
+                    notice = "\n" + result.notice if result.notice else ""
+                    excerpt = _format_web_content(result.text[:500], result.url, limit - len(prefix) - len(notice))
+                    if excerpt.is_error:
+                        return excerpt
+                    return ToolResult(prefix + excerpt.text + notice, is_error=True)
+                return ToolResult(truncate_output(result.message, limit, keep="head"), is_error=result.is_error)
+            if result.content_type in {"text/html", "application/xhtml+xml"}:
+                body = html_to_markdown(result.text, result.url)
+            elif result.content_type == "application/json" or result.content_type.startswith("text/"):
+                body = result.text
+            else:
+                body = f"{result.content_type}，{result.size} 字节，不返回内容"
+            if result.notice:
+                body = result.notice + "\n\n" + body
+            entry = cache.put(url, result.url, body)
+        return _format_web_content(entry.body, entry.source, limit)
+
+    set_meta(web_fetch, read_only=True, approval_default=False)
+    return [web_fetch]

@@ -13,6 +13,7 @@ from mimir.approval import ApprovalPolicy
 from mimir.tools.collaboration import build_collaboration_tools
 from mimir.tools.context import ToolContext
 from mimir.tools.shell import build_shell_tools
+from mimir.tools.web import FetchResult, build_web_tools, web_fetch_needs_approval
 from tests.fakes import ScriptedChatModel, pending_interrupts, run_config, tool_call, tool_calls
 from tests.unit.test_tools_shell import _default_test_shell, _py_exec
 
@@ -244,3 +245,102 @@ def test_question_interrupt_is_independent_of_approval_switch(make_graph):
     )
     graph.invoke({"messages": [HumanMessage("需要选择")]}, CFG)
     assert pending_interrupts(graph, CFG)[0].value["type"] == "question"
+
+
+def test_long_web_urls_wait_for_all_approvals_without_replaying_side_effects(
+    make_graph, tools_config, tools, side_effects, monkeypatch,
+):
+    requested = []
+
+    def fetch(url, **kwargs):
+        requested.append(url)
+        return FetchResult(url, content_type="text/plain", text="文档正文")
+
+    monkeypatch.setattr("mimir.tools.web.fetch_url", fetch)
+    first_url = "https://example.com/?" + "q" * 501
+    second_url = "https://example.com/" + "x" * 2001
+    model = ScriptedChatModel(script=[tool_calls(
+        ("danger", {"n": 1}, "write"),
+        ("web_fetch", {"url": first_url}, "first-web"),
+        ("web_fetch", {"url": second_url}, "second-web"),
+    ), "完成"])
+    policy = ApprovalPolicy(["danger"], arg_rules={"web_fetch": web_fetch_needs_approval})
+    graph = make_graph(model, tools=[*tools, *build_web_tools(tools_config)], approval=policy)
+    graph.invoke({"messages": [HumanMessage("读取文档并写入")]}, CFG)
+    for call_id in ("write", "first-web", "second-web"):
+        assert pending_interrupts(graph, CFG)[0].value["id"] == call_id
+        assert side_effects == [] and requested == []
+        final = graph.invoke(Command(resume={"approved": call_id != "second-web"}), CFG)
+    assert side_effects == [1] and requested == [first_url]
+    messages = [m for m in final["messages"] if isinstance(m, ToolMessage)]
+    assert [(m.tool_call_id, m.status) for m in messages] == [
+        ("write", "success"), ("first-web", "success"), ("second-web", "error"),
+    ]
+    assert messages[1].content.endswith("</external-data>")
+    assert pending_interrupts(graph, CFG) == [] and len(model.calls) == 2
+
+
+@pytest.mark.parametrize("long_url,enabled,allowed,required,interrupts", [
+    (False, True, False, False, False),
+    (True, True, False, False, True),
+    (True, False, False, False, False),
+    (True, True, True, False, False),
+    (False, True, False, True, True),
+    (True, True, False, True, True),
+])
+def test_web_url_approval_obeys_switch_session_allow_and_required_list(
+    make_graph, tools_config, monkeypatch, long_url, enabled, allowed, required, interrupts,
+):
+    requested = []
+
+    def fetch(url, **kwargs):
+        requested.append(url)
+        return FetchResult(url, content_type="text/plain", text="正文")
+
+    monkeypatch.setattr("mimir.tools.web.fetch_url", fetch)
+    url = "https://example.com/" + ("?" + "q" * 501 if long_url else "doc")
+    policy = ApprovalPolicy(["web_fetch"] if required else [], enabled=enabled,
+                            arg_rules={"web_fetch": web_fetch_needs_approval})
+    if allowed:
+        policy.allow("web_fetch")
+    model = ScriptedChatModel(script=[tool_call("web_fetch", {"url": url}, "web"), "完成"])
+    graph = make_graph(model, tools=build_web_tools(tools_config), approval=policy)
+    final = graph.invoke({"messages": [HumanMessage("读取文档")]}, CFG)
+    assert bool(pending_interrupts(graph, CFG)) is interrupts
+    if interrupts:
+        assert requested == []
+        final = graph.invoke(Command(resume={"approved": True}), CFG)
+    assert requested == [url]
+    message = next(m for m in final["messages"] if isinstance(m, ToolMessage))
+    assert message.status == "success" and message.content.endswith("</external-data>")
+
+
+def test_invalid_web_budget_does_not_request_approval_or_fetch(make_graph, tools_config, monkeypatch):
+    monkeypatch.setattr("mimir.tools.web.fetch_url", lambda *a, **kw: pytest.fail("无效参数不应抓取网页"))
+    url = "https://example.com/" + "x" * 2001
+    model = ScriptedChatModel(script=[tool_call("web_fetch", {"url": url, "max_chars": 0}, "web"), "完成"])
+    graph = make_graph(model, tools=build_web_tools(tools_config),
+                       approval=ApprovalPolicy([], arg_rules={"web_fetch": web_fetch_needs_approval}))
+    final = graph.invoke({"messages": [HumanMessage("读取文档")]}, CFG)
+    assert pending_interrupts(graph, CFG) == []
+    message = next(m for m in final["messages"] if isinstance(m, ToolMessage))
+    assert message.status == "error" and "max_chars" in message.content
+
+
+@pytest.mark.parametrize("http_error", [False, True])
+def test_web_wrapper_survives_graph_final_output_limit(make_graph, tools_config, monkeypatch, http_error):
+    cfg = dataclasses.replace(tools_config, max_output_chars=200)
+    url = "https://example.com/doc"
+
+    def fetch(url, **kwargs):
+        return FetchResult(url, content_type="text/plain", text="正文" * 5000,
+                           message="错误：HTTP 500 Internal Server Error" if http_error else "", is_error=http_error)
+
+    monkeypatch.setattr("mimir.tools.web.fetch_url", fetch)
+    model = ScriptedChatModel(script=[tool_call("web_fetch", {"url": url, "max_chars": 5000}, "web"), "完成"])
+    graph = make_graph(model, tools=build_web_tools(cfg), max_tool_output_chars=200)
+    final = graph.invoke({"messages": [HumanMessage("读取网页")]}, CFG)
+    message = next(m for m in final["messages"] if isinstance(m, ToolMessage))
+    assert message.status == ("error" if http_error else "success")
+    assert len(message.content) <= 200 and message.content.endswith("</external-data>")
+    assert message.content.count("</external-data>") == 1

@@ -19,6 +19,7 @@ from mimir import cli as cli_mod
 from mimir.agent import AgentRuntime
 from mimir.cli import AgentCLI, banner_renderable
 from mimir.config import load_settings
+from mimir.tools.web import FetchResult
 from mimir.tui import FixedInputUI, FooterState, cache_text, context_bar
 from mimir.usage import Usage
 from tests.fakes import ScriptedChatModel, tool_call, tool_calls
@@ -801,6 +802,35 @@ def test_question_todos_shell_queue_and_stream_fit_terminal(cli, rows, columns):
     assert sum(ui._region_heights().values()) + ui._input_height() + 3 <= rows
     ui.cancel_question()
     assert future.done() and ui.buffer.text == "草稿"
+
+
+@pytest.mark.parametrize("rows,columns", [(30, 100), (12, 32), (7, 20)])
+def test_long_web_url_approval_and_call_wrap_without_breaking_input(cli, model, monkeypatch, rows, columns):
+    url = "https://example.com/" + "x" * 2050 + "?END"
+    requested = []
+
+    def fetch(url, **kwargs):
+        requested.append(url)
+        return FetchResult(url, content_type="text/plain", text="文档正文")
+
+    monkeypatch.setattr("mimir.tools.web.fetch_url", fetch)
+    model.script = [tool_call("web_fetch", {"url": url}, "web"), "文档已读取"]
+
+    def approve(ui, pipe):
+        pipe.send_text("读取文档\r")
+        assert wait_for(lambda: ui.approval is not None)
+        assert requested == []
+        assert sum(ui._region_heights().values()) + ui._input_height() + 3 <= rows
+        pipe.send_text("1")
+        assert ui.wait_idle(1)
+        assert wait_for(lambda: ui.approval is None and not ui.running)
+        pipe.send_text("保留草稿")
+        assert wait_for(lambda: ui.buffer.text == "保留草稿")
+        assert sum(ui._region_heights().values()) + ui._input_height() + 3 <= rows
+
+    text = drive(cli, approve, output=RecordingOutput(rows=rows, columns=columns))
+    assert requested == [url] and "文档已读取" in text
+    assert url in "".join(text.split())
 
 
 @pytest.mark.parametrize("interrupt", [False, True], ids=["continue-and-question", "interrupt-shell"])

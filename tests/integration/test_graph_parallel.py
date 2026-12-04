@@ -13,6 +13,7 @@ from mimir.graph import _group_tool_calls
 from mimir.tools._common import ToolResult, current_tool_call_id, set_meta
 from mimir.tools.context import ToolContext
 from mimir.tools.shell import build_shell_tools
+from mimir.tools.web import FetchResult, build_web_tools
 from tests.fakes import ScriptedChatModel, run_config, tool_calls
 from tests.unit.test_tools_background import wait_finished
 from tests.unit.test_tools_shell import _default_test_shell, _py_exec
@@ -173,6 +174,57 @@ def test_parallel_exception_does_not_cancel_other_reads(make_graph):
     assert [(m.tool_call_id, m.status) for m in results] == [("bad", "error"), ("ok", "success")]
     assert results[1].content == "读取成功"
     assert out["messages"][-1].content == "完成"
+
+
+def test_web_fetches_run_in_parallel_and_keep_result_order(make_graph, tools_config, monkeypatch):
+    barrier = threading.Barrier(2)
+    second_done = threading.Event()
+    finished = []
+
+    def fetch(url, **kwargs):
+        barrier.wait(5)
+        if url.endswith("/first"):
+            assert second_done.wait(5)
+        finished.append(url)
+        if url.endswith("/second"):
+            second_done.set()
+        return FetchResult(url, content_type="text/plain", text=url.rsplit("/", 1)[1])
+
+    monkeypatch.setattr("mimir.tools.web.fetch_url", fetch)
+    urls = ["https://example.com/first", "https://example.com/second"]
+    calls = tool_calls(*(("web_fetch", {"url": url}, str(i)) for i, url in enumerate(urls)))
+    graph = make_graph(ScriptedChatModel(script=[calls, "完成"]), tools=build_web_tools(tools_config))
+    final = graph.invoke({"messages": [HumanMessage("读取两份文档")]}, run_config())
+    messages = [m for m in final["messages"] if isinstance(m, ToolMessage)]
+    assert finished == urls[::-1]
+    assert [m.tool_call_id for m in messages] == ["0", "1"]
+    assert all(m.status == "success" and url in m.content for m, url in zip(messages, urls, strict=True))
+
+
+def test_web_cancellation_skips_requests_not_started(make_graph, tools_config, monkeypatch):
+    ctx = ToolContext()
+    barrier = threading.Barrier(8)
+    requested = []
+
+    def fetch(url, **kwargs):
+        requested.append(url)
+        barrier.wait(5)
+        if url.endswith("/0"):
+            ctx.cancel_event.set()
+        assert ctx.cancel_event.wait(5)
+        return FetchResult(url, content_type="text/plain", text="已读取")
+
+    monkeypatch.setattr("mimir.tools.web.fetch_url", fetch)
+    urls = [f"https://example.com/{i}" for i in range(10)]
+    calls = tool_calls(*(("web_fetch", {"url": url}, str(i)) for i, url in enumerate(urls)))
+    graph = make_graph(ScriptedChatModel(script=[calls]), tools=build_web_tools(tools_config, ctx),
+                       cancel_event=ctx.cancel_event)
+    final = graph.invoke({"messages": [HumanMessage("抓取时中断")]}, run_config())
+    messages = [m for m in final["messages"] if isinstance(m, ToolMessage)]
+    assert set(requested) == set(urls[:8])
+    assert [m.tool_call_id for m in messages] == [str(i) for i in range(10)]
+    assert all(m.status == "success" for m in messages[:8])
+    assert all(m.status == "error" and "中断" in m.content for m in messages[8:])
 
 
 def test_consecutive_shell_output_consumes_log_in_call_order(make_graph, tools_config, tmp_path):

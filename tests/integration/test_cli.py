@@ -672,3 +672,21 @@ def test_approval_panel_new_file_content_not_colored_as_diff(app):
 def test_approval_panel_run_shell_unchanged(app):
     text = _render(app, app.approval_panel({"tool": "run_shell", "args": {"command": "echo hi"}}))
     assert "命令：" in text and "echo hi" in text
+
+
+@pytest.mark.parametrize("kind,required,warning", [
+    ("path", False, True), ("query", False, True), ("short", True, False),
+])
+def test_web_approval_panel_displays_full_url_and_rule_reason(app, kind, required, warning):
+    url = "https://example.com/" + ({"path": "x" * 2100, "query": "?" + "q" * 501, "short": "doc"}[kind])
+    if required:
+        app.rt.approval.required.add("web_fetch")
+    app.console.width = 32
+    text = _render(app, app.approval_panel({"tool": "web_fetch", "args": {"url": url}}))
+    assert url in "".join(ch for ch in text if ch not in " \n│")
+    details = app._format_args("web_fetch", {"url": url}).renderables
+    assert details[1].plain == url
+    assert ("可能在向外发送数据" in "".join(item.plain for item in details)) is warning
+    if warning:
+        assert f"URL 过长（{len(url)} 字符）" in details[2].plain
+        assert f"查询参数过长（{501 if kind == 'query' else 0} 字符）" in details[2].plain

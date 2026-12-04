@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
@@ -33,6 +34,7 @@ from .graph import extract_chunk, message_text
 from .usage import Usage, fmt_tokens, format_usage_line, usage_of
 from . import turn
 from .turn import TurnRunner
+from .tools.web import web_fetch_needs_approval
 
 logger = logging.getLogger("mimir")
 
@@ -111,7 +113,10 @@ def tool_call_text(tc: dict) -> Text:
     brief = None
     if isinstance(args, dict):
         brief = next((str(args[k]) for k in _BRIEF_KEYS if args.get(k) not in (None, "")), None)
-    brief = short(brief if brief is not None else (args or ""))
+    if tc.get("name") == "web_fetch" and isinstance(args, dict):
+        brief = str(args.get("url") or "")
+    else:
+        brief = short(brief if brief is not None else (args or ""))
     out = Text.assemble(("● ", "magenta"), (tc.get("name", "?"), "bold"), ("(", "dim"), brief, (")", "dim"))
     if tc.get("name") == "run_shell" and isinstance(args, dict):
         desc = str(args.get("description") or "").strip()
@@ -576,6 +581,17 @@ class AgentCLI:
                 items.append(Text.assemble(("说明：", "bold"), desc))
             items.append(Text("命令：", style="bold"))
             items.append(Syntax(str(args.get("command", "")), "bash", word_wrap=True))
+            return Group(*items)
+        if tool == "web_fetch":
+            url = str(args.get("url") or "")
+            items = [Text("URL：", style="bold"), Text(url, overflow="fold")]
+            if not self.rt.approval.requires(tool) and web_fetch_needs_approval(args):
+                try:
+                    query_length = len(urlsplit(url).query)
+                except ValueError:
+                    query_length = 0
+                items.append(Text(f"URL 过长（{len(url)} 字符）或查询参数过长（{query_length} 字符），"
+                                  "可能在向外发送数据", style="yellow"))
             return Group(*items)
         return Text(clip_lines(json.dumps(args, ensure_ascii=False, indent=2, default=str)))
 
