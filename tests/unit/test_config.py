@@ -90,6 +90,19 @@ def test_default_model_must_exist(cfg_dir, workspace):
         load(cfg_dir, BASE.replace("default_model: m1", "default_model: m9"), workspace)
 
 
+def test_todo_nudge_calls_default_and_override(cfg_dir, workspace):
+    assert load(cfg_dir, BASE, workspace).agent.todo_nudge_calls == 10
+    text = BASE.replace("agent:\n", "agent:\n  todo_nudge_calls: 3\n")
+    assert load(cfg_dir, text, workspace).agent.todo_nudge_calls == 3
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "true", "1.5", "bad"])
+def test_todo_nudge_calls_requires_positive_integer(cfg_dir, workspace, value):
+    text = BASE.replace("agent:\n", f"agent:\n  todo_nudge_calls: {value}\n")
+    with pytest.raises(ConfigError, match="agent.todo_nudge_calls"):
+        load(cfg_dir, text, workspace)
+
+
 def test_relative_paths_resolve_against_config_dir(cfg_dir, workspace):
     s = load(cfg_dir, BASE + "memory:\n  db_path: data/x.db\n", workspace)
     assert s.memory.db_path == (cfg_dir / "data" / "x.db").resolve()

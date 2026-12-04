@@ -54,6 +54,7 @@ class AgentRuntime:
         self._prompt_cache: tuple[tuple[str, str], str] | None = None
         # 项目上下文缓存：键为会话 ID。每个会话只收集一次（快照），会话内保持不变
         self._project_cache: tuple[str, ProjectContext] | None = None
+        self._todo_snapshot_pending = False
         self.thread_id = SessionStore.new_session_id()
         self.tool_ctx.session_id = self.thread_id
         self.model_name = ""
@@ -96,6 +97,8 @@ class AgentRuntime:
             max_tool_output_chars=self.settings.tools.max_output_chars,
             max_stream_retries=self.settings.agent.stream_retries,
             on_usage=self._extra_calls.append,  # 摘要请求不进入消息历史，单独记录用量
+            cancel_event=self.tool_ctx.cancel_event,
+            todo_nudge_calls=self.settings.agent.todo_nudge_calls,
         )
         self.model_name = name
         logger.info("使用模型 %s (%s)，推理强度 %s", name, mc.model, self.reasoning_for(name))
@@ -186,6 +189,19 @@ class AgentRuntime:
         values = self.state().values or {}
         return list(values.get("messages", []))
 
+    def todos(self) -> list[dict]:
+        """读取当前会话的任务清单，尚无清单的会话返回空列表。"""
+        values = self.state().values or {}
+        return list(values.get("todos", []))
+
+    def take_todo_snapshot(self) -> list[dict] | None:
+        """恢复后的第一条用户消息取一次当前清单。"""
+        if not self._todo_snapshot_pending:
+            return None
+        todos = self.todos()
+        self._todo_snapshot_pending = False
+        return todos or None
+
     def pending_interrupts(self) -> list:
         st = self.state()
         ints = getattr(st, "interrupts", None)
@@ -193,19 +209,42 @@ class AgentRuntime:
             ints = [i for t in st.tasks for i in getattr(t, "interrupts", ())]
         return list(ints)
 
-    def repair_dangling_tool_calls(self) -> int:
-        """上一轮被中断时，可能留下没有结果的工具调用，补上“已取消”的结果，否则接口会报错。"""
+    def repair_dangling_tool_calls(
+        self,
+        *,
+        answered_questions: dict[str, dict] | None = None,
+        unanswered_question_id: str | None = None,
+    ) -> int:
+        """补齐中断轮次里未完成的工具调用，保留已经收到的问题回答。"""
         msgs = self.messages()
         if not msgs or not isinstance(msgs[-1], AIMessage) or not msgs[-1].tool_calls:
             return 0
-        tool_msgs = [
-            ToolMessage("操作已被用户中断，未执行。", tool_call_id=tc["id"], name=tc["name"], status="error")
-            for tc in msgs[-1].tool_calls
-        ]
+        from .tools.collaboration import AskUserArgs, question_answer, question_answer_json
+
+        answered_questions = answered_questions or {}
+        tool_msgs = []
+        for tc in msgs[-1].tool_calls:
+            call_id, name = tc["id"], tc["name"]
+            if name == "ask_user" and call_id in answered_questions:
+                args = AskUserArgs.model_validate(tc["args"])
+                answer = question_answer(args, answered_questions[call_id])
+                tool_msgs.append(ToolMessage(
+                    question_answer_json(answer), tool_call_id=call_id, name=name,
+                ))
+            elif name == "ask_user" and call_id == unanswered_question_id:
+                tool_msgs.append(ToolMessage(
+                    question_answer_json({"selected": [], "text": "用户未回答"}),
+                    tool_call_id=call_id, name=name, status="error",
+                ))
+            else:
+                tool_msgs.append(ToolMessage(
+                    "操作已被用户中断，未执行。", tool_call_id=call_id, name=name, status="error",
+                ))
         self.graph.update_state(self.run_config(), {"messages": tool_msgs}, as_node="tools")
         return len(tool_msgs)
 
     def new_session(self) -> str:
+        self._todo_snapshot_pending = False
         self.thread_id = SessionStore.new_session_id()
         self.tool_ctx.session_id = self.thread_id
         self.tool_ctx.reset_session()
@@ -219,6 +258,7 @@ class AgentRuntime:
         self.thread_id = thread_id
         self.tool_ctx.session_id = thread_id
         self.tool_ctx.reset_session()
+        self._todo_snapshot_pending = True
 
     def record_turn(self, user_input: str) -> None:
         title = " ".join(user_input.split())[:40] or "(空)"

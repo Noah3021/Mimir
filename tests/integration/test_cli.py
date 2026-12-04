@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -73,6 +74,26 @@ def out(app: AgentCLI) -> str:
     return app.console.file.getvalue()
 
 
+def test_history_and_transcript_keep_todo_reminders_internal(app):
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from mimir.todo import TODO_REMINDER_KEY, with_todo_reminder
+
+    todos = [{"content": "只在提醒中的任务", "status": "pending"}]
+    messages = [
+        with_todo_reminder(HumanMessage("用户正文"), "snapshot", todos),
+        tool_call("read_file", {"path": "a.txt"}, "read"),
+        with_todo_reminder(ToolMessage("工具结果", tool_call_id="read", name="read_file"), "nudge", todos),
+    ]
+    app.rt.graph.update_state(app.rt.run_config(), {"messages": messages}, as_node="tools")
+    app.rt.sync_transcript()
+    app.handle_command("/history")
+    transcript = app.rt.transcript.path(app.rt.thread_id).read_text(encoding="utf-8")
+    assert "用户正文" in out(app) and "工具结果" in out(app)
+    for text in (out(app), transcript):
+        assert TODO_REMINDER_KEY not in text and "<system-reminder>" not in text
+        assert "只在提醒中的任务" not in text
+
+
 def answers(monkeypatch, app, *replies):
     """依次回答 console.input 的提问。"""
     it = iter(replies)
@@ -89,7 +110,7 @@ def test_unknown_command(app):
 def test_help_lists_commands(app, cmd):
     app.handle_command(cmd)
     text = out(app)
-    for c in ("/new", "/resume", "/usage", "/tasks", "/exit"):
+    for c in ("/new", "/resume", "/usage", "/tasks", "/todos", "/exit"):
         assert c in text
 
 
@@ -109,11 +130,57 @@ def test_tools_command_shows_read_only_column(app):
 
 
 @pytest.mark.parametrize("cmd", [
-    "/tools", "/config", "/usage", "/model", "/think", "/sessions", "/history", "/tasks",
+    "/tools", "/config", "/usage", "/model", "/think", "/sessions", "/history", "/tasks", "/todos",
 ])
 def test_info_commands_do_not_fail(app, cmd):
     app.handle_command(cmd)
     assert "命令执行失败" not in out(app)
+
+
+def test_todos_command_shows_empty_and_full_ordered_list(app):
+    app.handle_command("/todos")
+    assert "当前没有任务清单" in out(app)
+
+    todos = [
+        {"content": "第一步完整描述", "status": "pending"},
+        {"content": "第二步完整描述", "status": "in_progress"},
+        {"content": "第三步已完成", "status": "completed"},
+    ]
+    app.rt.graph.update_state(app.rt.run_config(), {"todos": todos}, as_node="tools")
+    app.handle_command("/todos")
+    text = out(app)
+    assert "第一步完整描述" in text and "第二步完整描述" in text and "第三步已完成" in text
+    assert text.index("第一步完整描述") < text.index("第二步完整描述") < text.index("第三步已完成")
+    assert "待做" in text and "进行中" in text and "已完成" in text
+    assert "/todos" in app.completion_words()
+
+
+def test_todos_follow_new_resume_and_model_switch(app, models):
+    from langchain_core.messages import HumanMessage
+    from mimir.todo import todo_reminder_of
+
+    thread_id = app.rt.thread_id
+    todos = [{"content": "恢复后继续的任务", "status": "in_progress"}]
+    app.rt.graph.update_state(app.rt.run_config(), {
+        "todos": todos, "todo_calls_since_update": 7, "todo_nudge_sent": True,
+    }, as_node="tools")
+    app.rt.store.touch(thread_id, "任务会话", app.rt.model_name)
+
+    app.handle_command("/model m2")
+    assert app.rt.todos() == todos
+    assert app.rt.state().values["todo_calls_since_update"] == 7
+    assert app.rt.state().values["todo_nudge_sent"] is True
+
+    app.handle_command("/new")
+    assert app.rt.todos() == []
+    app.handle_command(f"/resume {thread_id}")
+    assert app.rt.todos() == todos
+    assert app.rt._todo_snapshot_pending is True
+
+    models["m2"].script = ["已继续"]
+    app.run_turn("继续任务")
+    message = next(m for m in app.rt.messages() if isinstance(m, HumanMessage) and m.content == "继续任务")
+    assert todo_reminder_of(message) == {"kind": "snapshot", "todos": todos}
 
 
 def test_command_exception_is_reported(app, monkeypatch):
@@ -287,10 +354,126 @@ def test_run_turn_model_error_is_reported(app, models):
     assert "出错：RuntimeError: 接口挂了" in out(app)
 
 
+def test_line_question_flow_creates_todo_answers_and_displays_completion(app, models, monkeypatch):
+    from langchain_core.messages import ToolMessage
+
+    pending = [{"content": "完成逐行问题流程", "status": "in_progress"}]
+    completed = [{"content": "完成逐行问题流程", "status": "completed"}]
+    models["m1"].script = [
+        tool_call("todo_write", {"todos": pending}, "todo-start"),
+        tool_call("ask_user", {
+            "question": "采用哪种方案？",
+            "options": [{"label": "方案甲", "description": "按第一种方式继续"},
+                        {"label": "方案乙", "description": "按第二种方式继续"}],
+        }, "question"),
+        tool_call("calculator", {"expression": "2+2"}, "calculation"),
+        tool_call("todo_write", {"todos": completed}, "todo-complete"),
+        "任务已完成",
+    ]
+    app.allow_questions = True
+    answers(monkeypatch, app, "2")
+
+    app.run_turn("建立清单并继续")
+    question = next(m for m in app.rt.messages() if isinstance(m, ToolMessage) and m.tool_call_id == "question")
+    assert json.loads(question.content) == {"selected": ["方案乙"], "text": ""}
+    assert "清单已更新" in out(app)
+    assert "采用哪种方案？" in out(app)
+    assert "按第一种方式继续" in out(app) and "按第二种方式继续" in out(app)
+
+    app.handle_command("/todos")
+    assert "完成逐行问题流程" in out(app) and "已完成" in out(app)
+    assert "任务已完成" in out(app)
+
+
+def test_line_question_supports_multi_select_and_other(app, monkeypatch):
+    answers(monkeypatch, app, "3,1", "兼容两种方式")
+    answer = app._ask_question({
+        "question": "可以组合选择吗？",
+        "options": [{"label": "方案甲", "description": "甲的说明"},
+                    {"label": "方案乙", "description": "乙的说明"}],
+        "multi_select": True,
+    })
+    assert answer == {"selected": ["方案甲"], "text": "兼容两种方式"}
+    assert "其他（自己输入）" in out(app)
+
+
 # ---------------- main() ----------------
 def test_main_single_prompt(config_file, workspace, capsys):
     assert main(["-c", str(config_file), "-w", str(workspace), "-p", "你好"]) == 0
     assert "来自 m1" in capsys.readouterr().out
+
+
+def _configure_question(model):
+    model.script = [tool_call("ask_user", {
+        "question": "选择一个方案",
+        "options": [{"label": "方案甲", "description": "第一种"},
+                    {"label": "方案乙", "description": "第二种"}],
+    }, "main-question"), "我会根据回答继续"]
+
+
+def _fake_stdin(monkeypatch, isatty):
+    class InputStream:
+        def isatty(self):
+            return isatty
+
+    monkeypatch.setattr(cli_mod.sys, "stdin", InputStream())
+
+
+def _question_result(model):
+    from langchain_core.messages import ToolMessage
+
+    return next(m for call in model.calls for m in call
+                if isinstance(m, ToolMessage) and m.name == "ask_user")
+
+
+def test_single_prompt_never_waits_for_questions_with_tty(config_file, workspace, models, monkeypatch, capsys):
+    _configure_question(models["m1"])
+    _fake_stdin(monkeypatch, True)
+    monkeypatch.setattr(AgentCLI, "_ask_question", lambda self, value: pytest.fail("-p must not wait"))
+
+    assert main(["-c", str(config_file), "-w", str(workspace), "-p", "选择方案"]) == 0
+    assert _question_result(models["m1"]).content == (
+        "当前无法询问用户，请根据已有信息自行做出合理选择，并在回答中说明你的假设"
+    )
+    assert "我会根据回答继续" in capsys.readouterr().out
+
+
+def test_pipe_mode_does_not_wait_for_questions(config_file, workspace, models, monkeypatch, capsys):
+    _configure_question(models["m1"])
+    _fake_stdin(monkeypatch, False)
+    monkeypatch.setattr(AgentCLI, "_ask_question", lambda self, value: pytest.fail("pipe input must not wait"))
+    inputs = iter(["选择方案"])
+
+    def input_line(self, prompt=""):
+        try:
+            return next(inputs)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr(Console, "input", input_line)
+    assert main(["-c", str(config_file), "-w", str(workspace)]) == 0
+    assert _question_result(models["m1"]).content == (
+        "当前无法询问用户，请根据已有信息自行做出合理选择，并在回答中说明你的假设"
+    )
+    assert "我会根据回答继续" in capsys.readouterr().out
+
+
+def test_interactive_line_mode_accepts_question_answer(config_file, workspace, models, monkeypatch, capsys):
+    _configure_question(models["m1"])
+    _fake_stdin(monkeypatch, True)
+    inputs = iter(["准备开始", "2"])
+
+    def input_line(self, prompt=""):
+        try:
+            return next(inputs)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr(Console, "input", input_line)
+    assert main(["-c", str(config_file), "-w", str(workspace)]) == 0
+    assert json.loads(_question_result(models["m1"]).content) == {"selected": ["方案乙"], "text": ""}
+    printed = capsys.readouterr().out
+    assert "选择一个方案" in printed and "第二种" in printed
 
 
 @pytest.mark.parametrize("last_reply", ["已启动", RuntimeError("模型失败")])

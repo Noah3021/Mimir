@@ -3,7 +3,7 @@
 画面分两块：
 - 上面是固定区：说完的内容（用户消息、回答、工具调用、命令输出）打印成普通的终端输出，之后不再改动，
   终端自带的滚动和复制都能用。打印时先擦掉底部的界面，打印完再重画（prompt_toolkit 的 run_in_terminal）。
-- 下面是动态区：正在流式输出的内容、等待动画和状态（或危险操作确认的选择框）、排队的消息、输入框、
+- 下面是动态区：正在流式输出的内容、等待动画和状态、审批或问题选择框、排队的消息、任务清单、输入框、
   底部状态栏，一直在原地刷新。
   界面不是全屏的：它从光标位置一直铺到终端底部，顶部用一块空白把输入框压在最下面。
 
@@ -40,6 +40,7 @@ from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.styles import Style
+from prompt_toolkit.utils import get_cwidth
 from rich.console import Console, ConsoleDimensions
 from rich.padding import Padding
 from rich.text import Text
@@ -81,7 +82,6 @@ APPROVAL_CHOICES = (
     ("本次运行始终允许 {tool}", True, True),
     ("拒绝", False, False),
 )
-APPROVAL_HEIGHT = len(APPROVAL_CHOICES) + 2  # 标题 + 选项 + 按键提示
 
 
 def context_bar(usage: tuple[int, int] | None, width: int = 20) -> StyleAndTextTuples:
@@ -126,6 +126,7 @@ class FooterState(NamedTuple):
 
 
 TOOL_OUTPUT_MAX_LINES = 5
+TODO_MAX_ITEMS = 6
 
 
 class _Approval:
@@ -135,6 +136,16 @@ class _Approval:
 
     def __init__(self, tool: str, future: concurrent.futures.Future):
         self.tool, self.future, self.selected = tool, future, 0
+
+
+class _Question:
+    """底部正在等待的问题，勾选项按原选项序号保存。"""
+
+    def __init__(self, value: dict, future: concurrent.futures.Future):
+        self.value, self.future = value, future
+        self.selected = 0
+        self.checked: set[int] = set()
+        self.other_input = False
 
 
 def approval_result_text(decision: dict, always: bool, tool: str, interrupted: bool = False) -> Text:
@@ -233,6 +244,10 @@ class DynamicPrinter:
             return
         self.ui.call(lambda: self.ui.append_tool_output(call_id, text))
 
+    def todos_updated(self, todos: list[dict]) -> None:
+        snapshot = [dict(item) for item in todos]
+        self.ui.call(lambda: self.ui.update_todos(snapshot))
+
     def discard(self) -> None:
         self.ui.call(self.ui.discard_stream)
 
@@ -259,6 +274,9 @@ class FixedInputUI:
         self._tool_out_cr = False
         self.pending: deque[str] = deque()  # 排队等待处理的输入
         self.approval: _Approval | None = None  # 正在等待的危险操作确认
+        self.question: _Question | None = None
+        self.todos = [dict(item) for item in cli.rt.todos()]
+        self._todos_hidden = False
         self._stash: Document | None = None  # 确认期间输入框用来写反馈，原来没发出去的内容先存起来
         self.status = THINKING
         self.running = False
@@ -283,11 +301,13 @@ class FixedInputUI:
             history=getattr(session, "history", None) or InMemoryHistory(),
             completer=WordCompleter(cli.completion_words(), ignore_case=True, sentence=True),
             # 只在输入斜杠命令时边输边补全
-            complete_while_typing=Condition(lambda: self.buffer.text.startswith("/")),
+            complete_while_typing=Condition(
+                lambda: self.question is None and self.buffer.text.startswith("/"),
+            ),
         )
         self.input_window = Window(
             BufferControl(self.buffer),
-            height=Dimension(min=1, max=10),
+            height=lambda: Dimension.exact(self._input_height()),
             dont_extend_height=True,
             wrap_lines=True,
             get_line_prefix=lambda line, wrap: [("class:prompt", "› ")] if line == 0 and wrap == 0 else [("", "  ")],
@@ -314,15 +334,23 @@ class FixedInputUI:
                                        legacy_windows=False)
         self.cli.printer = DynamicPrinter(self, self.cli.settings.cli.show_reasoning)
         old_approver, self.cli.approver = self.cli.approver, self.ask_approval
+        old_questioner, self.cli.questioner = self.cli.questioner, self.ask_question
         try:
             self.app.run(pre_run=self._pre_run)
         finally:
+            self.exiting = True
+            self.interrupt()
+            self.resolve_question(None)
+            self.resolve_approval({"approved": False})
             self.loop = None
-            self.cli.console, self.cli.printer = self.real_console, old_printer
-            self.cli.approver = old_approver
             for f in list(self._waiting):
                 if not f.done():
                     f.set_exception(EOFError("界面已退出"))
+            self.queue.put(None)
+            if self.worker.is_alive():
+                self.worker.join(2)
+            self.cli.console, self.cli.printer = self.real_console, old_printer
+            self.cli.approver, self.cli.questioner = old_approver, old_questioner
         self.real_console.print("[dim]再见！[/]")
 
     def _pre_run(self) -> None:
@@ -473,6 +501,10 @@ class FixedInputUI:
         self._tool_out_cr = False
 
     def _tool_output_lines(self) -> list[str]:
+        limit = self._region_heights()["tool_output"]
+        return self._raw_tool_output_lines()[-limit:] if limit else []
+
+    def _raw_tool_output_lines(self) -> list[str]:
         raw = [*self._tool_out_lines, *([self._tool_out_cur] if self._tool_out_cur else [])]
         if not raw:
             return []
@@ -506,7 +538,7 @@ class FixedInputUI:
         self.current = None
 
     def _stream_lines(self) -> list[str]:
-        width, rows = self.term_size()
+        width = self.term_size()[0]
         segs = [*self.flushing, *([self.current] if self.current and self.current.buf.strip() else [])]
         lines: list[str] = []
         for seg in segs:
@@ -515,10 +547,146 @@ class FixedInputUI:
                 seg._lines = self._render_ansi(stream_renderable(seg.mode, seg.buf), width).rstrip("\n").split("\n")
                 seg._key = key
             lines.extend(seg._lines)
-        # 动态区不能超过一屏，否则顶部滚出屏幕后无法擦除
-        extra = (APPROVAL_HEIGHT if self.approval is not None else 0) + len(self._tool_output_lines())
-        limit = max(3, rows - 6 - len(self.pending) - self.buffer.document.line_count - extra)
-        return lines[-limit:]
+        limit = self._region_heights()["stream"]
+        return lines[-limit:] if limit else []
+
+    def update_todos(self, todos: list[dict]) -> None:
+        """（界面线程）保存工具更新或会话切换带来的清单快照。"""
+        self.todos = [dict(item) for item in todos]
+        self._todos_hidden = False
+
+    @staticmethod
+    def _one_line(text: str, width: int) -> str:
+        line = Text(text.replace("\n", " ").replace("\r", " ").expandtabs(4))
+        line.truncate(max(1, width), overflow="ellipsis")
+        return line.plain
+
+    def _input_height(self) -> int:
+        columns, rows = self.term_size()
+        width = max(1, columns - 2)
+        reserve = min(3, max(1, rows - 4)) if self.question is not None or self.approval is not None else 0
+        limit = min(10, max(1, rows - 3 - reserve))
+        return min(limit, sum(max(1, (get_cwidth(line) + width - 1) // width)
+                              for line in self.buffer.document.lines))
+
+    def _region_heights(self) -> dict[str, int]:
+        """按实际行数分配一屏空间，优先保留输入和当前问题。"""
+        available = max(0, self.term_size()[1] - 3 - self._input_height())
+        interaction = len(self._question_lines(available) if self.question is not None
+                          else self._approval_lines(available))
+        status = int((self.running or self.exiting) and not interaction and available > 0)
+        remaining = max(0, available - interaction - status)
+        has_stream = bool(self.flushing or (self.current and self.current.buf.strip()))
+        tool_lines = len(self._raw_tool_output_lines())
+        queued = len(self.pending)
+        count = len(self.todos) if not self._todos_hidden else 0
+        todo_rows = min(count, TODO_MAX_ITEMS) + int(count > TODO_MAX_ITEMS)
+        todos = min(todo_rows, max(0, remaining - int(has_stream) - int(bool(tool_lines)) - int(bool(queued))))
+        remaining -= todos
+        tool_output = min(tool_lines, max(0, remaining - int(has_stream) - int(bool(queued))))
+        remaining -= tool_output
+        queued = min(queued, max(0, remaining - int(has_stream)))
+        remaining -= queued
+        return {"stream": remaining if has_stream else 0, "tool_output": tool_output,
+                "interaction": interaction, "status": status, "queued": queued, "todos": todos}
+
+    def _todo_lines(self) -> list[StyleAndTextTuples]:
+        height = self._region_heights()["todos"]
+        if not height:
+            return []
+        width = self.term_size()[0]
+        order = {"in_progress": 0, "pending": 1, "completed": 2}
+        items = sorted(self.todos, key=lambda item: order[item["status"]])
+        visible = min(len(items), TODO_MAX_ITEMS, height)
+        if visible < len(items):
+            visible = min(visible, height - 1)
+        symbols = {"pending": "☐", "in_progress": "◐", "completed": "☑"}
+        lines = [[("class:choice-selected" if item["status"] == "in_progress" else "class:dim",
+                   self._one_line(f"  {symbols[item['status']]} {item['content']}", width))]
+                 for item in items[:visible]]
+        if visible < len(items):
+            lines.append([("class:dim", self._one_line(f"  …还有 {len(items) - visible} 项 · /todos 查看", width))])
+        return lines
+
+    @staticmethod
+    def _join_lines(lines: list[StyleAndTextTuples]) -> StyleAndTextTuples:
+        out: StyleAndTextTuples = []
+        for index, line in enumerate(lines):
+            if index:
+                out.append(("", "\n"))
+            out.extend(line)
+        return out
+
+    def _approval_lines(self, height: int | None = None) -> list[StyleAndTextTuples]:
+        ap = self.approval
+        if ap is None:
+            return []
+        width = self.term_size()[0]
+        lines: list[StyleAndTextTuples] = [
+            [("class:approval-title", self._one_line(f"  ⚠ 需要确认：{ap.tool}（详情见上方）", width))],
+        ]
+        for index, (label, _, _) in enumerate(APPROVAL_CHOICES):
+            selected = index == ap.selected
+            text = f"  {'❯' if selected else ' '} {index + 1}. {label.format(tool=ap.tool)}"
+            lines.append([("class:choice-selected" if selected else "class:choice", self._one_line(text, width))])
+        lines.append([("class:dim", self._one_line(
+            "  ↑↓ 选择 · Enter 确认 · 输入内容后回车 = 拒绝并反馈 · Esc 拒绝并中断", width,
+        ))])
+        if height is not None and len(lines) > height:
+            lines = [lines[0], lines[1 + ap.selected], lines[-1]][:height]
+        return lines
+
+    def _question_lines(self, height: int | None = None) -> list[StyleAndTextTuples]:
+        question = self.question
+        if question is None or height == 0:
+            return []
+        width = self.term_size()[0]
+        value = question.value
+        multi = value.get("multi_select", False)
+        options = [*value["options"], {"label": "其他（自己输入）", "description": "在输入框填写回答"}]
+        title = str(value["question"])
+
+        def option_line(index: int, *, compact: bool = False) -> StyleAndTextTuples:
+            option = options[index]
+            selected = index == question.selected
+            check = f"{'☑' if index in question.checked else '☐'} " if multi else ""
+            text = f"  {'❯' if selected else ' '} {index + 1}. {check}{option['label']}"
+            if compact:
+                text += f"：{option['description']}"
+            return [("class:choice-selected" if selected else "class:choice", self._one_line(text, width))]
+
+        lines: list[StyleAndTextTuples] = [
+            [("class:choice-selected", "  " + line.plain)]
+            for line in Text(title).wrap(self.real_console, max(1, width - 2))
+        ]
+        for index, option in enumerate(options):
+            lines.append(option_line(index))
+            lines.extend([[("class:dim", "     " + line.plain)]
+                          for line in Text(str(option["description"])).wrap(self.real_console, max(1, width - 5))])
+        hint = self._one_line("  ↑↓ 移动 · 空格/数字 勾选 · Enter 提交 · Esc 取消" if multi else
+                              "  ↑↓ 移动 · 数字/Enter 选择 · Esc 取消", width)
+        if question.other_input:
+            hint = self._one_line("  输入其他内容后按 Enter 提交 · Esc 取消", width)
+        lines.append([("class:dim", hint)])
+        if height is None or len(lines) <= height:
+            return lines
+        if height == 1:
+            return [[("class:choice-selected", self._one_line(
+                f"{title} · {question.selected + 1}. {options[question.selected]['label']}", width,
+            ))]]
+        compact = [[("class:choice-selected", self._one_line(title, width))]]
+        count = min(len(options), height - 1 if height == 2 else height - 2)
+        start = min(max(0, question.selected - count // 2), len(options) - count)
+        compact.extend(option_line(index, compact=True) for index in range(start, start + count))
+        if len(compact) < height:
+            compact.append([("class:dim", hint)])
+        return compact
+
+    def _interaction_lines(self) -> list[StyleAndTextTuples]:
+        height = self._region_heights()["interaction"]
+        if self.question is not None:
+            return self._question_lines(height)
+        return self._approval_lines(height)
 
     # ====================== 布局 ======================
     def _layout(self) -> FloatContainer:
@@ -535,13 +703,22 @@ class FixedInputUI:
                        height=lambda: Dimension.exact(len(self._tool_output_lines())), wrap_lines=False),
                 filter=Condition(lambda: bool(self._tool_output_lines())),
             ),
-            ConditionalContainer(Window(FormattedTextControl(self._approval_fragments), height=APPROVAL_HEIGHT),
-                                 filter=Condition(lambda: self.approval is not None)),
-            ConditionalContainer(Window(FormattedTextControl(self._status_fragments), height=1),
-                                 filter=Condition(lambda: (self.running or self.exiting) and self.approval is None)),
+            ConditionalContainer(
+                Window(FormattedTextControl(lambda: self._join_lines(self._interaction_lines())),
+                       height=lambda: Dimension.exact(len(self._interaction_lines())), wrap_lines=False),
+                filter=Condition(lambda: bool(self._interaction_lines())),
+            ),
+            ConditionalContainer(Window(FormattedTextControl(self._status_fragments), height=1, wrap_lines=False),
+                                 filter=Condition(lambda: bool(self._region_heights()["status"]))),
             ConditionalContainer(Window(FormattedTextControl(self._queued_fragments),
-                                        height=lambda: Dimension.exact(len(self.pending))),
-                                 filter=Condition(lambda: bool(self.pending))),
+                                        height=lambda: Dimension.exact(self._region_heights()["queued"]),
+                                        wrap_lines=False),
+                                 filter=Condition(lambda: bool(self._region_heights()["queued"]))),
+            ConditionalContainer(
+                Window(FormattedTextControl(lambda: self._join_lines(self._todo_lines())),
+                       height=lambda: Dimension.exact(len(self._todo_lines())), wrap_lines=False),
+                filter=Condition(lambda: bool(self._todo_lines())),
+            ),
             rule(),
             self.input_window,
             rule(),
@@ -559,27 +736,19 @@ class FixedInputUI:
         return [("class:spinner", f"{frame} "), ("class:status", self.status),
                 ("class:dim", f"  ({int(now - self.turn_started)}s · Esc 中断)")]
 
-    def _approval_fragments(self) -> StyleAndTextTuples:
-        ap = self.approval
-        if ap is None:
-            return []
-        out: StyleAndTextTuples = [("class:approval-title", f"  ⚠ 需要确认：{ap.tool}"),
-                                   ("class:dim", "（详情见上方）\n")]
-        for i, (label, _, _) in enumerate(APPROVAL_CHOICES):
-            sel = i == ap.selected
-            out.append(("class:choice-selected" if sel else "class:choice",
-                        f"  {'❯' if sel else ' '} {i + 1}. {label.format(tool=ap.tool)}\n"))
-        out.append(("class:dim", "  ↑↓ 选择 · Enter 确认 · 输入内容后回车 = 拒绝并反馈 · Esc 拒绝并中断"))
-        return out
-
     def _queued_fragments(self) -> StyleAndTextTuples:
         width = self.term_size()[0]
         out: StyleAndTextTuples = []
-        for i, item in enumerate(self.pending):
+        limit = self._region_heights()["queued"]
+        for i, item in enumerate(list(self.pending)[:limit]):
             if i:
                 out.append(("", "\n"))
             first = item.split("\n")[0]
-            out += [("class:dim", "  ⧗ 排队 "), ("class:queued", first[: max(width - 12, 10)])]
+            if i == limit - 1 and len(self.pending) > limit:
+                out.append(("class:dim", self._one_line(f"  …还有 {len(self.pending) - i} 条排队消息", width)))
+            else:
+                out += [("class:dim", "  ⧗ 排队 "),
+                        ("class:queued", self._one_line(first, max(1, width - 12)))]
         return out
 
     def _footer_fragments(self) -> StyleAndTextTuples:
@@ -611,7 +780,9 @@ class FixedInputUI:
 
         @kb.add("escape")
         def _(event):
-            if self.buffer.complete_state:
+            if self.question is not None:
+                self.cancel_question()
+            elif self.buffer.complete_state:
                 self.buffer.cancel_completion()
             elif self.approval is not None:
                 self.reject_and_interrupt()
@@ -621,14 +792,19 @@ class FixedInputUI:
         @kb.add("c-c")
         def _(event):
             now = time.monotonic()
-            if self.approval is not None:
+            if now - self._last_ctrl_c < 2:
+                self.request_exit()
+            elif self.question is not None:
+                self.cancel_question()
+                self._last_ctrl_c = now
+            elif self.approval is not None:
                 self.reject_and_interrupt()
+                self._last_ctrl_c = now
             elif self.running:
                 self.interrupt()
+                self._last_ctrl_c = now
             elif self.buffer.text:
                 self.buffer.reset()
-            elif now - self._last_ctrl_c < 2:
-                self.request_exit()
             else:
                 self._last_ctrl_c = now
                 self._set_hint("再按一次 Ctrl+C 退出", 2.0)
@@ -654,7 +830,28 @@ class FixedInputUI:
         for key, idx in (("1", 0), ("2", 1), ("3", 2)):
             kb.add(key, filter=approving & empty, eager=True)(lambda event, idx=idx: self.choose(idx))
 
-        kb.add("tab")(generate_completions)
+        questioning = Condition(lambda: self.question is not None)
+        selecting = questioning & empty & Condition(lambda: not self.question.other_input)
+
+        @kb.add("up", filter=questioning, eager=True)
+        def _(event):
+            self.move_question_choice(-1)
+
+        @kb.add("down", filter=questioning, eager=True)
+        def _(event):
+            self.move_question_choice(1)
+
+        for index in range(5):
+            kb.add(str(index + 1), filter=selecting, eager=True)(
+                lambda event, index=index: self.choose_question(index),
+            )
+
+        @kb.add(" ", filter=questioning & empty & Condition(lambda: self.question.value.get("multi_select", False)),
+                eager=True)
+        def _(event):
+            self.choose_question(self.question.selected)
+
+        kb.add("tab", filter=~questioning)(generate_completions)
 
         @kb.add("s-tab")
         def _(event):
@@ -673,7 +870,7 @@ class FixedInputUI:
         """
         with self._cv:
             busy = self._outstanding > 0
-        if busy or self.approval is not None:
+        if busy or self.approval is not None or self.question is not None:
             self._set_hint("回答期间不能切换审批，等这一轮结束后再按 Shift+Tab")
             return
         enable = not self.cli.rt.approval.enabled
@@ -686,6 +883,12 @@ class FixedInputUI:
 
     def submit(self) -> None:
         line = self.buffer.text.strip()
+        if self.question is not None:
+            if line.lower() in EXIT_WORDS:
+                self.request_exit()
+            else:
+                self.submit_question(line)
+            return
         if self.approval is not None:  # 确认期间：有输入就是拒绝并反馈，没有就选当前选项
             if line:
                 self.resolve_approval({"approved": False, "feedback": line})
@@ -715,7 +918,9 @@ class FixedInputUI:
         if self.exiting:
             return
         self.exiting = True
-        self.reject_and_interrupt() if self.approval is not None else self.interrupt()
+        self.interrupt()
+        self.resolve_question(None)
+        self.resolve_approval({"approved": False})
         self.pending.clear()
         while True:
             try:
@@ -769,6 +974,8 @@ class FixedInputUI:
         return decision, always
 
     def _open_approval(self, tool: str, fut: concurrent.futures.Future) -> None:
+        if fut.done():
+            return
         if self.exiting:  # 正在退出：不再询问，直接拒绝
             fut.set_result(({"approved": False}, False))
             return
@@ -801,12 +1008,98 @@ class FixedInputUI:
         self.interrupt()
         self.resolve_approval({"approved": False})
 
+    # ====================== 用户问题 ======================
+    def ask_question(self, value: dict) -> dict | None:
+        """（后台线程）等待底部问题框提交，界面退出时按未回答处理。"""
+        self.cli.printer.end()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self._waiting.add(fut)
+        try:
+            if self.loop is None:
+                return None
+            self.call(lambda: self._open_question(value, fut))
+            return fut.result()
+        except EOFError:
+            return None
+        finally:
+            self._waiting.discard(fut)
+
+    def _open_question(self, value: dict, fut: concurrent.futures.Future) -> None:
+        if fut.done():
+            return
+        if self.exiting:
+            fut.set_result(None)
+            return
+        self._stash = self.buffer.document
+        self.question = _Question(value, fut)
+        self.buffer.reset()
+
+    def move_question_choice(self, step: int) -> None:
+        question = self.question
+        if question is not None:
+            question.selected = (question.selected + step) % (len(question.value["options"]) + 1)
+            if not question.value.get("multi_select", False):
+                question.other_input = question.selected == len(question.value["options"])
+
+    def choose_question(self, index: int) -> None:
+        question = self.question
+        if question is None or not 0 <= index <= len(question.value["options"]):
+            return
+        question.selected = index
+        if question.value.get("multi_select", False):
+            question.checked.symmetric_difference_update({index})
+            question.other_input = len(question.value["options"]) in question.checked
+        elif index == len(question.value["options"]):
+            question.other_input = True
+        else:
+            self.resolve_question({"selected": [question.value["options"][index]["label"]], "text": ""})
+
+    def submit_question(self, text: str) -> None:
+        question = self.question
+        if question is None:
+            return
+        options = question.value["options"]
+        if question.value.get("multi_select", False):
+            selected = [option["label"] for index, option in enumerate(options) if index in question.checked]
+        elif question.other_input or question.selected == len(options):
+            question.other_input = True
+            selected = []
+        else:
+            selected = [options[question.selected]["label"]]
+        if question.other_input and not text:
+            self._set_hint("请在输入框填写其他内容")
+            return
+        if not selected and not text:
+            self._set_hint("请至少选择一项或填写其他内容")
+            return
+        self.resolve_question({"selected": selected, "text": text})
+
+    def resolve_question(self, answer: dict | None) -> None:
+        """（界面线程）释放等待中的回答，并恢复提问前的输入草稿。"""
+        question, self.question = self.question, None
+        if question is None:
+            return
+        self.buffer.document = self._stash or Document()
+        self._stash = None
+        if not question.future.done():
+            question.future.set_result(answer)
+        self.set_status(THINKING)
+
+    def cancel_question(self) -> None:
+        self.interrupt()
+        self.resolve_question(None)
+
     # ====================== 后台线程 ======================
     def _work(self) -> None:
         while True:
             item = self.queue.get()
             if item is None:
                 return
+            if self.exiting:
+                with self._cv:
+                    self._outstanding -= 1
+                    self._cv.notify_all()
+                continue
             self.call(lambda item=item: self._begin(item))
             try:
                 if item.startswith("/"):
@@ -827,6 +1120,8 @@ class FixedInputUI:
         if self.pending:
             self.pending.popleft()
         if not item.startswith("/"):
+            if self.todos and all(item["status"] == "completed" for item in self.todos):
+                self._todos_hidden = True
             self.running, self.turn_started, self.status = True, time.monotonic(), THINKING
 
     def _end(self, state: FooterState) -> None:

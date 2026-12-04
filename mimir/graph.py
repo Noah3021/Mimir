@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import Any
 from collections.abc import Callable, Sequence
 
@@ -26,6 +29,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
+from pydantic import ValidationError
 
 try:
     from langgraph.config import get_stream_writer
@@ -36,8 +40,9 @@ from .approval import ApprovalPolicy
 from .config import ContextConfig
 from .context import ContextPlan, estimate_message_tokens, estimate_text_tokens, history_budget, plan_context
 from .project_context import ProjectContext, inject_context, inject_updates, latest_update
-from .summary import build_summary_request, split_chunks, summary_block
+from .summary import build_summary_request, split_chunks, summary_block, todo_summary_block
 from .tool_clearing import clear_boundary, clear_old_tool_outputs
+from .todo import inject_todo_reminders, with_todo_reminder
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +51,9 @@ class AgentState(MessagesState):
     summary: str        # 早期对话摘要（拼接在系统提示词后面）
     summary_cut: int    # messages[:summary_cut] 已由摘要代替，不再发送
     clear_before: int   # messages[:clear_before] 中的大段工具输出发送时替换为占位文字
+    todos: list[dict]   # 当前会话的完整任务清单
+    todo_calls_since_update: int  # 上次成功更新清单之后的工具调用数
+    todo_nudge_sent: bool         # 当前更新周期是否已经提醒
 
 
 def message_text(msg: BaseMessage) -> str:
@@ -128,6 +136,68 @@ def _to_text(output: Any) -> tuple[str, bool]:
         return str(output), False
 
 
+def _execute_tool_call(
+    call: dict,
+    tools_by_name: dict[str, BaseTool],
+    decision: tuple[bool, str],
+    max_output_chars: int,
+) -> tuple[ToolMessage, dict | None]:
+    """执行一次调用，返回工具消息与成功时的状态更新，状态由调用方统一合并。"""
+    from .tools._common import ToolResult, current_tool_call_id, truncate_output
+
+    name, call_id = call["name"], call["id"]
+    approved, feedback = decision
+    if not approved:
+        content = "用户拒绝执行此操作。"
+        content += f"用户反馈：{feedback}" if feedback else "请询问用户下一步怎么做，不要重复尝试相同操作。"
+        return ToolMessage(content, tool_call_id=call_id, name=name, status="error"), None
+    tool = tools_by_name.get(name)
+    if tool is None:
+        return ToolMessage(f"错误：不存在工具 {name}", tool_call_id=call_id, name=name, status="error"), None
+
+    state_update = None
+    token = current_tool_call_id.set(call_id)
+    try:
+        result = tool.invoke(call["args"])
+        output, is_error = _to_text(result)
+        status = "error" if is_error else "success"
+        if isinstance(result, ToolResult) and not is_error:
+            state_update = result.state_update
+    except GraphBubbleUp:
+        raise
+    except Exception as e:  # 工具异常反馈给模型，而不是中断整个对话
+        logger.exception("工具 %s 执行失败", name)
+        output, status = f"工具执行出错：{type(e).__name__}: {e}", "error"
+    finally:
+        current_tool_call_id.reset(token)
+    output = truncate_output(output, max_output_chars)
+    return ToolMessage(output, tool_call_id=call_id, name=name, status=status), state_update
+
+
+def _group_tool_calls(calls: Sequence[dict], tools_by_name: dict[str, BaseTool]) -> list[list[dict]]:
+    """连续只读调用并行成组，其余调用与消费日志游标的 shell_output 单独成组。"""
+    groups: list[list[dict]] = []
+    reads: list[dict] = []
+    for call in calls:
+        tool = tools_by_name.get(call["name"])
+        if tool is not None and (tool.metadata or {}).get("read_only") and call["name"] != "shell_output":
+            reads.append(call)
+        else:
+            if reads:
+                groups.append(reads)
+                reads = []
+            groups.append([call])
+    if reads:
+        groups.append(reads)
+    return groups
+
+
+def _cancelled_tool_result(call: dict) -> tuple[ToolMessage, None]:
+    return ToolMessage(
+        "操作已被用户中断，未执行。", tool_call_id=call["id"], name=call["name"], status="error",
+    ), None
+
+
 def _normalize_decision(decision: Any) -> tuple[bool, str]:
     if isinstance(decision, dict):
         return bool(decision.get("approved")), str(decision.get("feedback") or "")
@@ -178,6 +248,9 @@ def build_agent_graph(
     max_tool_output_chars: int = 8000,
     max_stream_retries: int = 5,
     on_usage: Callable[[AIMessage], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    todo_nudge_calls: int = 10,
+    questions_enabled: bool = True,
 ):
     tools_by_name = {t.name: t for t in tools}
     model = llm.bind_tools(list(tools)) if tools else llm
@@ -185,6 +258,7 @@ def build_agent_graph(
     window = context_window or ctx.window
     tools_tokens = _tools_overhead(tools)
     clearing = ctx.clear_keep_turns > 0
+    cancel_event = cancel_event or threading.Event()
     # 新摘要的预估 token（摘要按 summary_chars 字控制长度，按最坏情况 1 字 1 token 计）
     summary_reserve = estimate_text_tokens(summary_block("中" * ctx.summary_chars))
 
@@ -216,31 +290,49 @@ def build_agent_graph(
                         "delay": delay, "error": f"{type(e).__name__}: {e}"})
                 time.sleep(delay)
 
+    def message_cost(message: BaseMessage) -> int:
+        return estimate_message_tokens(inject_todo_reminders(inject_updates([message]))[0])
+
+    def cleared_message_cost(message: BaseMessage) -> int:
+        return message_cost(clear_old_tool_outputs([message], 1, min_chars=ctx.clear_min_chars)[0])
+
     def plan(state: AgentState) -> tuple[ContextPlan, int, int]:
         summary, cut, cb = context_state(state)
-        msgs = inject_updates(state["messages"])  # 项目说明更新提醒计入对应用户消息的 token
+        msgs = state["messages"]
+        todos = state.get("todos", [])
+        snapshot_reserve = 0
+        if todos and msgs:
+            snapshot = with_todo_reminder(msgs[-1], "snapshot", todos)
+            snapshot_reserve = max(0, message_cost(snapshot) - message_cost(msgs[-1]))
         overhead = (estimate_text_tokens(system_prompt()) + tools_tokens
                     + estimate_text_tokens(project_text(state["messages"], cut)))
         high, low = history_budget(window, ctx.high, ctx.low, reserve=ctx.output_reserve, overhead=overhead)
         p = plan_context(
             msgs, high=high, low=low, cut=cut, clear_before=cb,
-            summary_tokens=estimate_text_tokens(summary_block(summary)), summary_reserve=summary_reserve,
-            cleared_cost=(lambda m: estimate_message_tokens(
-                clear_old_tool_outputs([m], 1, min_chars=ctx.clear_min_chars)[0])) if clearing else None,
+            summary_tokens=estimate_text_tokens(summary_block(summary)),
+            summary_reserve=summary_reserve + snapshot_reserve,
+            cost=message_cost,
+            cleared_cost=cleared_message_cost if clearing else None,
             clear_boundary=(lambda end: clear_boundary(msgs[:end], ctx.clear_keep_turns)) if clearing else None,
         )
         return p, high, low
 
     def route_in(state: AgentState) -> str:
         """进入 agent 前判断是否需要压缩（只在越过高水位时为真）。"""
+        if cancel_event.is_set():
+            return END
         p, _, _ = plan(state)
         _, cut, cb = context_state(state)
         return "compact" if (p.cut, p.clear_before) != (cut, cb) else "agent"
 
-    def summarize(previous: str, msgs: Sequence[BaseMessage], chunk_budget: int, config: RunnableConfig) -> str:
+    def summarize(
+        previous: str, msgs: Sequence[BaseMessage], chunk_budget: int, config: RunnableConfig,
+        todos: Sequence[dict] | None,
+    ) -> str:
         summary = previous
         for chunk in split_chunks(msgs, chunk_budget):
-            resp = invoke_with_retry(llm, build_summary_request(summary, chunk, ctx.summary_chars), config)
+            request = build_summary_request(summary, chunk, ctx.summary_chars, todos=todos)
+            resp = invoke_with_retry(llm, request, config)
             resp.response_metadata["agent_profile"] = profile
             if on_usage is not None:
                 on_usage(resp)
@@ -251,6 +343,8 @@ def build_agent_graph(
         return summary
 
     def compact_node(state: AgentState, config: RunnableConfig):
+        if cancel_event.is_set():
+            return {}
         p, high, low = plan(state)
         summary, cut, cb = context_state(state)
         update: dict[str, Any] = {"clear_before": p.clear_before}
@@ -262,16 +356,25 @@ def build_agent_graph(
         writer = _stream_writer()
         n = p.cut - cut
         writer({"type": "compact", "stage": "start", "messages": n})
-        chunk_budget = max(2000, low - summary_reserve)
+        todos = state.get("todos", [])
+        chunk_budget = max(1, max(2000, low - summary_reserve) - estimate_text_tokens(todo_summary_block(todos)))
         try:
-            new_summary, ok, error = summarize(summary, state["messages"][cut:p.cut], chunk_budget, config), True, ""
+            new_summary, ok, error = summarize(
+                summary, state["messages"][cut:p.cut], chunk_budget, config, todos,
+            ), True, ""
         except GraphBubbleUp:
             raise
         except Exception as e:  # 摘要失败时退化为直接省略，避免请求超出上下文窗口
             logger.exception("生成对话摘要失败")
             note = f"（另有 {n} 条更早的消息因摘要生成失败而被省略。）"
             new_summary, ok, error = f"{summary}\n\n{note}".strip(), False, f"{type(e).__name__}: {e}"
-        after = estimate_text_tokens(summary_block(new_summary)) + p.tokens - summary_reserve
+        msgs = list(state["messages"])
+        if todos:
+            msgs[-1] = with_todo_reminder(msgs[-1], "snapshot", todos)
+            update["messages"] = [msgs[-1]]
+        if p.clear_before:
+            msgs = clear_old_tool_outputs(msgs, p.clear_before, min_chars=ctx.clear_min_chars)
+        after = estimate_text_tokens(summary_block(new_summary)) + sum(message_cost(m) for m in msgs[p.cut:])
         logger.info("上下文压缩：%s前 %d 条消息（第 %d~%d 条），清理第 %d 条之前的旧工具输出，约 %d → %d tokens"
                     "（高水位 %d / 低水位 %d，窗口 %d）", "摘要" if ok else "省略", p.cut, cut, p.cut - 1,
                     p.clear_before, p.before, after, high, low, window)
@@ -281,6 +384,8 @@ def build_agent_graph(
         return update
 
     def agent_node(state: AgentState, config: RunnableConfig):
+        if cancel_event.is_set():
+            return {}
         summary, cut, cb = context_state(state)
         msgs = state["messages"]
         if cb:
@@ -289,55 +394,124 @@ def build_agent_graph(
         # 项目说明更新提醒拼在记录它的那条用户消息前面；项目上下文拼在（压缩后剩余的）第一条用户消息前面。
         # 两者都只影响发送内容，不改动状态里的消息
         history = inject_updates(history)
+        history = inject_todo_reminders(history)
         history = inject_context(history, project_text(state["messages"], cut))
         messages = [SystemMessage(system_prompt() + summary_block(summary)), *history]
         response = invoke_with_retry(model, messages, config)
         response.response_metadata["agent_profile"] = profile
         return {"messages": [response]}
 
-    def tools_node(state: AgentState):
-        from .tools._common import current_tool_call_id, truncate_output
-
+    def tools_node(state: AgentState, config: RunnableConfig):
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
 
-        # 阶段 1：逐个审批（只有 interrupt，没有副作用，可安全重放）
+        # 阶段 1：先校验，再按调用顺序处理审批和提问；不执行任何副作用。
         decisions: dict[str, tuple[bool, str]] = {}
+        prepared_results: dict[str, ToolMessage] = {}
+        configurable = (config or {}).get("configurable", {})
+        allow_questions = configurable.get("allow_user_questions", questions_enabled)
         for tc in calls:
+            name, call_id = tc["name"], tc["id"]
+            tool = tools_by_name.get(name)
+            if tool is None:
+                prepared_results[call_id] = ToolMessage(
+                    f"错误：不存在工具 {name}", tool_call_id=call_id, name=name, status="error",
+                )
+                continue
+            from .tools.collaboration import AskUserArgs
+
+            try:
+                if name == "ask_user":
+                    question_args = AskUserArgs.model_validate(tc.get("args") or {})
+                else:
+                    tool.get_input_schema().model_validate(tc.get("args") or {})
+            except ValidationError as exc:
+                error = exc.errors()[0]
+                location = ".".join(str(part) for part in error["loc"])
+                prepared_results[call_id] = ToolMessage(
+                    f"错误：参数不合法（{location}）：{error['msg']}",
+                    tool_call_id=call_id, name=name, status="error",
+                )
+                continue
+
+            if name == "ask_user":
+                from .tools.collaboration import question_answer, question_answer_json
+
+                if not allow_questions:
+                    prepared_results[call_id] = ToolMessage(
+                        "当前无法询问用户，请根据已有信息自行做出合理选择，并在回答中说明你的假设",
+                        tool_call_id=call_id, name=name,
+                    )
+                    continue
+                answer = interrupt({
+                    "type": "question", "question": question_args.question,
+                    "options": [option.model_dump() for option in question_args.options],
+                    "multi_select": question_args.multi_select, "id": call_id,
+                })
+                try:
+                    normalized = question_answer(question_args, answer)
+                except ValueError as exc:
+                    prepared_results[call_id] = ToolMessage(
+                        f"错误：问题回答格式不合法：{exc}",
+                        tool_call_id=call_id, name=name, status="error",
+                    )
+                else:
+                    prepared_results[call_id] = ToolMessage(
+                        question_answer_json(normalized), tool_call_id=call_id, name=name,
+                    )
+                continue
+
             if approval.needs(tc["name"]):
                 decision = interrupt({"type": "approval", "tool": tc["name"], "args": tc["args"], "id": tc["id"]})
                 decisions[tc["id"]] = _normalize_decision(decision)
 
         # 阶段 2：执行
         results: list[ToolMessage] = []
-        for tc in calls:
-            name, call_id = tc["name"], tc["id"]
-            approved, feedback = decisions.get(call_id, (True, ""))
-            if not approved:
-                content = "用户拒绝执行此操作。"
-                content += f"用户反馈：{feedback}" if feedback else "请询问用户下一步怎么做，不要重复尝试相同操作。"
-                results.append(ToolMessage(content, tool_call_id=call_id, name=name, status="error"))
-                continue
-            tool = tools_by_name.get(name)
-            if tool is None:
-                results.append(ToolMessage(f"错误：不存在工具 {name}", tool_call_id=call_id, name=name, status="error"))
-                continue
-            token = current_tool_call_id.set(call_id)
-            try:
-                text, is_error = _to_text(tool.invoke(tc["args"]))
-                output, status = text, ("error" if is_error else "success")
-            except GraphBubbleUp:
-                raise
-            except Exception as e:  # 工具异常反馈给模型，而不是中断整个对话
-                logger.exception("工具 %s 执行失败", name)
-                output, status = f"工具执行出错：{type(e).__name__}: {e}", "error"
-            finally:
-                current_tool_call_id.reset(token)
-            output = truncate_output(output, max_tool_output_chars)
-            results.append(ToolMessage(output, tool_call_id=call_id, name=name, status=status))
-        return {"messages": results}
+        state_updates: dict[str, Any] = {}
+        todo_calls = state.get("todo_calls_since_update", 0)
+        todo_nudge_sent = state.get("todo_nudge_sent", False)
+
+        def execute(call: dict) -> tuple[ToolMessage, dict | None]:
+            prepared = prepared_results.get(call["id"])
+            if prepared is not None:
+                return prepared, None
+            if cancel_event.is_set():
+                return _cancelled_tool_result(call)
+            return _execute_tool_call(
+                call, tools_by_name, decisions.get(call["id"], (True, "")), max_tool_output_chars,
+            )
+
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="mimir-tool") as executor:
+            for group in _group_tool_calls(calls, tools_by_name):
+                if len(group) == 1 or cancel_event.is_set():
+                    outputs = [execute(call) for call in group]
+                else:
+                    futures = [executor.submit(copy_context().run, execute, call) for call in group]
+                    outputs = []
+                    for call, future in zip(group, futures, strict=True):
+                        if cancel_event.is_set():
+                            future.cancel()
+                        outputs.append(_cancelled_tool_result(call) if future.cancelled() else future.result())
+                for message, state_update in outputs:
+                    results.append(message)
+                    if state_update:
+                        state_updates.update(state_update)
+                    if message.name == "todo_write":
+                        if message.status == "success":
+                            todo_calls, todo_nudge_sent = 0, False
+                    else:
+                        todo_calls += 1
+        todos = state_updates.get("todos", state.get("todos", []))
+        if todos and any(item["status"] != "completed" for item in todos):
+            if todo_calls >= todo_nudge_calls and not todo_nudge_sent:
+                results[-1] = with_todo_reminder(results[-1], "nudge", todos)
+                todo_nudge_sent = True
+        return {**state_updates, "messages": results,
+                "todo_calls_since_update": todo_calls, "todo_nudge_sent": todo_nudge_sent}
 
     def route(state: AgentState) -> str:
+        if cancel_event.is_set():
+            return END
         last = state["messages"][-1]
         return "tools" if isinstance(last, AIMessage) and last.tool_calls else END
 
@@ -345,8 +519,8 @@ def build_agent_graph(
     graph.add_node("compact", compact_node)
     graph.add_node("agent", agent_node)
     graph.add_node("tools", tools_node)
-    graph.add_conditional_edges(START, route_in, ["compact", "agent"])
+    graph.add_conditional_edges(START, route_in, ["compact", "agent", END])
     graph.add_edge("compact", "agent")
     graph.add_conditional_edges("agent", route, ["tools", END])
-    graph.add_conditional_edges("tools", route_in, ["compact", "agent"])
+    graph.add_conditional_edges("tools", route_in, ["compact", "agent", END])
     return graph.compile(checkpointer=checkpointer)

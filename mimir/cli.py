@@ -48,6 +48,7 @@ COMMANDS = [
     ("/usage", "查看 token 用量（当前会话 / 今天 / 全部）"),
     ("/tools", "查看可用工具"),
     ("/tasks [kill <ID>]", "查看后台任务，或结束指定任务"),
+    ("/todos", "查看当前会话的完整任务清单"),
     ("/approve on|off", "开启/关闭危险操作确认"),
     ("/config", "查看当前配置"),
     ("/clear", "清屏"),
@@ -229,6 +230,10 @@ class StreamPrinter:
         """逐行输入退回模式下不展示工具实时输出（TUI 的 DynamicPrinter 会覆盖此方法）。"""
         pass
 
+    def todos_updated(self, todos: list[dict]) -> None:
+        """逐行模式沿用工具结果展示，完整清单由 /todos 查看。"""
+        pass
+
     def _render(self):
         # 思考过程的标题也放在 Live 内，重试丢弃时一并清除
         return stream_renderable(self.mode or "text", self.buf)
@@ -255,7 +260,14 @@ class StreamPrinter:
 
 # ====================== CLI 主体 ======================
 class AgentCLI:
-    def __init__(self, runtime: AgentRuntime, console: Console):
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        console: Console,
+        *,
+        ask_question=None,
+        allow_questions: bool = False,
+    ):
         self.rt = runtime
         self.console = console
         self.settings: Settings = runtime.settings
@@ -264,6 +276,8 @@ class AgentCLI:
         self._status = ""  # 输入框下方的状态栏，每次等待输入前刷新
         self._runner: TurnRunner | None = None  # 正在执行的一轮对话
         self.approver = self._ask_approval  # 危险操作确认；新界面运行时换成底部的选择框
+        self.questioner = ask_question or self._ask_question
+        self.allow_questions = allow_questions
         self.session = self._make_prompt_session()
 
     # ---------- 输入 ----------
@@ -452,7 +466,11 @@ class AgentCLI:
     def run_turn(self, user_input: str) -> None:
         """执行一轮对话。执行逻辑在 TurnRunner 里，这里只负责显示它发出的事件。"""
         self.console.print()
-        self._runner = TurnRunner(self.rt, self.on_event, self.approver, streaming=self.settings.cli.stream)
+        self._runner = TurnRunner(
+            self.rt, self.on_event, self.approver,
+            ask_question=self.questioner, allow_questions=self.allow_questions,
+            streaming=self.settings.cli.stream,
+        )
         try:
             self._runner.run(user_input)
         finally:
@@ -479,6 +497,8 @@ class AgentCLI:
             self.printer.end()
             if show_tools:
                 self.console.print(tool_result_text(ev.message))
+        elif isinstance(ev, turn.TodosUpdated):
+            self.printer.todos_updated(ev.todos)
         elif isinstance(ev, turn.Retry):
             self.printer.discard()  # 清掉半截输出
             self.console.print(Text.assemble(
@@ -582,6 +602,45 @@ class AgentCLI:
                 return {"approved": False}, False
             return {"approved": False, "feedback": ans}, False
 
+    def _ask_question(self, value: dict) -> dict[str, Any] | None:
+        """逐行显示结构化问题，按选项序号收集回答。"""
+        self.printer.end()
+        options = value["options"]
+        multi_select = bool(value.get("multi_select", False))
+        other_index = len(options) + 1
+
+        table = Table(show_header=True, box=None, padding=(0, 1))
+        table.add_column("序号", justify="right", style="cyan")
+        table.add_column("选项", style="bold")
+        table.add_column("说明")
+        for index, option in enumerate(options, 1):
+            table.add_row(str(index), str(option["label"]), str(option["description"]))
+        table.add_row(str(other_index), "其他（自己输入）", "填写自定义回答")
+        self.console.print(Panel(Group(Text(str(value["question"]), style="bold"), table),
+                                 title="需要你决定", border_style="cyan"))
+
+        hint = "[cyan]请选择序号（多选请用逗号分隔） › [/]" if multi_select else "[cyan]请选择序号 › [/]"
+        while True:
+            answer = self.console.input(hint).strip()
+            try:
+                indexes = [int(part.strip()) for part in answer.split(",")] if multi_select else [int(answer)]
+            except ValueError:
+                self.console.print(f"[yellow]请输入 1 至 {other_index} 之间的序号[/]")
+                continue
+            if not answer or not indexes or any(index < 1 or index > other_index for index in indexes):
+                self.console.print(f"[yellow]请输入 1 至 {other_index} 之间的序号[/]")
+                continue
+
+            indexes = list(dict.fromkeys(indexes))
+            selected = [str(option["label"]) for index, option in enumerate(options, 1) if index in indexes]
+            text = ""
+            if other_index in indexes:
+                while not text:
+                    text = self.console.input("[cyan]其他内容 › [/]").strip()
+                    if not text:
+                        self.console.print("[yellow]请填写其他内容[/]")
+            return {"selected": selected, "text": text}
+
     # ---------- 斜杠命令 ----------
     def handle_command(self, line: str) -> None:
         parts = line.split(maxsplit=1)
@@ -598,6 +657,7 @@ class AgentCLI:
             "/usage": self.cmd_usage,
             "/tools": self.cmd_tools,
             "/tasks": self.cmd_tasks,
+            "/todos": self.cmd_todos,
             "/approve": self.cmd_approve,
             "/config": self.cmd_config,
             "/clear": self.cmd_clear,
@@ -618,8 +678,24 @@ class AgentCLI:
             table.add_row(Text(c, style="cyan"), desc)
         self.console.print(Panel(table, title="命令", border_style="cyan", expand=False))
 
+    def cmd_todos(self, _: str) -> None:
+        todos = self.rt.todos()
+        if not todos:
+            self.console.print("当前没有任务清单")
+            return
+
+        statuses = {"pending": "待做", "in_progress": "进行中", "completed": "已完成"}
+        table = Table(title="当前任务清单", title_justify="left")
+        table.add_column("#", justify="right")
+        table.add_column("任务")
+        table.add_column("状态")
+        for index, item in enumerate(todos, 1):
+            table.add_row(str(index), Text(item["content"]), statuses[item["status"]])
+        self.console.print(table)
+
     def cmd_new(self, _: str) -> None:
         sid = self.rt.new_session()
+        self.printer.todos_updated(self.rt.todos())
         self.console.print(f"[green]已开始新会话[/] {sid}")
 
     def cmd_sessions(self, _: str) -> None:
@@ -656,6 +732,7 @@ class AgentCLI:
         if s is None:
             return
         self.rt.resume_session(s.thread_id)
+        self.printer.todos_updated(self.rt.todos())
         self.console.print(f"[green]已恢复会话[/] {s.thread_id}：{escape(s.title)}")
         self.show_history(limit=10)
 
@@ -1071,7 +1148,8 @@ def main(argv: list[str] | None = None) -> int:
         console.print(f"[red]配置错误：[/]{escape(str(e))}")
         return 1
 
-    cli = AgentCLI(runtime, console)
+    allow_questions = sys.stdin.isatty() and not args.prompt
+    cli = AgentCLI(runtime, console, allow_questions=allow_questions)
     try:
         if args.resume or args.cont:
             sessions = runtime.store.find(args.resume) if args.resume else runtime.store.list(1)

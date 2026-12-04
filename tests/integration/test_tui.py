@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import threading
 import time
@@ -11,6 +12,8 @@ from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
+from prompt_toolkit.document import Document
+from prompt_toolkit.utils import get_cwidth
 
 from mimir import cli as cli_mod
 from mimir.agent import AgentRuntime
@@ -49,14 +52,15 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 class RecordingOutput(DummyOutput):
     """不连终端的输出：记下界面打印到上方的内容。"""
 
-    def __init__(self) -> None:
+    def __init__(self, rows=30, columns=100) -> None:
         self.raw: list[str] = []
+        self.rows, self.columns = rows, columns
 
     def write_raw(self, data: str) -> None:
         self.raw.append(data)
 
     def get_size(self) -> Size:
-        return Size(rows=30, columns=100)
+        return Size(rows=self.rows, columns=self.columns)
 
     def text(self) -> str:
         return ANSI_RE.sub("", "".join(self.raw))
@@ -75,13 +79,13 @@ def cli(tmp_path, workspace, model, monkeypatch):
     cfg.write_text(CONFIG, encoding="utf-8")
     rt = AgentRuntime(load_settings(cfg, workspace=workspace))
     console = Console(file=io.StringIO(), width=100, force_terminal=False, color_system=None)
-    yield AgentCLI(rt, console)
+    yield AgentCLI(rt, console, allow_questions=True)
     rt.close()
 
 
-def drive(cli, *steps, timeout=20):
+def drive(cli, *steps, timeout=20, output=None):
     """启动界面，在另一个线程里依次执行 steps（每步拿到 (ui, pipe)），最后退出界面。返回界面输出。"""
-    out = RecordingOutput()
+    out = output or RecordingOutput()
     errors: list[BaseException] = []
     with create_pipe_input() as pipe:
         ui = FixedInputUI(cli, input=pipe, output=out)
@@ -529,3 +533,349 @@ def test_main_tui_exit_cleans_background(cli, monkeypatch, keys):
     assert cli_mod.main([]) == 0
     assert cli.rt.tool_ctx.background.running_count() == 0
     assert _wait_pid_dead(info.pid)
+
+
+# ---------------- 任务清单与用户问题 ----------------
+QUESTION = {
+    "question": "采用哪种方案？",
+    "options": [{"label": "方案甲", "description": "保留现有配置"},
+                {"label": "方案乙", "description": "使用新的配置"}],
+}
+
+
+def test_todo_region_orders_limits_and_never_queries_checkpoint(cli, monkeypatch):
+    ui = FixedInputUI(cli, output=RecordingOutput())
+    todos = [{"content": f"任务{i}", "status": "pending"} for i in range(8)]
+    todos[1]["status"] = "completed"
+    todos[7]["status"] = "in_progress"
+    ui.update_todos(todos)
+    monkeypatch.setattr(cli.rt, "state", lambda: pytest.fail("绘制时不应读取 checkpoint"))
+
+    lines = [plain(line) for line in ui._todo_lines()]
+    assert len(lines) == 7 and "◐ 任务7" in lines[0]
+    assert [line.strip() for line in lines[1:6]] == [f"☐ 任务{i}" for i in (0, 2, 3, 4, 5)]
+    assert "还有 2 项" in lines[-1] and "/todos" in lines[-1]
+    ui.update_todos([])
+    assert ui._todo_lines() == []
+
+
+def test_todos_update_during_turn_and_completed_hide_on_next_user_message(cli, model):
+    ready, finish = threading.Event(), threading.Event()
+    tasks = [{"content": "工具节点实时更新", "status": "in_progress"}]
+    completed = [{"content": "工具节点实时更新", "status": "completed"}]
+
+    def pause(messages):
+        ready.set()
+        assert finish.wait(10)
+        return tool_call("todo_write", {"todos": completed})
+
+    model.script = [tool_call("todo_write", {"todos": tasks}), pause, "本轮已完成", "下一轮"]
+    cli.settings.cli.show_tool_calls = False
+
+    def inspect_in_progress(ui, pipe):
+        pipe.send_text("开始任务\r")
+        assert ready.wait(10)
+        assert wait_for(lambda: ui.todos == tasks)
+        assert "◐ 工具节点实时更新" in plain(ui._join_lines(ui._todo_lines()))
+        finish.set()
+        assert ui.wait_idle(1)
+        assert wait_for(lambda: ui.todos == completed and not ui.running)
+        assert "☑" in plain(ui._join_lines(ui._todo_lines()))
+
+    def check_command_keeps_completed(ui, pipe):
+        assert not ui._todos_hidden
+        assert "☑" in plain(ui._join_lines(ui._todo_lines()))
+
+    def check_next_turn_hides(ui, pipe):
+        assert wait_for(lambda: ui._todos_hidden)
+        assert ui._todo_lines() == []
+        assert cli.rt.todos() == completed
+
+    text = drive(cli, inspect_in_progress, send("/todos", 2), check_command_keeps_completed,
+                 send("继续", 3), check_next_turn_hides)
+    assert "工具节点实时更新" in text and "已完成" in text
+
+
+def test_todos_initial_resume_new_and_clear_snapshots(cli, model):
+    tasks = [{"content": "恢复的任务", "status": "pending"}]
+    cli.rt.graph.update_state(cli.rt.run_config(), {"todos": tasks}, as_node="tools")
+    session_id = cli.rt.thread_id
+    cli.rt.store.touch(session_id, "任务会话", cli.rt.model_name)
+    model.script = [tool_call("todo_write", {"todos": []}), "已清空"]
+
+    def check_saved(ui, pipe):
+        assert wait_for(lambda: ui.todos == tasks)
+        assert not ui._todos_hidden
+
+    def check_empty(ui, pipe):
+        assert wait_for(lambda: ui.todos == [])
+        assert ui._todo_lines() == []
+
+    drive(cli, check_saved, send("/new", 1), check_empty,
+          send(f"/resume {session_id}", 2), check_saved, send("清空任务", 3), check_empty)
+
+
+@pytest.mark.parametrize("keys,selected,text", [
+    ("\r", ["方案甲"], ""),
+    ("2", ["方案乙"], ""),
+    ("\x1b[B\r", ["方案乙"], ""),
+    ("3其他方案2026\r", [], "其他方案2026"),
+    ("\x1b[B\x1b[B\r2026\r", [], "2026"),
+    ("3\x1b[A\r", ["方案乙"], ""),
+])
+def test_question_single_choice_arrows_numbers_and_other(cli, model, keys, selected, text):
+    from langchain_core.messages import ToolMessage
+
+    model.script = [tool_call("ask_user", QUESTION, "question"), "按照回答继续"]
+    cli.rt.approval.enabled = False
+
+    def answer(ui, pipe):
+        pipe.send_text("开始提问\r")
+        assert wait_for(lambda: ui.question is not None)
+        lines = plain(ui._join_lines(ui._interaction_lines()))
+        assert "采用哪种方案" in lines and "保留现有配置" in lines and "其他（自己输入）" in lines
+        future = ui.question.future
+        pipe.send_text(keys)
+        assert ui.wait_idle(1)
+        assert wait_for(lambda: ui.question is None)
+        assert future.done() and not ui._waiting
+
+    result = drive(cli, answer)
+    answer_message = next(m for m in cli.rt.messages() if isinstance(m, ToolMessage) and m.name == "ask_user")
+    assert json.loads(answer_message.content) == {"selected": selected, "text": text}
+    assert answer_message.status == "success" and "按照回答继续" in result
+
+
+@pytest.mark.parametrize("keys,selected,text", [
+    ("21\r", ["方案甲", "方案乙"], ""),
+    ("\x1b[B \x1b[A \r", ["方案甲", "方案乙"], ""),
+    ("13补充说明\r", ["方案甲"], "补充说明"),
+    ("3自定义组合\r", [], "自定义组合"),
+])
+def test_question_multi_select_and_free_text(cli, model, keys, selected, text):
+    from langchain_core.messages import ToolMessage
+
+    model.script = [tool_call("ask_user", {**QUESTION, "multi_select": True}, "question"), "已选择"]
+
+    def answer(ui, pipe):
+        pipe.send_text("多选\r")
+        assert wait_for(lambda: ui.question is not None)
+        pipe.send_text("\r")
+        assert wait_for(lambda: "至少选择" in ui.hint)
+        assert ui.question is not None
+        pipe.send_text(keys)
+        assert ui.wait_idle(1)
+
+    drive(cli, answer)
+    message = next(m for m in cli.rt.messages() if isinstance(m, ToolMessage) and m.name == "ask_user")
+    assert json.loads(message.content) == {"selected": selected, "text": text}
+
+
+@pytest.mark.parametrize("keys,cancelled", [("2", False), ("\x1b", True), ("\x03", True)])
+def test_question_restores_draft_on_submit_or_cancel(cli, model, keys, cancelled):
+    gate = threading.Event()
+
+    def slow(messages):
+        assert gate.wait(10)
+        return tool_call("ask_user", QUESTION, "question")
+
+    model.script = [slow, "已回答"]
+
+    def check(ui, pipe):
+        pipe.send_text("提问\r草稿内容")
+        assert wait_for(lambda: ui.buffer.text == "草稿内容")
+        draft = ui.buffer.document
+        gate.set()
+        assert wait_for(lambda: ui.question is not None)
+        assert ui.buffer.text == ""
+        future = ui.question.future
+        pipe.send_text(keys)
+        assert ui.wait_idle(1)
+        assert wait_for(lambda: ui.buffer.document == draft)
+        assert future.done() and ui.question is None and not ui._waiting
+
+    text = drive(cli, check)
+    assert ("已中断本轮回答" in text) is cancelled
+    assert cli.rt.pending_interrupts() == []
+    assert cli.rt.repair_dangling_tool_calls() == 0
+
+
+def test_mixed_questions_and_approval_restore_draft_and_execute_once(cli, model, workspace):
+    gate = threading.Event()
+
+    def calls(messages):
+        assert gate.wait(10)
+        return tool_calls(
+            ("ask_user", QUESTION, "first-question"),
+            ("write_file", {"path": "approved.txt", "content": "只写一次"}, "write"),
+            ("ask_user", {**QUESTION, "multi_select": True}, "second-question"),
+        )
+
+    model.script = [calls, "已按两个回答执行"]
+
+    def answer(ui, pipe):
+        pipe.send_text("完整流程\r保留的草稿")
+        assert wait_for(lambda: ui.buffer.text == "保留的草稿")
+        gate.set()
+        assert wait_for(lambda: ui.question is not None)
+        first = ui.question.future
+        pipe.send_text("1")
+        assert wait_for(lambda: ui.approval is not None)
+        assert first.done() and ui.buffer.text == ""
+        pipe.send_text("1")
+        assert wait_for(lambda: ui.question is not None and ui.question.future is not first)
+        assert not (workspace / "approved.txt").exists()
+        pipe.send_text("21\r")
+        assert ui.wait_idle(1)
+        assert wait_for(lambda: ui.buffer.text == "保留的草稿")
+        assert not ui._waiting
+
+    text = drive(cli, answer)
+    assert (workspace / "approved.txt").read_text(encoding="utf-8") == "只写一次"
+    assert "已按两个回答执行" in text and len(model.calls) == 2
+
+
+@pytest.mark.parametrize("exit_mode", ["command", "ctrl-d", "ctrl-c-twice", "request", "app-end"])
+def test_exit_while_waiting_for_question_releases_worker(cli, model, workspace, exit_mode):
+    from langchain_core.messages import ToolMessage
+
+    model.script = [tool_calls(
+        ("ask_user", QUESTION, "question"),
+        ("write_file", {"path": "never.txt", "content": "未执行"}, "write"),
+    )]
+    seen = {}
+
+    def close(ui, pipe):
+        pipe.send_text("需要决策\r")
+        assert wait_for(lambda: ui.question is not None)
+        seen["ui"], seen["future"] = ui, ui.question.future
+        if exit_mode == "command":
+            pipe.send_text("/exit\r")
+        elif exit_mode == "ctrl-d":
+            pipe.send_text("\x04")
+        elif exit_mode == "ctrl-c-twice":
+            pipe.send_text("\x03\x03")
+        elif exit_mode == "app-end":
+            ui.call(ui.app.exit)
+        else:
+            ui.call(ui.request_exit)
+        assert wait_for(lambda: seen["future"].done())
+
+    drive(cli, close)
+    ui = seen["ui"]
+    assert not ui.worker.is_alive() and not ui._waiting and ui.question is None
+    assert not (workspace / "never.txt").exists()
+    messages = [m for m in cli.rt.messages() if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in messages] == ["question", "write"]
+    assert json.loads(messages[0].content)["text"] == "用户未回答"
+    assert all(message.status == "error" for message in messages)
+    assert cli.rt.pending_interrupts() == []
+
+
+@pytest.mark.parametrize("rows,columns", [(30, 100), (12, 32), (7, 20)])
+def test_question_todos_shell_queue_and_stream_fit_terminal(cli, rows, columns):
+    import concurrent.futures
+
+    ui = FixedInputUI(cli, output=RecordingOutput(rows=rows, columns=columns))
+    ui.update_todos([{"content": "任务描述很长" * 10, "status": "pending"} for _ in range(9)])
+    ui.feed("text", "流式回答\n" * 40)
+    ui.append_tool_output("shell", "Shell 输出\n" * 8)
+    ui.pending.extend(["排队消息" * 20] * 4)
+    ui.buffer.document = Document("草稿")
+    future = concurrent.futures.Future()
+    ui._open_question({**QUESTION, "multi_select": True}, future)
+    regions = ui._region_heights()
+    assert sum(regions.values()) + ui._input_height() + 3 <= rows
+    assert ui._interaction_lines()
+    assert regions["interaction"] == len(ui._interaction_lines())
+    for line in [*ui._todo_lines(), *ui._interaction_lines()]:
+        assert get_cwidth(plain(line)) <= columns
+    if rows == 30:
+        assert all(regions[name] for name in ("stream", "tool_output", "interaction", "queued", "todos"))
+    else:
+        assert regions["todos"] < 7
+    ui.move_question_choice(2)
+    assert "其他" in plain(ui._join_lines(ui._interaction_lines()))
+    ui.buffer.document = Document("多行回答\n" * 12)
+    assert ui._interaction_lines()
+    assert sum(ui._region_heights().values()) + ui._input_height() + 3 <= rows
+    ui.cancel_question()
+    assert future.done() and ui.buffer.text == "草稿"
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["continue-and-question", "interrupt-shell"])
+def test_live_shell_with_todos_queue_and_narrow_question(cli, model, tmp_path, interrupt):
+    gate = tmp_path / "finish-shell"
+    script = (
+        "import pathlib, time\n"
+        "print('LIVE_SHELL', flush=True)\n"
+        f"while not pathlib.Path({gate.as_posix()!r}).exists(): time.sleep(0.02)\n"
+    )
+    tasks = [{"content": "运行命令并回答问题", "status": "in_progress"}]
+    completed = [{**tasks[0], "status": "completed"}]
+    model.script = [
+        tool_call("todo_write", {"todos": tasks}),
+        tool_call("run_shell", {"command": _py_exec(cli.rt.tool_ctx.shell_spec.kind, script)}, "live-shell"),
+        tool_call("ask_user", QUESTION, "question"),
+        tool_call("todo_write", {"todos": completed}),
+        "任务结束", "排队消息已执行",
+    ]
+
+    def interact(ui, pipe):
+        pipe.send_text("执行任务\r")
+        assert wait_for(lambda: "LIVE_SHELL" in "".join(ui._tool_output_lines()))
+        assert ui.todos == tasks
+        if interrupt:
+            pipe.send_text("\x1b")
+            assert ui.wait_idle(1)
+            assert wait_for(lambda: not ui.running)
+            assert ui.question is None and ui._tool_output_lines() == []
+        else:
+            pipe.send_text("后续消息\r")
+            assert wait_for(lambda: len(ui.pending) == 1)
+            assert ui._todo_lines() and "LIVE_SHELL" in "".join(ui._tool_output_lines())
+            gate.write_text("结束命令", encoding="utf-8")
+            assert wait_for(lambda: ui.question is not None)
+            assert ui._interaction_lines() and ui.pending
+            assert sum(ui._region_heights().values()) + ui._input_height() + 3 <= 12
+            pipe.send_text("2")
+            assert ui.wait_idle(2)
+            assert wait_for(lambda: ui.question is None and not ui.running)
+
+    text = drive(cli, interact, output=RecordingOutput(rows=12, columns=32))
+    if interrupt:
+        assert "已中断本轮回答" in text and cli.rt.todos() == tasks
+        assert len(model.calls) == 2
+    else:
+        assert cli.rt.todos() == completed
+        assert "任务结束" in text and "排队消息已执行" in text
+
+
+def test_cli_loop_keeps_question_interaction_enabled(cli, model, monkeypatch):
+    model.script = [tool_call("ask_user", QUESTION), "回答已收到"]
+    cli.session = object()
+    output = RecordingOutput()
+    errors = []
+    with create_pipe_input() as pipe:
+        def build_ui(app):
+            ui = FixedInputUI(app, input=pipe, output=output)
+
+            def answer():
+                try:
+                    assert ui._started.wait(10)
+                    pipe.send_text("提问\r")
+                    assert wait_for(lambda: ui.question is not None)
+                    pipe.send_text("1")
+                    assert ui.wait_idle(1)
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    ui.exit_threadsafe()
+
+            threading.Thread(target=answer, daemon=True).start()
+            return ui
+
+        monkeypatch.setattr("mimir.tui.FixedInputUI", build_ui)
+        cli.loop()
+    assert not errors
+    assert "回答已收到" in output.text() and cli.allow_questions is True

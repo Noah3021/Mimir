@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 
 import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
@@ -9,6 +10,7 @@ from langchain_core.tools import tool
 from langgraph.types import Command
 
 from mimir.approval import ApprovalPolicy
+from mimir.tools.collaboration import build_collaboration_tools
 from mimir.tools.context import ToolContext
 from mimir.tools.shell import build_shell_tools
 from tests.fakes import ScriptedChatModel, pending_interrupts, run_config, tool_call, tool_calls
@@ -144,3 +146,74 @@ def test_background_start_waits_for_all_approvals_and_is_not_replayed(make_graph
         assert [m.tool_call_id for m in final["messages"] if isinstance(m, ToolMessage)] == ["b1", "b2"]
     finally:
         ctx.background.close()
+
+
+def test_questions_and_approvals_interrupt_in_call_order(make_graph, tools, approval, side_effects):
+    calls = tool_calls(
+        ("ask_user", {
+            "question": "先选一项",
+            "options": [{"label": "A", "description": "甲"}, {"label": "B", "description": "乙"}],
+            "multi_select": True,
+        }, "q1"),
+        ("danger", {"n": 7}, "d1"),
+        ("ask_user", {
+            "question": "再选一项",
+            "options": [{"label": "是", "description": "继续"}, {"label": "否", "description": "停止"}],
+        }, "q2"),
+    )
+    model = ScriptedChatModel(script=[calls, "完成"])
+    graph = make_graph(model, tools=[*build_collaboration_tools(), *tools], approval=approval)
+    graph.invoke({"messages": [HumanMessage("需要选择")]}, CFG)
+
+    assert pending_interrupts(graph, CFG)[0].value == {
+        "type": "question", "question": "先选一项",
+        "options": [{"label": "A", "description": "甲"}, {"label": "B", "description": "乙"}],
+        "multi_select": True, "id": "q1",
+    }
+    assert side_effects == []
+
+    graph.invoke(Command(resume={"selected": ["B", "A"], "text": "补充"}), CFG)
+    assert pending_interrupts(graph, CFG)[0].value["type"] == "approval"
+    assert pending_interrupts(graph, CFG)[0].value["id"] == "d1"
+    assert side_effects == []
+
+    graph.invoke(Command(resume={"approved": True}), CFG)
+    assert pending_interrupts(graph, CFG)[0].value["id"] == "q2"
+    assert side_effects == []
+
+    final = graph.invoke(Command(resume={"selected": ["是"], "text": ""}), CFG)
+    result_by_id = {m.tool_call_id: m for m in final["messages"] if isinstance(m, ToolMessage)}
+    assert json.loads(result_by_id["q1"].content) == {"selected": ["A", "B"], "text": "补充"}
+    assert result_by_id["q2"].content == '{"selected": ["是"], "text": ""}'
+    assert result_by_id["d1"].content == "done 7"
+    assert side_effects == [7]
+
+
+@pytest.mark.parametrize(("registered_tools", "args", "expected"), [
+    ([], {"question": "选什么", "options": [{"label": "A", "description": "a"},
+                                             {"label": "B", "description": "b"}]}, "不存在工具"),
+    (True, {"question": "选什么", "options": [{"label": "A", "description": "a"}]}, "参数不合法"),
+])
+def test_unavailable_or_invalid_question_does_not_interrupt(make_graph, registered_tools, args, expected):
+    registered = build_collaboration_tools() if registered_tools is True else registered_tools
+    model = ScriptedChatModel(script=[tool_call("ask_user", args, "q1"), "完成"])
+    graph = make_graph(model, tools=registered)
+    graph.invoke({"messages": [HumanMessage("选择")]}, CFG)
+    assert pending_interrupts(graph, CFG) == []
+    message = next(m for m in graph.get_state(CFG).values["messages"] if isinstance(m, ToolMessage))
+    assert message.status == "error" and expected in message.content
+
+
+def test_question_interrupt_is_independent_of_approval_switch(make_graph):
+    model = ScriptedChatModel(script=[tool_call("ask_user", {
+        "question": "继续吗？",
+        "options": [{"label": "继续", "description": "继续执行"},
+                    {"label": "停止", "description": "停止执行"}],
+    }, "q1"), "完成"])
+    graph = make_graph(
+        model,
+        tools=build_collaboration_tools(),
+        approval=ApprovalPolicy(["ask_user"], enabled=False),
+    )
+    graph.invoke({"messages": [HumanMessage("需要选择")]}, CFG)
+    assert pending_interrupts(graph, CFG)[0].value["type"] == "question"

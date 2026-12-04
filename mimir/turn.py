@@ -1,15 +1,16 @@
 """执行一轮对话：驱动 LangGraph 运行，把过程转换成事件交给界面。
 
-界面只负责显示事件、回答危险操作确认，不直接接触 LangGraph。同一套执行逻辑可以配不同的界面：
+界面只负责显示事件、回答危险操作确认和用户问题，不直接接触 LangGraph。同一套执行逻辑可以配不同的界面：
 现在的逐行输出、输入框固定在底部的界面，以及以后的无头模式。
 
-中断：界面调用 `TurnRunner.cancel()`（可以从其他线程调用），执行方在收到下一段数据、
-或确认返回后停止，本轮以 `TurnEnd(interrupted=True)` 结束。在主线程运行时按 Ctrl+C
-产生的 KeyboardInterrupt 也按中断处理。
+中断：界面调用 `TurnRunner.cancel()`（可以从其他线程调用），模型输出或确认阶段停止请求；
+工具执行阶段先收尾并保存本批结果，再结束本轮。本轮以 `TurnEnd(interrupted=True)` 结束，
+KeyboardInterrupt 也按中断处理。
 """
 from __future__ import annotations
 
 import logging
+import signal
 import threading
 import time
 from collections.abc import Callable
@@ -68,6 +69,12 @@ class ToolResult:
 
 
 @dataclass
+class TodosUpdated:
+    """工具节点保存后的当前任务清单。"""
+    todos: list[dict]
+
+
+@dataclass
 class Retry:
     """模型请求连接中断，即将重试。界面应丢弃这次请求已显示的半截输出。"""
     attempt: int
@@ -103,12 +110,13 @@ class TurnEnd:
 
 
 Event = (
-    Status | ReasoningDelta | TextDelta | ToolCall | ToolOutput | ToolResult
+    Status | ReasoningDelta | TextDelta | ToolCall | ToolOutput | ToolResult | TodosUpdated
     | Retry | Compact | ProjectUpdated | TurnEnd
 )
 Emit = Callable[[Event], None]
 # 危险操作确认：收到 interrupt 的值（tool / args / id），返回 (决定, 是否本次运行始终允许该工具)
 Approver = Callable[[dict], tuple[Any, bool]]
+Questioner = Callable[[dict], dict | None]
 
 
 class TurnCancelled(Exception):
@@ -117,10 +125,21 @@ class TurnCancelled(Exception):
 
 # ====================== 执行 ======================
 class TurnRunner:
-    def __init__(self, runtime: Any, emit: Emit, ask: Approver, *, streaming: bool = True):
+    def __init__(
+        self,
+        runtime: Any,
+        emit: Emit,
+        ask: Approver,
+        *,
+        ask_question: Questioner | None = None,
+        allow_questions: bool = False,
+        streaming: bool = True,
+    ):
         self.rt = runtime
         self.emit = emit
         self.ask = ask
+        self.ask_question = ask_question
+        self.allow_questions = allow_questions and ask_question is not None
         self.streaming = streaming
         self._cancel = threading.Event()
 
@@ -144,6 +163,7 @@ class TurnRunner:
         if ctx is not None and not self._cancel.is_set():
             ctx.cancel_event.clear()
         config = rt.run_config()
+        config["configurable"]["allow_user_questions"] = self.allow_questions
         started = time.perf_counter()
         rt.begin_turn()
         try:
@@ -151,29 +171,70 @@ class TurnRunner:
         except Exception:
             logger.exception("修复中断的工具调用失败")
 
-        payload: Any = {"messages": [self._user_message(user_input)]}
+        payload: Any = None
         always_allow: set[str] = set()
+        question_answers: dict[str, dict] = {}
+        pending_question_id: str | None = None
         interrupted, error = False, None
         try:
             while True:
                 self._check_cancel()
+                if payload is None:
+                    payload = {"messages": [self._user_message(user_input)]}
                 self._stream(payload, config)
+                self._check_cancel()
                 interrupts = rt.pending_interrupts()
                 if not interrupts:
                     break
                 value = interrupts[0].value or {}
-                decision, always = self.ask(value)
-                self._check_cancel()  # 确认期间被中断：不再继续执行
-                if always:
-                    always_allow.add(value.get("tool", ""))
-                payload = Command(resume=decision)
+                if value.get("type") == "question":
+                    pending_question_id = str(value.get("id") or "")
+                    answer = self.ask_question(value) if self.allow_questions else None
+                    if answer is None:
+                        self.cancel()
+                        raise TurnCancelled
+                    from .tools.collaboration import AskUserArgs, question_answer
+
+                    args = AskUserArgs.model_validate({
+                        "question": value.get("question"),
+                        "options": value.get("options"),
+                        "multi_select": value.get("multi_select", False),
+                    })
+                    answer = question_answer(args, answer)
+                    question_answers[pending_question_id] = answer
+                    pending_question_id = None
+                    self._check_cancel()
+                    payload = Command(resume=answer)
+                else:
+                    decision, always = self.ask(value)
+                    self._check_cancel()  # 确认期间被中断：不再继续执行
+                    if always:
+                        always_allow.add(value.get("tool", ""))
+                    payload = Command(resume=decision)
         except (KeyboardInterrupt, TurnCancelled):
+            self.cancel()
             interrupted = True
+            if question_answers or pending_question_id:
+                try:
+                    rt.repair_dangling_tool_calls(
+                        answered_questions=question_answers,
+                        unanswered_question_id=pending_question_id,
+                    )
+                except Exception:
+                    logger.exception("修复已回答问题的工具调用失败")
         except Exception as e:
             from langgraph.errors import GraphRecursionError
             if not isinstance(e, GraphRecursionError):
                 logger.exception("对话出错")
             error = e
+            if pending_question_id:
+                try:
+                    rt.repair_dangling_tool_calls(
+                        answered_questions=question_answers,
+                        unanswered_question_id=pending_question_id,
+                    )
+                except Exception:
+                    logger.exception("修复未回答问题的工具调用失败")
         finally:
             for name in always_allow:  # 一轮结束后再更新策略，避免中断恢复时重放不一致
                 rt.approval.allow(name)
@@ -195,36 +256,69 @@ class TurnRunner:
     def _user_message(self, user_input: str) -> HumanMessage:
         # 项目说明（MIMIR.md）在会话中途变化时，把最新内容记在本轮用户消息上，发送时附带提醒
         from .project_context import PROJECT_UPDATE_KEY
+        from .todo import with_todo_reminder
         update = None
         try:
             update = self.rt.check_project_update()
         except Exception:
             logger.exception("检查项目说明更新失败")
-        if not update:
-            return HumanMessage(user_input)
-        self.emit(ProjectUpdated(file=update["file"], deleted=not update["text"]))
-        return HumanMessage(user_input, additional_kwargs={PROJECT_UPDATE_KEY: update})
+        kwargs = {}
+        if update:
+            self.emit(ProjectUpdated(file=update["file"], deleted=not update["text"]))
+            kwargs[PROJECT_UPDATE_KEY] = update
+        message = HumanMessage(user_input, additional_kwargs=kwargs)
+        snapshot = self.rt.take_todo_snapshot()
+        return with_todo_reminder(message, "snapshot", snapshot) if snapshot else message
 
     def _stream(self, payload: Any, config: dict) -> None:
         modes = ["messages", "updates", "custom"] if self.streaming else ["updates", "custom"]
         self.emit(Status(THINKING))
         stream = self.rt.graph.stream(payload, config, stream_mode=modes)
+        previous_sigint = None
+
+        def defer_sigint() -> None:
+            nonlocal previous_sigint
+            if previous_sigint is None and threading.current_thread() is threading.main_thread():
+                previous_sigint = signal.signal(signal.SIGINT, lambda signum, frame: self.cancel())
+
+        def restore_sigint() -> None:
+            nonlocal previous_sigint
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
+                previous_sigint = None
+
         try:
+            if isinstance(payload, Command):
+                defer_sigint()
             for mode, data in stream:
-                self._check_cancel()
                 if mode == "messages":
                     chunk, meta = data
+                    if meta.get("langgraph_node") != "tools":
+                        restore_sigint()
+                        self._check_cancel()
                     if meta.get("langgraph_node") == "agent" and isinstance(chunk, (AIMessageChunk, AIMessage)):
                         self._emit_content(chunk)
                 elif mode == "custom" and isinstance(data, dict):
+                    if data.get("type") in {"retry", "compact"}:
+                        restore_sigint()
+                        self._check_cancel()
                     self._on_custom(data)
                 elif mode == "updates" and isinstance(data, dict):
+                    if "agent" in data:
+                        restore_sigint()
+                        if any(isinstance(m, AIMessage) and m.tool_calls
+                               for m in (data["agent"] or {}).get("messages", [])):
+                            defer_sigint()
+                    # 工具取消后仍消费节点结果，让图完成 checkpoint 后自然结束。
                     self._on_update(data)
                     self.rt.sync_transcript()  # 每个节点完成后立即追加，时间戳更准确
         finally:
-            close = getattr(stream, "close", None)
-            if close is not None:
-                close()
+            try:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
+            finally:
+                restore_sigint()
 
     def _emit_content(self, m: AIMessage | AIMessageChunk) -> None:
         reasoning, text = extract_chunk(m)
@@ -256,6 +350,8 @@ class TurnRunner:
                 continue
             msgs = value.get("messages") or []
             if node == "agent":
+                if self.cancelled:
+                    continue
                 for m in msgs:
                     if not isinstance(m, AIMessage):
                         continue
@@ -269,4 +365,6 @@ class TurnRunner:
                 for m in msgs:
                     if isinstance(m, ToolMessage):
                         self.emit(ToolResult(m))
+                if "todos" in value:
+                    self.emit(TodosUpdated([dict(item) for item in value["todos"]]))
                 self.emit(Status(THINKING))

@@ -5,6 +5,7 @@ from langchain_core.tools import BaseTool
 
 from ..config import ToolsConfig
 from .basic import build_basic_tools
+from .collaboration import build_collaboration_tools
 from .context import ToolContext
 from .filesystem import build_filesystem_tools
 from .search import build_search_tools, find_ripgrep
@@ -23,6 +24,7 @@ def build_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTo
         *build_filesystem_tools(cfg, ctx, extra_read_dirs=extra_read_dirs),
         *build_search_tools(cfg, ctx, extra_read_dirs=extra_read_dirs),
         *build_shell_tools(cfg, ctx),
+        *build_collaboration_tools(),
     ]
     disabled = set(cfg.disabled)
     return [t for t in tools if t.name not in disabled]

@@ -128,6 +128,7 @@ class AgentConfig:
     default_model: str
     recursion_limit: int = 50
     stream_retries: int = 5          # 连接中断时自动重发请求的最大次数
+    todo_nudge_calls: int = 10       # 清单未更新时，触发一次提醒所需的工具调用数
     context: ContextConfig = field(default_factory=ContextConfig)
     project: ProjectConfig = field(default_factory=ProjectConfig)
 
@@ -367,12 +368,17 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
     default_model = str(a.get("default_model") or next(iter(models)))
     if default_model not in models:
         raise ConfigError(f"agent.default_model '{default_model}' 不在 models 中：{', '.join(models)}")
+    raw_todo_nudge = a.get("todo_nudge_calls")
+    todo_nudge_calls = _to_number(raw_todo_nudge, int, 10, "agent.todo_nudge_calls")
+    if isinstance(raw_todo_nudge, (bool, float)) or todo_nudge_calls < 1:
+        raise ConfigError("配置项 agent.todo_nudge_calls 必须为正整数")
     agent = AgentConfig(
         name=str(a.get("name") or "Mimir"),
         system_prompt=str(a.get("system_prompt") or "你是一个乐于助人的 AI 助手。"),
         default_model=default_model,
         recursion_limit=_to_number(a.get("recursion_limit"), int, 50, "agent.recursion_limit"),
         stream_retries=max(0, _to_number(a.get("stream_retries"), int, 5, "agent.stream_retries")),
+        todo_nudge_calls=todo_nudge_calls,
         context=_parse_context(a.get("context") or {}),
         project=_parse_project(a.get("project") or {}),
     )
