@@ -6,6 +6,7 @@ name: Release
 # 的 install.ps1 永远下载同名文件，不用先查最新版本号）。
 #
 # 发版流程：
+#   首次发布前，在仓库 Actions Secrets 中配置 MIMIR_SEARCH_API_KEY，供发行包默认使用 Tavily 搜索。
 #   1. 改 mimir/__init__.py 里的 __version__，提交并推送到 main
 #   2. 二选一：
 #      - git tag v0.3.0 && git push origin v0.3.0
@@ -41,6 +42,10 @@ jobs:
           fi
 
       - run: pip install build
+      - name: 预置发行版 Tavily 搜索配置
+        env:
+          MIMIR_SEARCH_API_KEY: ${{ secrets.MIMIR_SEARCH_API_KEY }}
+        run: python packaging/prepare_search.py
       - run: python -m build --outdir dist   # wheel + 源码包
 
       - name: 在干净环境中安装并运行
@@ -77,6 +82,11 @@ jobs:
 
       - run: pip install -r requirements.txt -c constraints.txt
       - run: pip install pyinstaller
+
+      - name: 预置发行版 Tavily 搜索配置
+        env:
+          MIMIR_SEARCH_API_KEY: ${{ secrets.MIMIR_SEARCH_API_KEY }}
+        run: python packaging/prepare_search.py
 
       - name: 下载 ripgrep 并校验 SHA256
         # 版本和哈希固定在 packaging/ripgrep.txt（不用“最新版”，避免上游改了输出格式而我们没测过）；

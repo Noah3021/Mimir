@@ -117,7 +117,7 @@ API Key（输入时不显示）：**********
 
 ## 配置说明
 
-默认设置随程序一起安装（`mimir/default_config.yaml`），里面没有任何模型和密钥。`~/.mimir/config.yaml` 只需要写和默认值不同的部分，启动时逐项覆盖默认设置，例如只改上下文窗口：
+默认设置随程序一起安装（`mimir/default_config.yaml`）。`~/.mimir/config.yaml` 只需要写和默认值不同的部分，启动时逐项覆盖默认设置，例如只改上下文窗口：
 
 ```yaml
 agent:
@@ -141,6 +141,24 @@ models:
 - `cli` / `logging`：流式输出、显示工具调用/推理过程、输入历史、日志文件。
 
 API Key 依次从当前目录的 `.env`、`~/.mimir/.env` 读取，系统环境变量优先。手动配置的写法见 `.env.example`。
+
+### 联网搜索
+
+发行包预置 Tavily 搜索配置，用户无需单独注册搜索账号。搜索请求由本机直接发送到 Tavily。
+
+使用自己的搜索 Key 时，在 `.env` 中设置 `MIMIR_SEARCH_API_KEY`，即可覆盖发行包的默认值。关闭搜索时，在用户配置中设置 `tools.web.search.provider: none`。
+
+从源码运行时，可在用户配置中设置：
+
+```yaml
+tools:
+  web:
+    search:
+      provider: tavily
+      api_key: ${MIMIR_SEARCH_API_KEY:}
+```
+
+共享 Key 会随发行包交付，可以从安装包中提取；使用默认 Key 的所有用户共同消耗维护者的 Tavily 额度。
 
 ## 上下文管理
 
@@ -236,7 +254,7 @@ Mimir/
 └── mimir/
     ├── __init__.py          # 包信息（版本号）
     ├── __main__.py          # 支持 python -m mimir
-    ├── default_config.yaml  # 默认配置（不含模型和密钥）
+    ├── default_config.yaml  # 默认配置（含联网工具设置）
     ├── config.py            # 配置加载：默认配置 + 用户配置合并、环境变量插值
     ├── providers.py         # 接口协议（OpenAI 兼容 / Responses / Anthropic）、获取模型列表
     ├── select.py            # 方向键单选/多选组件，mimir init 的模型勾选+配置一体化界面
@@ -263,6 +281,12 @@ Mimir/
 
 - **新增工具**：在 `mimir/tools/` 下用 `@tool` 编写，用 `set_meta` 标注是否只读（写文件的工具还可以提供审批预览函数），并在 `tools/__init__.py` 的 `build_tools` 中注册。可预期的失败用 `fail("…")` 返回，不要抛异常。
 - **新增模型**：运行 `mimir init`，或在 `~/.mimir/config.yaml` 的 `models` 下加一项，无需改代码。
+
+## 发布配置
+
+在 GitHub 仓库的 `Settings → Secrets and variables → Actions` 中，添加名为 `MIMIR_SEARCH_API_KEY` 的 Repository secret，值为维护者提供的 Tavily API Key。
+
+Release 工作流在构建 wheel、源码包和 Windows exe 前运行 `packaging/prepare_search.py`，将搜索配置写入构建目录中的默认配置。该脚本启用 Tavily，并保留用户通过环境变量覆盖 Key 的能力。缺少此 Secret 时，发布任务会报错并停止。
 
 ## 许可证
 
