@@ -398,6 +398,27 @@ def test_doctor_tests_each_model(mimir_home, restore_env):
     assert "模型 good（默认）" in text and "连接被拒绝" in text
 
 
+@pytest.mark.parametrize("api_key,expected", [("${MIMIR_SEARCH_API_KEY:}", 0), ({"key": "sk-search-doctor-test"}, 1)])
+def test_doctor_does_not_expose_search_api_key(mimir_home, monkeypatch, caplog, api_key, expected):
+    secret = "sk-search-doctor-test"
+    monkeypatch.setenv("MIMIR_SEARCH_API_KEY", secret)
+    write_user_config(mimir_home, {
+        "models": {"m": {"provider": "openai", "model": "a", "api_key": "k"}},
+        "tools": {"web": {"search": {"provider": "brave", "api_key": api_key}}},
+    })
+    monkeypatch.setattr(onboarding, "check_ripgrep", lambda setting: ("✓", "测试通过", 0))
+    monkeypatch.setattr(onboarding, "check_shell", lambda *a, **kw: ("✓", "测试通过", 0))
+    console = make_console()
+    with caplog.at_level("INFO", logger="mimir"):
+        assert run_doctor(console, offline=True) == expected
+    text = console.file.getvalue()
+    assert "环境检查" in text
+    if expected:
+        assert "tools.web.search.api_key" in text
+    assert secret not in text
+    assert secret not in caplog.text
+
+
 def test_main_without_config_non_interactive(mimir_home, capsys):
     assert main(["-p", "你好"]) == 1
     assert "mimir init" in capsys.readouterr().out

@@ -161,6 +161,24 @@ def test_config_lists_only_tools_declared_required(app):
     assert "read_file" not in text
 
 
+def test_config_command_and_runtime_logs_do_not_expose_search_key(config_file, workspace, monkeypatch, caplog):
+    secret = "sk-search-cli-test"
+    monkeypatch.setenv("MIMIR_SEARCH_API_KEY", secret)
+    settings = load_settings(config_file, workspace=workspace)
+    assert settings.tools.web_search_api_key == secret
+    console = Console(file=io.StringIO(), width=120, color_system=None)
+    with caplog.at_level("INFO", logger="mimir"):
+        runtime = AgentRuntime(settings)
+        try:
+            AgentCLI(runtime, console).handle_command("/config")
+        finally:
+            runtime.close()
+    assert "当前配置" in console.file.getvalue()
+    assert "使用模型" in caplog.text
+    assert secret not in console.file.getvalue()
+    assert secret not in caplog.text
+
+
 @pytest.mark.parametrize("cmd", [
     "/tools", "/config", "/usage", "/model", "/think", "/sessions", "/history", "/tasks", "/todos",
 ])
