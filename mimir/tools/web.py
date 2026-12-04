@@ -1,4 +1,4 @@
-"""联网工具的网页转换、请求和访问限制。"""
+"""联网工具的网页转换、请求、搜索和访问限制。"""
 from __future__ import annotations
 
 import re
@@ -462,6 +462,28 @@ def _format_web_content(body: str, source: str, limit: int) -> ToolResult:
     return ToolResult(_wrap_external_data(clipped, source))
 
 
+def search_web(
+    query: str,
+    max_results: int = 5,
+    *,
+    cfg: ToolsConfig,
+    client: httpx.Client | None = None,
+) -> list[dict[str, str]]:
+    """调用 Tavily，返回标题、地址和摘要；客户端由创建方管理。"""
+    context = httpx.Client() if client is None else nullcontext(client)
+    with context as http:
+        response = http.post(
+            "https://api.tavily.com/search",
+            headers={"Authorization": f"Bearer {cfg.web_search_api_key}"},
+            json={"query": query, "max_results": max_results, "search_depth": "basic", "auto_parameters": False,
+                  "include_answer": False, "include_raw_content": False},
+            timeout=20, follow_redirects=False,
+        )
+        response.raise_for_status()
+        return [{"title": item["title"], "url": item["url"], "snippet": item.get("content") or ""}
+                for item in response.json()["results"][:max_results]]
+
+
 def build_web_tools(
     cfg: ToolsConfig,
     ctx: ToolContext | None = None,
@@ -508,4 +530,40 @@ def build_web_tools(
         return _format_web_content(entry.body, entry.source, limit)
 
     set_meta(web_fetch, read_only=True, approval_default=False)
-    return [web_fetch]
+    if cfg.web_search_provider != "tavily" or not cfg.web_search_api_key:
+        return [web_fetch]
+
+    class WebSearchArgs(BaseModel):
+        """搜索关键词与返回条数。"""
+
+        query: str = Field(min_length=1, pattern=r"\S", description="要搜索的关键词，不能为空白")
+        max_results: int = Field(default=5, ge=1, le=10, strict=True, description="返回结果条数，范围 1-10")
+
+    @tool(args_schema=WebSearchArgs)
+    def web_search(query: str, max_results: int = 5) -> ToolResult:
+        """使用 Tavily 搜索互联网，查找文档、报错和资料，返回标题、链接与摘要；结果在 <external-data> 中。"""
+        query = query.strip()
+        try:
+            results = search_web(query, max_results, cfg=cfg, client=client)
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code
+            if status in {401, 403}:
+                return fail(f"Tavily 搜索鉴权失败（HTTP {status}），请检查 tools.web.search.api_key")
+            if status in {432, 433}:
+                return fail(f"Tavily 搜索额度已达上限（HTTP {status}），请在 Tavily 控制台检查套餐或付费额度")
+            if status == 429:
+                return fail("Tavily 搜索请求过于频繁（HTTP 429），请稍后重试")
+            return fail(f"Tavily 搜索失败（HTTP {status}），请检查搜索服务后重试")
+        except httpx.RequestError as e:
+            return fail(_request_failure("", e).message)
+        except (ValueError, KeyError, TypeError):
+            return fail("Tavily 搜索响应格式无效，请检查搜索服务配置后重试")
+        body = "\n\n".join(f'{i}. {item["title"]} — {item["url"]}\n{item["snippet"][:300]}'
+                           for i, item in enumerate(results, 1)) or "没有找到相关结果"
+        result = _format_web_content(body, f"tavily 搜索：{query}", cfg.max_output_chars)
+        if result.is_error:
+            return fail("输出预算不足以容纳搜索来源、闭合标签和截断提示，请增大 tools.max_output_chars 或缩短 query")
+        return result
+
+    set_meta(web_search, read_only=True, approval_default=False)
+    return [web_fetch, web_search]

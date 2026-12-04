@@ -105,9 +105,8 @@ tools:
     allow_private_network: false  # 是否允许 web_fetch 访问内网或本机地址
     blocked_domains: []        # web_fetch 拒绝访问的域名，支持 example.com 和 *.example.com
     search:
-      provider: none           # 搜索后端：none / tavily / brave / searxng；none = 不启用搜索
+      provider: none           # 搜索后端：none / tavily；none = 不启用搜索
       api_key: ${MIMIR_SEARCH_API_KEY:}  # 搜索 API Key，从环境变量读取；未设置时为空
-      base_url: null           # searxng 实例的 http / https 地址，其他后端无需填写
 
 memory:
   db_path: data/sessions.db    # 会话（LangGraph checkpointer）与 token 用量统计

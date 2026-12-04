@@ -404,7 +404,7 @@ def test_doctor_does_not_expose_search_api_key(mimir_home, monkeypatch, caplog, 
     monkeypatch.setenv("MIMIR_SEARCH_API_KEY", secret)
     write_user_config(mimir_home, {
         "models": {"m": {"provider": "openai", "model": "a", "api_key": "k"}},
-        "tools": {"web": {"search": {"provider": "brave", "api_key": api_key}}},
+        "tools": {"web": {"search": {"provider": "tavily", "api_key": api_key}}},
     })
     monkeypatch.setattr(onboarding, "check_ripgrep", lambda setting: ("✓", "测试通过", 0))
     monkeypatch.setattr(onboarding, "check_shell", lambda *a, **kw: ("✓", "测试通过", 0))

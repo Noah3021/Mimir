@@ -8,7 +8,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import yaml
 from dotenv import load_dotenv
@@ -156,7 +155,6 @@ class ToolsConfig:
     web_blocked_domains: list[str] = field(default_factory=list)
     web_search_provider: str = "none"
     web_search_api_key: str = field(default="", repr=False)
-    web_search_base_url: str | None = None
 
 
 @dataclass
@@ -282,24 +280,11 @@ def _parse_web(raw: Any) -> dict[str, Any]:
         blocked_domains.append(domain.strip().lower())
 
     provider = search.get("provider", "none")
-    if not isinstance(provider, str) or provider.strip().lower() not in ("none", "tavily", "brave", "searxng"):
-        raise ConfigError("tools.web.search.provider 只能为 none / tavily / brave / searxng")
+    if not isinstance(provider, str) or provider.strip().lower() not in ("none", "tavily"):
+        raise ConfigError("tools.web.search.provider 只能为 none / tavily")
     api_key = search.get("api_key", "")
     if not isinstance(api_key, str):
         raise ConfigError("tools.web.search.api_key 必须是字符串")
-    base_url = search.get("base_url")
-    if base_url is not None:
-        error = "tools.web.search.base_url 必须为包含主机名的 http / https 地址，或 null"
-        if not isinstance(base_url, str):
-            raise ConfigError(error)
-        base_url = base_url.strip() or None
-        if base_url is not None:
-            try:
-                parts = urlsplit(base_url)
-            except ValueError as e:
-                raise ConfigError(error) from e
-            if parts.scheme not in ("http", "https") or not parts.hostname:
-                raise ConfigError(error)
 
     return {
         "web_enabled": enabled,
@@ -307,7 +292,6 @@ def _parse_web(raw: Any) -> dict[str, Any]:
         "web_blocked_domains": blocked_domains,
         "web_search_provider": provider.strip().lower(),
         "web_search_api_key": api_key.strip(),
-        "web_search_base_url": base_url,
     }
 
 

@@ -250,7 +250,6 @@ def test_web_defaults_for_legacy_config(cfg_dir, workspace, monkeypatch):
         assert tools.web_blocked_domains == []
         assert tools.web_search_provider == "none"
         assert tools.web_search_api_key == ""
-        assert tools.web_search_base_url is None
 
 
 def test_web_overrides_and_domain_normalization(cfg_dir, workspace):
@@ -260,16 +259,14 @@ def test_web_overrides_and_domain_normalization(cfg_dir, workspace):
     allow_private_network: true
     blocked_domains: ['EXAMPLE.COM', '*.Example.COM', ' docs.my-site.example ']
     search:
-      provider: ' BrAvE '
+      provider: ' TaViLy '
       api_key: ' sk-search-test '
-      base_url: ' https://search.example.com/instance '
 """, workspace).tools
     assert tools.web_enabled is False
     assert tools.web_allow_private_network is True
     assert tools.web_blocked_domains == ["example.com", "*.example.com", "docs.my-site.example"]
-    assert tools.web_search_provider == "brave"
+    assert tools.web_search_provider == "tavily"
     assert tools.web_search_api_key == "sk-search-test"
-    assert tools.web_search_base_url == "https://search.example.com/instance"
 
 
 def test_web_partial_config_keeps_nested_defaults(cfg_dir, workspace, monkeypatch):
@@ -280,10 +277,9 @@ def test_web_partial_config_keeps_nested_defaults(cfg_dir, workspace, monkeypatc
     assert tools.web_blocked_domains == []
     assert tools.web_search_provider == "tavily"
     assert tools.web_search_api_key == ""
-    assert tools.web_search_base_url is None
 
 
-@pytest.mark.parametrize("provider", ["none", "tavily", "brave", "searxng"])
+@pytest.mark.parametrize("provider", ["none", "tavily"])
 def test_web_search_providers(cfg_dir, workspace, provider):
     tools = load(cfg_dir, BASE + f"tools:\n  web:\n    search:\n      provider: {provider}\n", workspace).tools
     assert tools.web_search_provider == provider
@@ -312,7 +308,7 @@ def test_web_blocked_domains_rejects_invalid_entries(cfg_dir, workspace, domain)
         load(cfg_dir, BASE + f"tools:\n  web:\n    blocked_domains: [{domain}]\n", workspace)
 
 
-@pytest.mark.parametrize("value", ["google", "null", "false", "42", "[]"])
+@pytest.mark.parametrize("value", ["google", "brave", "searxng", "null", "false", "42", "[]"])
 def test_web_search_provider_invalid(cfg_dir, workspace, value):
     with pytest.raises(ConfigError, match=r"tools\.web\.search\.provider"):
         load(cfg_dir, BASE + f"tools:\n  web:\n    search:\n      provider: {value}\n", workspace)
@@ -323,24 +319,6 @@ def test_web_search_api_key_requires_string_without_echoing_value(cfg_dir, works
     with pytest.raises(ConfigError, match=r"tools\.web\.search\.api_key") as exc:
         load(cfg_dir, BASE + f"tools:\n  web:\n    search:\n      api_key: {value}\n", workspace)
     assert "sk-search-secret" not in str(exc.value)
-
-
-@pytest.mark.parametrize("value,expected", [
-    ("null", None), ("''", None), ("https://search.example.com/instance", "https://search.example.com/instance"),
-    ("http://localhost:8080", "http://localhost:8080"),
-])
-def test_web_search_base_url(cfg_dir, workspace, value, expected):
-    tools = load(cfg_dir, BASE + f"tools:\n  web:\n    search:\n      base_url: {value}\n", workspace).tools
-    assert tools.web_search_base_url == expected
-
-
-@pytest.mark.parametrize("value", [
-    "ftp://search.example.com", "file:///tmp/search", "search.example.com", "https://",
-    "'http://[invalid'", "false", "42", "[]",
-])
-def test_web_search_base_url_invalid(cfg_dir, workspace, value):
-    with pytest.raises(ConfigError, match=r"tools\.web\.search\.base_url"):
-        load(cfg_dir, BASE + f"tools:\n  web:\n    search:\n      base_url: {value}\n", workspace)
 
 
 @pytest.mark.parametrize("value", ["null", "false", "[]", "bad"])
