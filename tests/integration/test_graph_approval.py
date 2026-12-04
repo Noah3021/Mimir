@@ -108,6 +108,33 @@ def test_multiple_calls_in_order(make_graph, tools, approval, side_effects):
     assert [m.tool_call_id for m in msgs if isinstance(m, ToolMessage)] == ["c1", "c2", "c3"]
 
 
+def test_argument_rules_interrupt_in_order_before_any_side_effects(make_graph, tools, side_effects):
+    approval = ApprovalPolicy([], arg_rules={"danger": lambda args: args["n"] >= 3})
+    model = ScriptedChatModel(script=[tool_calls(
+        ("danger", {"n": 1}, "unconditional"),
+        ("safe", {}, "safe"),
+        ("danger", {"n": 3}, "approved"),
+        ("danger", {"n": 4}, "rejected"),
+    ), "完成"])
+    graph = make_graph(model, tools=tools, approval=approval)
+    graph.invoke({"messages": [HumanMessage("按参数确认")]}, CFG)
+    assert pending_interrupts(graph, CFG)[0].value == {
+        "type": "approval", "tool": "danger", "args": {"n": 3}, "id": "approved",
+    }
+    assert side_effects == []
+
+    graph.invoke(Command(resume={"approved": True}), CFG)
+    assert pending_interrupts(graph, CFG)[0].value["id"] == "rejected"
+    assert side_effects == []
+
+    final = graph.invoke(Command(resume={"approved": False}), CFG)
+    assert side_effects == [1, "safe", 3]
+    messages = [m for m in final["messages"] if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in messages] == ["unconditional", "safe", "approved", "rejected"]
+    assert [m.status for m in messages] == ["success", "success", "success", "error"]
+    assert pending_interrupts(graph, CFG) == [] and len(model.calls) == 2
+
+
 def test_allowed_tool_skips_interrupt(make_graph, tools, approval, side_effects):
     approval.allow("danger")
     model = ScriptedChatModel(script=[tool_call("danger", {"n": 5}, "c1"), "好"])

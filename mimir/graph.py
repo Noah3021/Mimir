@@ -461,7 +461,7 @@ def build_agent_graph(
                     )
                 continue
 
-            if approval.needs(tc["name"]):
+            if approval.needs(tc["name"], tc["args"]):
                 decision = interrupt({"type": "approval", "tool": tc["name"], "args": tc["args"], "id": tc["id"]})
                 decisions[tc["id"]] = _normalize_decision(decision)
 

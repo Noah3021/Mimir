@@ -885,7 +885,8 @@ class AgentCLI:
         table.add_column("需确认")
         table.add_column("说明")
         for t in self.rt.tools:
-            need = "是" if t.name in self.rt.approval.required else ""
+            need = "是" if self.rt.approval.requires(t.name) else \
+                   "按参数" if t.name in self.rt.approval.arg_rules else ""
             if t.name in self.rt.approval.session_allowed:
                 need = "已始终允许"
             read_only = "是" if (t.metadata or {}).get("read_only") else ""

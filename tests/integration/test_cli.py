@@ -15,6 +15,7 @@ from rich.console import Console
 
 from mimir import cli as cli_mod
 from mimir.agent import AgentRuntime
+from mimir.approval import ApprovalPolicy
 from mimir.cli import AgentCLI, main
 from mimir.config import ConfigError, load_settings
 from tests.fakes import ScriptedChatModel, tool_call
@@ -127,6 +128,37 @@ def test_tools_command_shows_read_only_column(app):
     assert "是" in cols_read
     # write_file 所在行的“只读”列不应为“是”（写工具不是只读）
     assert cols_write[2] != "是" if len(cols_write) > 2 else True
+
+
+@pytest.mark.parametrize("required,allowed,enabled,expected", [
+    (False, False, True, "按参数"),
+    (True, False, True, "是"),
+    (False, True, True, "已始终允许"),
+    (False, False, False, "按参数"),
+])
+def test_tools_displays_argument_rules_without_evaluating_them(app, required, allowed, enabled, expected):
+    def should_not_run(args):
+        pytest.fail("显示工具列表不应执行参数规则")
+
+    app.rt.approval = ApprovalPolicy(
+        ["read_file"] if required else [], enabled=enabled, arg_rules={"read_file": should_not_run},
+    )
+    if allowed:
+        app.rt.approval.allow("read_file")
+    app.handle_command("/tools")
+    line = next(line for line in out(app).splitlines() if "read_file" in line)
+    assert [cell.strip() for cell in line.split("│")][3] == expected
+
+
+def test_config_lists_only_tools_declared_required(app):
+    app.rt.approval = ApprovalPolicy(
+        ["write_file", "disabled_tool"], enabled=False, arg_rules={"read_file": lambda args: True},
+    )
+    app.rt.approval.allow("write_file")
+    app.handle_command("/config")
+    text = out(app)
+    assert "write_file" in text and "disabled_tool" in text
+    assert "read_file" not in text
 
 
 @pytest.mark.parametrize("cmd", [

@@ -10,6 +10,7 @@ from langchain_core.tools import tool
 
 from mimir import turn
 from mimir.agent import AgentRuntime
+from mimir.approval import ApprovalPolicy
 from mimir.config import load_settings
 from mimir.tools._common import ToolResult, set_meta
 from tests.fakes import ScriptedChatModel, tool_call, tool_calls
@@ -99,12 +100,37 @@ def test_always_allow_applies_after_turn(rt, model):
     seen = []
 
     def ask(value):
-        seen.append(rt.approval.needs("write_file"))
+        seen.append(rt.approval.needs("write_file", value["args"]))
         return {"approved": True}, True
 
     run(rt, ask=ask)
     assert seen == [True]  # 本轮内策略不变
     assert "write_file" in rt.approval.session_allowed
+
+
+def test_argument_rule_always_allow_applies_only_after_turn(rt, model, workspace):
+    rt.approval = ApprovalPolicy([], arg_rules={"write_file": lambda args: args["path"].endswith(".txt")})
+    rt.switch_model(rt.model_name)
+    model.script = [tool_calls(
+        ("write_file", {"path": "first.txt", "content": "第一次"}, "first"),
+        ("write_file", {"path": "second.txt", "content": "第二次"}, "second"),
+    ), "完成"]
+    seen = []
+
+    def ask(value):
+        seen.append((value["id"], rt.approval.needs("write_file", value["args"])))
+        return {"approved": True}, True
+
+    end, _, _ = run(rt, ask=ask)
+    assert end.error is None and seen == [("first", True), ("second", True)]
+    assert "write_file" in rt.approval.session_allowed
+    assert (workspace / "first.txt").read_text(encoding="utf-8") == "第一次"
+    assert (workspace / "second.txt").read_text(encoding="utf-8") == "第二次"
+
+    model.script = [tool_call("write_file", {"path": "third.txt", "content": "下一轮"}), "完成"]
+    end, _, _ = run(rt, ask=ask)
+    assert end.error is None and len(seen) == 2
+    assert (workspace / "third.txt").read_text(encoding="utf-8") == "下一轮"
 
 
 def test_cancel_before_run(rt, model):
