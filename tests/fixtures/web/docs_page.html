@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><title>快速开始 — Mimir 文档</title><meta charset="utf-8"></head>
+<body>
+  <nav><ul><li>文档导航</li></ul></nav>
+  <template><p>未启用的模板</p></template>
+  <noscript>请启用 JavaScript</noscript>
+  <main><section>
+    <h1>快速开始</h1>
+    <p>使用 <code>html_to_markdown</code> 转换网页。<br>查看 <a href="../api/#fetch">接口说明</a>。</p>
+    <h2>步骤</h2>
+    <ol><li>读取文档</li><li>解析正文<ul><li>去掉导航</li><li>保留代码</li></ul></li></ol>
+    <pre class="language-python">from mimir.tools.web import html_to_markdown
+
+text = html_to_markdown("&lt;p&gt;正文&lt;/p&gt;", "https://example.com/")
+  # 示例缩进
+</pre>
+    <table>
+      <tr><th>配置</th><th>说明</th></tr>
+      <tr><td><code>mode</code></td><td>head | tail<br>默认 head</td></tr>
+      <tr><td colspan="2">只读转换</td></tr>
+    </table>
+    <p><img src="flow.png" alt="转换流程"> <a href="javascript:alert(1)">展示示例</a></p>
+    <svg><text>图形内部文字</text></svg>
+    <iframe src="video.html">视频播放器</iframe>
+  </section></main>
+  <footer>返回顶部</footer>
+</body>
+</html>
