@@ -230,6 +230,10 @@ class StreamPrinter:
         """逐行输入退回模式下不展示工具实时输出（TUI 的 DynamicPrinter 会覆盖此方法）。"""
         pass
 
+    def todos_updated(self, todos: list[dict]) -> None:
+        """逐行模式沿用工具结果展示，完整清单由 /todos 查看。"""
+        pass
+
     def _render(self):
         # 思考过程的标题也放在 Live 内，重试丢弃时一并清除
         return stream_renderable(self.mode or "text", self.buf)
@@ -433,12 +437,7 @@ class AgentCLI:
             except Exception as e:
                 logger.warning("无法启动新界面，改用逐行输入：%s", e)
             else:
-                allow_questions = self.allow_questions
-                self.allow_questions = False
-                try:
-                    ui.run()
-                finally:
-                    self.allow_questions = allow_questions
+                ui.run()
                 return
         self.classic_loop()
 
@@ -498,6 +497,8 @@ class AgentCLI:
             self.printer.end()
             if show_tools:
                 self.console.print(tool_result_text(ev.message))
+        elif isinstance(ev, turn.TodosUpdated):
+            self.printer.todos_updated(ev.todos)
         elif isinstance(ev, turn.Retry):
             self.printer.discard()  # 清掉半截输出
             self.console.print(Text.assemble(
@@ -694,6 +695,7 @@ class AgentCLI:
 
     def cmd_new(self, _: str) -> None:
         sid = self.rt.new_session()
+        self.printer.todos_updated(self.rt.todos())
         self.console.print(f"[green]已开始新会话[/] {sid}")
 
     def cmd_sessions(self, _: str) -> None:
@@ -730,6 +732,7 @@ class AgentCLI:
         if s is None:
             return
         self.rt.resume_session(s.thread_id)
+        self.printer.todos_updated(self.rt.todos())
         self.console.print(f"[green]已恢复会话[/] {s.thread_id}：{escape(s.title)}")
         self.show_history(limit=10)
 

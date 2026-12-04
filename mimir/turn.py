@@ -1,6 +1,6 @@
 """执行一轮对话：驱动 LangGraph 运行，把过程转换成事件交给界面。
 
-界面只负责显示事件、回答危险操作确认，不直接接触 LangGraph。同一套执行逻辑可以配不同的界面：
+界面只负责显示事件、回答危险操作确认和用户问题，不直接接触 LangGraph。同一套执行逻辑可以配不同的界面：
 现在的逐行输出、输入框固定在底部的界面，以及以后的无头模式。
 
 中断：界面调用 `TurnRunner.cancel()`（可以从其他线程调用），模型输出或确认阶段停止请求；
@@ -69,6 +69,12 @@ class ToolResult:
 
 
 @dataclass
+class TodosUpdated:
+    """工具节点保存后的当前任务清单。"""
+    todos: list[dict]
+
+
+@dataclass
 class Retry:
     """模型请求连接中断，即将重试。界面应丢弃这次请求已显示的半截输出。"""
     attempt: int
@@ -104,7 +110,7 @@ class TurnEnd:
 
 
 Event = (
-    Status | ReasoningDelta | TextDelta | ToolCall | ToolOutput | ToolResult
+    Status | ReasoningDelta | TextDelta | ToolCall | ToolOutput | ToolResult | TodosUpdated
     | Retry | Compact | ProjectUpdated | TurnEnd
 )
 Emit = Callable[[Event], None]
@@ -359,4 +365,6 @@ class TurnRunner:
                 for m in msgs:
                     if isinstance(m, ToolMessage):
                         self.emit(ToolResult(m))
+                if "todos" in value:
+                    self.emit(TodosUpdated([dict(item) for item in value["todos"]]))
                 self.emit(Status(THINKING))

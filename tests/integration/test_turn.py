@@ -198,6 +198,21 @@ def test_noninteractive_question_returns_assumption_prompt_without_waiting(rt, m
     assert not end.interrupted and end.error is None and texts(events) == "我会说明假设"
 
 
+def test_todo_updates_emit_saved_snapshots_and_clear_even_without_streaming(rt, model):
+    todos = [{"content": "等待用户确认", "status": "in_progress"}]
+    model.script = [
+        tool_call("todo_write", {"todos": todos}),
+        tool_call("todo_write", {"todos": [{"content": "无效状态", "status": "unknown"}]}),
+        tool_call("todo_write", {"todos": []}),
+        "完成",
+    ]
+    end, events, _ = run(rt)
+    updates = [event for event in events if isinstance(event, turn.TodosUpdated)]
+    assert [event.todos for event in updates] == [todos, []]
+    assert rt.todos() == [] and end.error is None
+    assert events.index(updates[0]) < events.index(updates[1]) < events.index(end)
+
+
 def test_keyboard_interrupt_counts_as_interrupted(rt, model):
     model.script = [KeyboardInterrupt()]
     end, _, _ = run(rt)
