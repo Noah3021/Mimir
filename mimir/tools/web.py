@@ -1,10 +1,21 @@
-"""联网工具的网页内容转换。"""
+"""联网工具的网页转换、请求和访问限制。"""
 from __future__ import annotations
 
 import re
+import socket
+import ssl
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import urljoin
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
+from urllib import request as urllib_request
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+from .. import __version__
+from ..config import ToolsConfig
 
 _DROP_TAGS = {"script", "style", "nav", "footer", "noscript", "template", "svg", "iframe"}
 _VOID_TAGS = {
@@ -229,3 +240,194 @@ def html_to_markdown(html: str, base_url: str) -> str:
     renderer = _MarkdownRenderer(base_url)
     body = _normalize_markdown(renderer.render(parser.root))
     return "\n\n".join(part for part in (renderer.title, body) if part)
+
+
+MAX_FETCH_BYTES = 5 * 1024 * 1024
+_MAX_REDIRECTS = 5
+_FAKE_IP_NETWORK = ip_network("198.18.0.0/15")
+_SHARED_NETWORK = ip_network("100.64.0.0/10")
+_FETCH_HEADERS = {
+    "User-Agent": f"Mimir/{__version__}",
+    "Accept": "text/html,application/json,text/*;q=0.9,*/*;q=0.5",
+}
+_CHARSET_PATTERN = re.compile(r"charset\s*=\s*['\"]?\s*([\w.-]+)", re.IGNORECASE)
+
+
+@dataclass
+class FetchResult:
+    """请求结果：text 是解码后的正文，message 非空时直接向用户报告。"""
+
+    url: str
+    text: str = ""
+    content_type: str = ""
+    size: int = 0
+    truncated: bool = False
+    message: str = ""
+    is_error: bool = False
+
+    @property
+    def notice(self) -> str:
+        return "内容超过 5 MB，只处理了前 5 MB" if self.truncated else ""
+
+
+def _restricted_address(address: IPv4Address | IPv6Address) -> bool:
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if isinstance(address, IPv4Address):
+        if address in _FAKE_IP_NETWORK:
+            return False
+        # 共享地址段的 is_private 等属性均为 False，但同样属于需求限定的拒绝范围。
+        if address in _SHARED_NETWORK:
+            return True
+    return (address.is_private or address.is_loopback or address.is_link_local
+            or address.is_reserved or address.is_unspecified or address.is_multicast)
+
+
+def _uses_proxy(url: httpx.URL) -> bool:
+    proxies = urllib_request.getproxies()
+    return bool((proxies.get(url.scheme) or proxies.get("all"))
+                and not urllib_request.proxy_bypass(url.netloc.decode("ascii")))
+
+
+def _check_fetch_target(url: httpx.URL, cfg: ToolsConfig, resolver: Callable) -> str | None:
+    host = url.raw_host.decode("ascii").lower().rstrip(".")
+    if url.scheme not in {"http", "https"} or not host:
+        return "错误：URL 必须是包含主机名的 http / https 地址，请检查后重试"
+    for domain in cfg.web_blocked_domains:
+        if host == domain or (domain.startswith("*.") and host.endswith(domain[1:])):
+            return f"错误：{host} 在 web.blocked_domains 中，已拒绝访问"
+    if cfg.web_allow_private_network:
+        return None
+    denied = (f"错误：{host} 解析到内网或本机地址，默认不允许访问；"
+              "需要访问本地服务时在配置里设置 web.allow_private_network: true")
+    if host == "localhost" or host.endswith(".localhost"):
+        return denied
+    try:
+        address = ip_address(host)
+    except ValueError:
+        if _uses_proxy(url):
+            return None
+        try:
+            addresses = resolver(host, url.port or (443 if url.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError:
+            return f"错误：无法解析域名 {host}，请检查域名拼写、网络或代理设置后重试"
+        if not addresses:
+            return f"错误：无法解析域名 {host}，请检查域名拼写、网络或代理设置后重试"
+        if any(_restricted_address(ip_address(info[4][0])) for info in addresses):
+            return denied
+        return None
+    return denied if _restricted_address(address) else None
+
+
+def _decode_fetch_body(data: bytes, content_type: str) -> str:
+    encodings = []
+    charset = _CHARSET_PATTERN.search(content_type)
+    if charset:
+        encodings.append(charset[1])
+    if content_type.partition(";")[0].strip().lower() in {"text/html", "application/xhtml+xml"}:
+        for meta in re.finditer(r"<meta\b[^>]*>", data[:2048].decode("latin-1"), re.IGNORECASE):
+            charset = _CHARSET_PATTERN.search(meta[0])
+            if charset:
+                encodings.append(charset[1])
+    for encoding in encodings:
+        try:
+            return data.decode(encoding, errors="replace")
+        except LookupError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _wrap_external_data(text: str, source: str) -> str:
+    source = source.replace('"', "%22")
+    text = re.sub(r"</external-data", r"<\\/external-data", text, flags=re.IGNORECASE)
+    return f'<external-data source="{source}">\n{text}\n</external-data>'
+
+
+def _request_failure(url: str, error: httpx.RequestError) -> FetchResult:
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, ssl.SSLError):
+            return FetchResult(url, is_error=True,
+                               message="错误：TLS 证书校验或握手失败，请检查系统时间、证书和代理设置后重试")
+        cause = cause.__cause__ or cause.__context__
+    if isinstance(error, httpx.TimeoutException):
+        message = "错误：请求超时（20 秒），请稍后重试或检查网络与代理设置"
+    elif isinstance(error, httpx.ConnectError):
+        message = "错误：无法连接目标地址，请检查网址、网络或代理设置后重试"
+    else:
+        message = "错误：网络请求失败，请检查网络与代理设置后重试"
+    return FetchResult(url, is_error=True, message=message)
+
+
+def fetch_url(
+    url: str,
+    *,
+    cfg: ToolsConfig,
+    client: httpx.Client | None = None,
+    resolver: Callable = socket.getaddrinfo,
+) -> FetchResult:
+    """按访问限制抓取至多 5 MB；注入的客户端由调用方管理，重定向逐跳校验。"""
+    try:
+        urlsplit(url)  # httpx 会把未闭合的 IPv6 方括号编码为主机名，这里先检查 URL 语法。
+        target = httpx.URL(url)
+    except (httpx.InvalidURL, ValueError):
+        return FetchResult(url, is_error=True, message="错误：URL 无效，请检查 http / https 地址后重试")
+    error = _check_fetch_target(target, cfg, resolver)
+    if error:
+        return FetchResult(str(target), is_error=True, message=error)
+
+    context = httpx.Client() if client is None else nullcontext(client)
+    with context as http:
+        redirects = 0
+        while True:
+            current = str(target)
+            try:
+                with http.stream("GET", target, headers=_FETCH_HEADERS, timeout=httpx.Timeout(20),
+                                 follow_redirects=False) as response:
+                    if response.has_redirect_location:
+                        try:
+                            urlsplit(response.headers["location"])
+                            destination = target.join(response.headers["location"])
+                        except (httpx.InvalidURL, ValueError):
+                            return FetchResult(current, is_error=True,
+                                               message="错误：重定向地址无效，请检查目标网址后重试")
+                        error = _check_fetch_target(destination, cfg, resolver)
+                        if error:
+                            return FetchResult(str(destination), is_error=True, message=error)
+                        old_host = target.raw_host.decode("ascii").lower().removeprefix("www.")
+                        new_host = destination.raw_host.decode("ascii").lower().removeprefix("www.")
+                        if old_host != new_host:
+                            return FetchResult(current,
+                                               message=f"该地址重定向到 {destination}，请确认后用新地址重新调用")
+                        if redirects >= _MAX_REDIRECTS:
+                            return FetchResult(current, is_error=True,
+                                               message="错误：重定向超过 5 跳，请检查网址后重试")
+                        redirects += 1
+                        target = destination
+                        continue
+
+                    try:
+                        length = int(response.headers.get("content-length", "0"))
+                    except ValueError:
+                        length = 0
+                    data = bytearray()
+                    truncated = length > MAX_FETCH_BYTES
+                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                        data.extend(chunk[:MAX_FETCH_BYTES - len(data)])
+                        if len(data) >= MAX_FETCH_BYTES:
+                            truncated = True
+                            break
+                    content_type = response.headers.get("content-type", "application/octet-stream")
+                    text = _decode_fetch_body(bytes(data), content_type)
+                    result = FetchResult(current, text=text, size=len(data), truncated=truncated,
+                                         content_type=content_type.partition(";")[0].strip().lower())
+                    if response.is_error:
+                        result.is_error = True
+                        result.message = f"错误：HTTP {response.status_code} {response.reason_phrase}"
+                        if text:
+                            result.message += "\n" + _wrap_external_data(text[:500], current)
+                        if result.notice:
+                            result.message += "\n" + result.notice
+                    return result
+            except httpx.RequestError as e:
+                return _request_failure(current, e)
