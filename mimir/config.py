@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
-# 默认配置随包发布（不含模型和密钥）；用户配置在 MIMIR_HOME（默认 ~/.mimir）下，启动时覆盖在默认配置上
+# 默认配置随包发布，发行包可预置搜索 Key；用户配置在 MIMIR_HOME（默认 ~/.mimir）下，启动时覆盖默认配置
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = PACKAGE_DIR / "default_config.yaml"
 HOME_ENV = "MIMIR_HOME"
