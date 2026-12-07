@@ -4,12 +4,47 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from .file_tracker import FileTracker
 
 if TYPE_CHECKING:
     from .shell import BackgroundTasks, ShellSession, ShellSpec
+
+
+@dataclass(frozen=True)
+class WebCacheEntry:
+    """网页的完整处理结果，所有调用在返回时各自截断。"""
+
+    source: str
+    body: str
+    expires_at: float
+
+
+class WebCache:
+    """运行时共享的网页缓存；锁只保护缓存读写，不串行化网络请求。"""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, WebCacheEntry] = {}
+        self._lock = threading.Lock()
+
+    def get(self, url: str) -> WebCacheEntry | None:
+        with self._lock:
+            entry = self._entries.get(url)
+            if entry is not None and entry.expires_at <= monotonic():
+                del self._entries[url]
+                return None
+            return entry
+
+    def put(self, url: str, source: str, body: str) -> WebCacheEntry:
+        with self._lock:
+            now = monotonic()
+            for expired in [key for key, entry in self._entries.items() if entry.expires_at <= now]:
+                del self._entries[expired]
+            entry = WebCacheEntry(source, body, now + 15 * 60)
+            self._entries[url] = entry
+            return entry
 
 
 @dataclass
@@ -27,6 +62,8 @@ class ToolContext:
     shell_spec: ShellSpec | None = None
     # 后台任务属于整个运行时，切换会话时保留
     background: BackgroundTasks | None = None
+    # 网页缓存属于整个运行时，/new 和 /resume 不清空
+    web_cache: WebCache = field(default_factory=WebCache)
 
     def reset_session(self) -> None:
         """/new、/resume 时调用：清空和具体会话绑定的状态。恢复会话后磁盘内容可能早已变化。"""

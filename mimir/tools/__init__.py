@@ -10,6 +10,7 @@ from .context import ToolContext
 from .filesystem import build_filesystem_tools
 from .search import build_search_tools, find_ripgrep
 from .shell import build_shell_tools
+from .web import build_web_tools
 
 
 def build_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTool]:
@@ -25,6 +26,7 @@ def build_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTo
         *build_search_tools(cfg, ctx, extra_read_dirs=extra_read_dirs),
         *build_shell_tools(cfg, ctx),
         *build_collaboration_tools(),
+        *build_web_tools(cfg, ctx),
     ]
     disabled = set(cfg.disabled)
     return [t for t in tools if t.name not in disabled]

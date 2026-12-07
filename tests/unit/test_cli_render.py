@@ -81,6 +81,17 @@ def test_tool_call_text_shows_shell_description():
     assert "dim" in str(t.spans[-1].style)
 
 
+def test_web_tool_call_keeps_full_url_and_wraps_long_lines():
+    url = "https://example.com/" + "x" * 2100 + "?query=END"
+    call = tool_call_text({"name": "web_fetch", "args": {"url": url, "max_chars": 100}})
+    assert call.plain == f"● web_fetch({url})"
+    console = make_console(width=32)
+    console.print(call)
+    text = output(console)
+    assert url in "".join(text.split())
+    assert len(text.splitlines()) > 60 and "…" not in text
+
+
 def test_format_args_run_shell_description_and_banner_fallback(tmp_path, workspace, monkeypatch):
     from types import SimpleNamespace
     from mimir.cli import AgentCLI

@@ -1,0 +1,20 @@
+{
+  "query": "Python 文档",
+  "results": [
+    {
+      "title": "Python 文档",
+      "url": "https://docs.python.org/zh-cn/3/",
+      "content": "Python 官方文档，包括教程与标准库参考。",
+      "score": 0.98,
+      "raw_content": null
+    },
+    {
+      "title": "Python 教程",
+      "url": "https://docs.python.org/zh-cn/3/tutorial/",
+      "content": "Python 语言与系统的基本概念和功能。",
+      "score": 0.95,
+      "raw_content": null
+    }
+  ],
+  "response_time": 0.25
+}

@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from mimir.agent import AgentRuntime
 from mimir.config import load_settings
+from mimir.tools.web import FetchResult
 from tests.fakes import ScriptedChatModel, tool_call
 from tests.unit.test_shell_process import _pid_alive, _wait_pid_dead
 from tests.unit.test_tools_shell import _py_exec
@@ -77,6 +78,37 @@ def test_system_prompt_stable_within_session(rt, models):
     turn(rt, "一")
     turn(rt, "二")
     assert models["m1"].calls[0][0].content == models["m1"].calls[1][0].content
+
+
+def test_web_policy_is_registered_and_cache_survives_session_and_model_changes(rt, monkeypatch):
+    requested = []
+
+    def fetch(url, **kwargs):
+        requested.append(url)
+        return FetchResult(url, content_type="text/html", text="<h1>文档</h1>")
+
+    monkeypatch.setattr("mimir.tools.web.fetch_url", fetch)
+    tool = next(t for t in rt.tools if t.name == "web_fetch")
+    original_schema = tool.args
+    original_description = tool.description
+    url = "https://example.com/doc"
+    first = tool.invoke({"url": url})
+    original_session = rt.thread_id
+    rt.new_session()
+    assert tool.invoke({"url": url}).text == first.text
+    rt.resume_session(original_session)
+    assert tool.invoke({"url": url}).text == first.text
+    rt.switch_model("m2")
+    assert tool.invoke({"url": url}).text == first.text and requested == [url]
+    assert tool.args == original_schema and tool.description == original_description
+    assert not rt.approval.requires("web_fetch")
+    assert not rt.approval.needs("web_fetch", {"url": url})
+    assert rt.approval.needs("web_fetch", {"url": url + "?" + "q" * 501})
+    reopened = AgentRuntime(rt.settings)
+    try:
+        assert reopened.tool_ctx.web_cache.get(url) is None
+    finally:
+        reopened.close()
 
 
 def test_unknown_model(rt):

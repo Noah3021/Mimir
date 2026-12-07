@@ -1,6 +1,6 @@
 # Mimir — 个人 CLI 智能体（LangChain + LangGraph）
 
-一个运行在终端中的个人 AI 助手：支持多模型切换（OpenAI / Claude / DeepSeek / Gemini / 任意 OpenAI 兼容接口）、本地文件读写、Shell 命令、基础工具（时间/计算器），会话通过 SQLite 持久化，可随时恢复；长对话按 token 自动压缩，并能读取项目说明文件 `MIMIR.md` 和 git 状态作为上下文。
+一个运行在终端中的个人 AI 助手：支持多模型切换（OpenAI / Claude / DeepSeek / Gemini / 任意 OpenAI 兼容接口）、本地文件读写、Shell 命令、网页抓取、联网搜索和基础工具（时间/计算器），会话通过 SQLite 持久化，可随时恢复；长对话按 token 自动压缩，并能读取项目说明文件 `MIMIR.md` 和 git 状态作为上下文。
 
 ## 安装
 
@@ -58,7 +58,7 @@ API Key（输入时不显示）：**********
 - 协议选好后会自动拉取该服务的模型列表（`GET /models`）：`↑↓` 移动、空格勾选一个或多个模型，每个模型可用 `←→` 单独调整推理强度；模型名命中 DeepSeek/Qwen/Kimi/GLM 等关键词时还能开关思考内容（reasoning_content）回传；按 `Enter` 原地测试连接，`Tab` 完成选择。服务不支持 `/models` 时会提示手动输入模型名（逗号分隔）。
 - 配置名称（`models` 下的键）由模型 ID 自动生成，不用再单独起名字。
 - 想再加一个模型，运行 `mimir init`，原有的模型不受影响。用 `/model <名称>` 在对话中切换。
-- 遇到问题运行 `mimir doctor`，它会检查配置文件、每个模型能否连通，以及 git 等可选工具。
+- 遇到问题运行 `mimir doctor`，它会检查配置文件、模型连接、HTTPS 证书、联网搜索，以及 git 等可选工具。
 
 配置和数据都保存在 `~/.mimir/`（Windows 为 `C:\Users\<用户名>\.mimir\`），可以用环境变量 `MIMIR_HOME` 改到别的目录：
 
@@ -76,7 +76,7 @@ API Key（输入时不显示）：**********
 | `mimir` | 开始对话 |
 | `mimir init` | 添加模型 |
 | `mimir init --import <目录>` | 从旧版本的源码目录导入配置、API Key 和会话数据（原目录不改动） |
-| `mimir doctor` | 检查环境和模型（`--offline` 不测试连接） |
+| `mimir doctor` | 检查环境、模型和搜索（`--offline` 不测试模型和搜索连接） |
 
 常用启动参数：
 
@@ -117,7 +117,7 @@ API Key（输入时不显示）：**********
 
 ## 配置说明
 
-默认设置随程序一起安装（`mimir/default_config.yaml`），里面没有任何模型和密钥。`~/.mimir/config.yaml` 只需要写和默认值不同的部分，启动时逐项覆盖默认设置，例如只改上下文窗口：
+默认设置随程序一起安装（`mimir/default_config.yaml`）。`~/.mimir/config.yaml` 只需要写和默认值不同的部分，启动时逐项覆盖默认设置，例如只改上下文窗口：
 
 ```yaml
 agent:
@@ -137,10 +137,40 @@ models:
   - `agent.project`：项目说明文件和 git 状态，见下文“项目说明（MIMIR.md）”。
 - `models`：任意多个模型，`provider` 可选 `openai`（含 Gemini 及其他 OpenAI 兼容接口）/ `deepseek` / `anthropic`；值可用 `${ENV}` / `${ENV:默认值}` 引用环境变量；`context_window` 可单独设置窗口大小；额外字段（如 `use_responses_api`、`extra_body`）原样传给对应的模型类。
 - `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、`search.ripgrep`（`glob` / `grep` 使用的 ripgrep：`auto` 默认，优先用程序自带的 rg，找不到再用 PATH 里的；也可填路径或 PATH 命令名；`off` 只用内置实现，找不到时会打警告并自动退回内置实现）、`shell`（`executable` 默认 `auto`，Windows 优先 Git Bash、其次 PowerShell / cmd，`null` 同 `auto`，想用 cmd 请显式填 `cmd.exe`；`timeout` 仅用于前台；`max_background` 为后台运行数量上限，默认 4，必须为正整数；`env_passthrough` 允许透传给子进程的敏感变量名；`output_dir` 保存前台超长输出与后台完整日志；`blocked_patterns` 危险片段黑名单）。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
+- `tools.web`：联网工具开关 `enabled`、是否允许读取内网地址 `allow_private_network`、网页域名黑名单 `blocked_domains`，以及搜索后端 `search.provider` 和 Key 引用 `search.api_key`，用法见下文。
 - `memory`：SQLite 数据库路径；`transcripts` 明文对话记录的开关与目录。
 - `cli` / `logging`：流式输出、显示工具调用/推理过程、输入历史、日志文件。
 
 API Key 依次从当前目录的 `.env`、`~/.mimir/.env` 读取，系统环境变量优先。手动配置的写法见 `.env.example`。
+
+### 网页抓取与搜索
+
+可以让助手“读取这个文档页面并说明如何使用”，或“搜索这个报错并给出来源链接”。`web_fetch` 读取网页，`web_search` 通过 Tavily 搜索。网页和搜索结果都以外部数据提供给模型。
+
+从 GitHub Releases 下载的 wheel、源码包和 Windows exe 预置 Tavily 搜索配置，用户无需单独注册搜索账号。搜索请求由本机直接发送到 Tavily。使用自己的搜索 Key 时，在 `.env` 中设置 `MIMIR_SEARCH_API_KEY`，即可覆盖发行包的默认值。
+
+通过 Git 仓库安装或从源码运行时，在 `.env` 中设置 `TAVILY_API_KEY`，再把以下内容合并到用户配置中：
+
+```yaml
+tools:
+  web:
+    enabled: true
+    allow_private_network: false
+    blocked_domains: []
+    search:
+      provider: tavily
+      api_key: ${TAVILY_API_KEY:}
+```
+
+- 关闭搜索：将 `tools.web.search.provider` 设为 `none`；关闭所有联网工具：将 `tools.web.enabled` 设为 `false`。修改配置后重新启动 Mimir。
+- `web_fetch` 把 HTML 转成 Markdown；JSON 和其他文本原样返回，图片、PDF 等只报告类型和大小。每次下载最多 5 MB，网络操作超时为 20 秒，同一 URL 在本次运行中缓存 15 分钟。
+- 默认拒绝内网和本机目标。访问本地服务时，可设置 `tools.web.allow_private_network: true`；`blocked_domains` 支持精确域名和 `*.example.com` 子域名规则。同域重定向最多跟随 5 次，跨域重定向会返回新地址供确认。
+- `web_fetch` 默认不需要确认，URL 超过 2000 字符或查询参数超过 500 字符时转为确认，调用行和确认框会显示完整 URL。也可将 `web_fetch` 加入 `tools.require_approval`，让每次抓取都先确认；关闭审批或选择“本次运行始终允许”后沿用其他工具的放行规则。
+- `web_search` 默认返回 5 条结果，可请求 1–10 条；每条包括标题、链接和最多 300 字符的摘要。只读工具可以与其他只读调用并行执行。
+
+运行 `mimir doctor` 可检查搜索是否开启、Key 是否已配置，并用关键词 `Mimir` 实际搜索一次，显示返回条数或失败原因。`mimir doctor --offline` 跳过模型和搜索连接测试，仍检查配置、HTTPS 证书和本地工具。
+
+共享 Key 会随发行包交付，可以从安装包中提取；使用默认 Key 的所有用户共同消耗维护者的 Tavily 额度。
 
 ## 上下文管理
 
@@ -182,8 +212,10 @@ API Key 依次从当前目录的 `.env`、`~/.mimir/.env` 读取，系统环境�
 | `kill_shell` | 结束本次 Mimir 启动的后台任务进程树，返回最后输出 | |
 | `todo_write` | 多步任务的任务清单（整体替换），终端里显示进度 | |
 | `ask_user` | 需要你做决定时给出选项让你选择，也可自己输入 | |
+| `web_fetch` | 读取网页，HTML 转 Markdown；完整显示 URL，超长 URL 或查询参数触发确认 | 按参数 |
+| `web_search` | Tavily 搜索，返回标题、链接和摘要；配置后启用 | |
 
-文件与搜索工具可读取工作目录及配置的工具输出目录，写入仍限于工作目录。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
+文件与本地搜索工具可读取工作目录及配置的工具输出目录，写入仍限于工作目录。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
 
 确认写文件时，确认框里显示的是改动的 diff（新建文件显示前 40 行）；如果预计会失败（比如原文对不上），会直接提示原因。确认时可输入 `y` 允许、`n` 拒绝、`a` 本次运行始终允许，或直接输入意见（拒绝并反馈给助手）。`/tools` 列出所有工具、是否只读、是否需要确认。
 
@@ -192,7 +224,7 @@ API Key 依次从当前目录的 `.env`、`~/.mimir/.env` 读取，系统环境�
 - 多步任务中助手会用 `todo_write` 维护清单。TUI 在输入框上方显示（`☐` 待做、`◐` 进行中、`☑` 完成，最多 6 项），`/todos` 查看完整内容。清单跟随会话：`/new` 为空，`/resume` 恢复，切换模型保留。全部完成后到你下一次提问时收起。
 - 清单有未完成项、连续多次工具调用没有更新时，会提醒助手一次；间隔由 `agent.todo_nudge_calls` 设置（默认 10）。
 - 助手需要你做决定时用 `ask_user` 提问：方向键或数字键选择，多选用空格勾选、回车提交，也可选“其他”自己输入；`Esc` 表示不回答并结束本轮。逐行模式输入序号（多选用逗号分隔）。`-p` 单次模式和管道输入不会等待回答，助手会自行假设并说明。
-- 助手一次发出多个读文件、搜索调用时会并行执行（最多 8 个），写文件和命令仍按顺序执行。
+- 助手一次发出多个读文件、本地搜索、网页抓取或联网搜索调用时会并行执行（最多 8 个），写文件和命令仍按顺序执行。
 
 ### 后台命令
 
@@ -236,7 +268,7 @@ Mimir/
 └── mimir/
     ├── __init__.py          # 包信息（版本号）
     ├── __main__.py          # 支持 python -m mimir
-    ├── default_config.yaml  # 默认配置（不含模型和密钥）
+    ├── default_config.yaml  # 默认配置（含联网工具设置）
     ├── config.py            # 配置加载：默认配置 + 用户配置合并、环境变量插值
     ├── providers.py         # 接口协议（OpenAI 兼容 / Responses / Anthropic）、获取模型列表
     ├── select.py            # 方向键单选/多选组件，mimir init 的模型勾选+配置一体化界面
@@ -256,13 +288,19 @@ Mimir/
     ├── agent.py             # 运行时组装
     ├── cli.py               # 富文本 CLI（逐行输出）与命令入口
     ├── tui.py               # 输入框固定在底部的交互界面
-    └── tools/               # 工具（basic / filesystem / search / shell）；_common 结果类型与截断，context 运行时上下文，file_tracker 读取登记
+    └── tools/               # 工具（basic / filesystem / search / shell / collaboration / web）；_common 结果类型与截断，context 运行时上下文，file_tracker 读取登记
 ```
 
 ## 扩展
 
 - **新增工具**：在 `mimir/tools/` 下用 `@tool` 编写，用 `set_meta` 标注是否只读（写文件的工具还可以提供审批预览函数），并在 `tools/__init__.py` 的 `build_tools` 中注册。可预期的失败用 `fail("…")` 返回，不要抛异常。
 - **新增模型**：运行 `mimir init`，或在 `~/.mimir/config.yaml` 的 `models` 下加一项，无需改代码。
+
+## 发布配置
+
+在 GitHub 仓库的 `Settings → Secrets and variables → Actions` 中，添加名为 `MIMIR_SEARCH_API_KEY` 的 Repository secret，值为维护者提供的 Tavily API Key。
+
+Release 工作流在构建 wheel、源码包和 Windows exe 前运行 `packaging/prepare_search.py`，将搜索配置写入构建目录中的默认配置。该脚本启用 Tavily，并保留用户通过环境变量覆盖 Key 的能力。缺少此 Secret 时，发布任务会报错并停止。
 
 ## 许可证
 

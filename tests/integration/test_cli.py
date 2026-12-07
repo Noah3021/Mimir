@@ -15,6 +15,7 @@ from rich.console import Console
 
 from mimir import cli as cli_mod
 from mimir.agent import AgentRuntime
+from mimir.approval import ApprovalPolicy
 from mimir.cli import AgentCLI, main
 from mimir.config import ConfigError, load_settings
 from tests.fakes import ScriptedChatModel, tool_call
@@ -127,6 +128,55 @@ def test_tools_command_shows_read_only_column(app):
     assert "是" in cols_read
     # write_file 所在行的“只读”列不应为“是”（写工具不是只读）
     assert cols_write[2] != "是" if len(cols_write) > 2 else True
+
+
+@pytest.mark.parametrize("required,allowed,enabled,expected", [
+    (False, False, True, "按参数"),
+    (True, False, True, "是"),
+    (False, True, True, "已始终允许"),
+    (False, False, False, "按参数"),
+])
+def test_tools_displays_argument_rules_without_evaluating_them(app, required, allowed, enabled, expected):
+    def should_not_run(args):
+        pytest.fail("显示工具列表不应执行参数规则")
+
+    app.rt.approval = ApprovalPolicy(
+        ["read_file"] if required else [], enabled=enabled, arg_rules={"read_file": should_not_run},
+    )
+    if allowed:
+        app.rt.approval.allow("read_file")
+    app.handle_command("/tools")
+    line = next(line for line in out(app).splitlines() if "read_file" in line)
+    assert [cell.strip() for cell in line.split("│")][3] == expected
+
+
+def test_config_lists_only_tools_declared_required(app):
+    app.rt.approval = ApprovalPolicy(
+        ["write_file", "disabled_tool"], enabled=False, arg_rules={"read_file": lambda args: True},
+    )
+    app.rt.approval.allow("write_file")
+    app.handle_command("/config")
+    text = out(app)
+    assert "write_file" in text and "disabled_tool" in text
+    assert "read_file" not in text
+
+
+def test_config_command_and_runtime_logs_do_not_expose_search_key(config_file, workspace, monkeypatch, caplog):
+    secret = "sk-search-cli-test"
+    monkeypatch.setenv("MIMIR_SEARCH_API_KEY", secret)
+    settings = load_settings(config_file, workspace=workspace)
+    assert settings.tools.web_search_api_key == secret
+    console = Console(file=io.StringIO(), width=120, color_system=None)
+    with caplog.at_level("INFO", logger="mimir"):
+        runtime = AgentRuntime(settings)
+        try:
+            AgentCLI(runtime, console).handle_command("/config")
+        finally:
+            runtime.close()
+    assert "当前配置" in console.file.getvalue()
+    assert "使用模型" in caplog.text
+    assert secret not in console.file.getvalue()
+    assert secret not in caplog.text
 
 
 @pytest.mark.parametrize("cmd", [
@@ -622,3 +672,21 @@ def test_approval_panel_new_file_content_not_colored_as_diff(app):
 def test_approval_panel_run_shell_unchanged(app):
     text = _render(app, app.approval_panel({"tool": "run_shell", "args": {"command": "echo hi"}}))
     assert "命令：" in text and "echo hi" in text
+
+
+@pytest.mark.parametrize("kind,required,warning", [
+    ("path", False, True), ("query", False, True), ("short", True, False),
+])
+def test_web_approval_panel_displays_full_url_and_rule_reason(app, kind, required, warning):
+    url = "https://example.com/" + ({"path": "x" * 2100, "query": "?" + "q" * 501, "short": "doc"}[kind])
+    if required:
+        app.rt.approval.required.add("web_fetch")
+    app.console.width = 32
+    text = _render(app, app.approval_panel({"tool": "web_fetch", "args": {"url": url}}))
+    assert url in "".join(ch for ch in text if ch not in " \n│")
+    details = app._format_args("web_fetch", {"url": url}).renderables
+    assert details[1].plain == url
+    assert ("可能在向外发送数据" in "".join(item.plain for item in details)) is warning
+    if warning:
+        assert f"URL 过长（{len(url)} 字符）" in details[2].plain
+        assert f"查询参数过长（{501 if kind == 'query' else 0} 字符）" in details[2].plain
