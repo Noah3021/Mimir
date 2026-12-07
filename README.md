@@ -25,40 +25,34 @@ pipx install git+https://github.com/Noah3021/Mimir
 
 ## 第一次使用
 
-直接运行 `mimir`。还没有配置时会自动进入设置：
+直接运行 `mimir`。首次启动会先显示品牌、版本和工作目录，再在同一个终端界面中完成配置；底部输入区始终可见：
 
 ```
 $ mimir
-还没有配置模型，先完成首次配置。
+Mimir v1.2.0
+当前工作目录
 
-配置 Mimir  配置保存在 ~/.mimir
+● 欢迎使用 Mimir
+  连接模型服务后，即可开始对话。
 
-Base URL（例如 https://api.your-relay.com/v1）：https://api.deepseek.com
-API Key（输入时不显示）：**********
-接口协议：
-❯ OpenAI 兼容
-  OpenAI Responses
-  Anthropic 兼容
+● 请输入模型服务地址
+  例如 https://api.example.com/v1
 
-获取到的模型：
-❯ [✓] deepseek-chat
-      推理 ◂ off ▸
-      思考内容(reasoning_content) ◂ 关 ▸
-      【 ✓ 可用（0.8s） 】
-  [ ] deepseek-reasoner
-已勾选 1 个 · ↑↓ 移动 · 空格 勾选/取消 · ←→ 调整 · Enter 测试该模型 · Tab 完成选择
-
-设为默认模型（从已勾选的模型中选）：
-❯ deepseek-chat
-
-已保存：模型 deepseek-chat（共 1 个），默认模型 deepseek-chat
+────────────────────────────────────────
+› 输入服务地址…
+────────────────────────────────────────
+连接服务 1/3 · Enter 继续
+Esc 返回 · Ctrl+C 取消
 ```
 
-- Base URL 需要手动填写，不再先选供应商品牌；填完 Key 后用方向键选接口协议（OpenAI 兼容 / OpenAI Responses / Anthropic 兼容），决定底层怎么调用。
-- 协议选好后会自动拉取该服务的模型列表（`GET /models`）：`↑↓` 移动、空格勾选一个或多个模型，每个模型可用 `←→` 单独调整推理强度；模型名命中 DeepSeek/Qwen/Kimi/GLM 等关键词时还能开关思考内容（reasoning_content）回传；按 `Enter` 原地测试连接，`Tab` 完成选择。服务不支持 `/models` 时会提示手动输入模型名（逗号分隔）。
+- 在底部输入区依次填写 Base URL、API Key，再用 `↑↓` 和 `Enter` 选择接口协议（OpenAI 兼容 / OpenAI Responses / Anthropic 兼容）。Key 使用掩码，不进入输入历史或对话记录。
+- 协议选好后会自动获取模型列表（`GET /models`）：`↑↓` 滚动、空格勾选一个或多个模型，展开后用 `←→` 调整推理强度；OpenAI 兼容协议下，模型名命中 DeepSeek/Qwen/Kimi/GLM 等关键词时还能开关思考内容（reasoning_content）回传。在“测试模型”行按 `Enter` 可测试或重测连接，`Tab` 完成选择。获取失败时可重试、修改连接信息或手动输入模型名（逗号分隔）。等待网络请求时仍可返回或取消。
 - 配置名称（`models` 下的键）由模型 ID 自动生成，不用再单独起名字。
-- 想再加一个模型，运行 `mimir init`，原有的模型不受影响。用 `/model <名称>` 在对话中切换。
+- 从本次选择中确定默认模型，再确认“保存并开始对话”，即可直接发送第一条消息。`Esc` 返回上一步并保留本轮输入，第一步按 `Esc` 退出；`Ctrl+C` 取消整个向导，最终确认前不写入配置。
+- 想再加模型，运行 `mimir init`，使用同一套界面，确认“保存配置”后返回终端，已有模型和其他配置会保留。用 `/model <名称>` 在对话中切换。
 - 遇到问题运行 `mimir doctor`，它会检查配置文件、模型连接、HTTPS 证书、联网搜索，以及 git 等可选工具。
+
+`-p` 单次提问和管道调用缺少配置时会提示先运行 `mimir init`；`--version`、`doctor`、`init --import` 可直接执行。
 
 配置和数据都保存在 `~/.mimir/`（Windows 为 `C:\Users\<用户名>\.mimir\`），可以用环境变量 `MIMIR_HOME` 改到别的目录：
 
