@@ -17,7 +17,6 @@ from rich.console import Console, Group
 from rich.live import Live
 from rich.segment import Segment
 from rich.markdown import Markdown
-from rich.cells import cell_len
 from rich.markup import escape
 from rich.padding import Padding
 from rich.panel import Panel
@@ -28,6 +27,7 @@ from rich.text import Text
 
 from . import __version__
 from .agent import AgentRuntime
+from .branding import banner_renderable, short_path
 from .config import REASONING_LEVELS, ConfigError, Settings, SetupRequired, load_settings
 from .onboarding import run_doctor, run_import, run_init
 from .graph import extract_chunk, message_text
@@ -71,16 +71,6 @@ def clip_lines(text: str, max_lines: int = 40) -> str:
     if len(lines) <= max_lines:
         return text
     return "\n".join(lines[:max_lines]) + f"\n…（共 {len(lines)} 行，仅显示前 {max_lines} 行）"
-
-
-def short_path(p: Any) -> str:
-    """用户目录下的路径缩写成 ~ 开头，例如 ~\\Desktop\\test。"""
-    p = Path(p)
-    try:
-        rel = p.resolve().relative_to(Path.home().resolve())
-    except (ValueError, OSError):
-        return str(p)
-    return "~" if rel == Path(".") else str(Path("~") / rel)
 
 
 class bullet:  # noqa: N801 —— 用起来像函数：bullet(Markdown(...))
@@ -157,45 +147,6 @@ def stream_renderable(mode: str, buf: str) -> Any:
         return Group(Text("✻ 思考过程", style="dim bold"),
                      Padding(Text(buf.strip(), style="dim italic"), (0, 0, 0, 2)))
     return bullet(Markdown(buf.strip()))
-
-
-# 启动画面左侧的大号字母（ANSI Shadow 字体），从上到下 cyan → blue 渐变
-LOGO = (
-    "███╗   ███╗██╗███╗   ███╗██╗██████╗ ",
-    "████╗ ████║██║████╗ ████║██║██╔══██╗",
-    "██╔████╔██║██║██╔████╔██║██║██████╔╝",
-    "██║╚██╔╝██║██║██║╚██╔╝██║██║██╔══██╗",
-    "██║ ╚═╝ ██║██║██║ ╚═╝ ██║██║██║  ██║",
-    "╚═╝     ╚═╝╚═╝╚═╝     ╚═╝╚═╝╚═╝  ╚═╝",
-)
-LOGO_COLORS = ("#00d7ff", "#00c3ff", "#00afff", "#009bff", "#0087ff", "#0073ff")
-LOGO_GAP = 3
-INFO_MUTED = "#5f87af"  # 启动画面右侧的次要信息（版本号、推理强度）
-
-
-def banner_renderable(name: str, version: str, model: str, reasoning: str, workspace: str,
-                      *, width: int, unicode: bool = True) -> Any:
-    """启动画面：左边大号字母，右边三行（名字和版本、模型和推理强度、工作目录）。
-
-    终端太窄或者编码不是 UTF-8 时只显示右边的三行。
-    """
-    # 三行垂直居中，正好对着 logo 的第 2~4 行，各取那一行的颜色；次要信息用偏灰的蓝
-    c1, c2, c3 = LOGO_COLORS[1:4]
-    info = Text.assemble((name, f"bold {c1}"), (f" v{version}", INFO_MUTED), "\n",
-                         (model, c2), (f" · 推理 {reasoning}", INFO_MUTED), "\n",
-                         (workspace, c3))
-    info_width = max(cell_len(line) for line in info.plain.split("\n"))
-    logo_width = max(cell_len(line) for line in LOGO)
-    if not unicode or width < logo_width + LOGO_GAP + info_width:
-        return info
-    logo = Text()
-    for i, (line, color) in enumerate(zip(LOGO, LOGO_COLORS, strict=True)):
-        logo.append(("\n" if i else "") + line, style=f"bold {color}")
-    grid = Table.grid(padding=(0, LOGO_GAP))
-    grid.add_column(no_wrap=True)
-    grid.add_column(vertical="middle", no_wrap=True)
-    grid.add_row(logo, info)
-    return grid
 
 
 class StreamPrinter:
@@ -283,6 +234,7 @@ class AgentCLI:
         self.approver = self._ask_approval  # 危险操作确认；新界面运行时换成底部的选择框
         self.questioner = ask_question or self._ask_question
         self.allow_questions = allow_questions
+        self.onboarding_complete = False
         self.session = self._make_prompt_session()
 
     # ---------- 输入 ----------
@@ -414,6 +366,9 @@ class AgentCLI:
     # ---------- 主循环 ----------
     def banner(self, hint: str | None = None) -> None:
         c = self.console
+        if self.onboarding_complete:
+            self.onboarding_complete = False
+            return
         c.print()
         c.print(banner_renderable(
             self.settings.agent.name, __version__, self.rt.model_config.model, self.rt.reasoning_level,
@@ -1121,7 +1076,7 @@ def _create_runtime(settings: Settings, args: argparse.Namespace, console: Conso
 def run_subcommand(name: str, rest: list[str]) -> int:
     p = argparse.ArgumentParser(prog=f"mimir {name}")
     if name == "init":
-        p.description = "添加一个模型：选择供应商、填写 API Key，测试连接后保存到 ~/.mimir/。可重复运行。"
+        p.description = "在终端界面中连接模型服务、选择模型并保存到 ~/.mimir/。可重复运行以添加模型。"
         p.add_argument("--import", dest="import_dir", metavar="DIR",
                        help="从旧版本的目录（含 config.yaml、.env、data/）导入模型、设置和会话数据，原目录不改动")
     else:
@@ -1147,17 +1102,17 @@ def main(argv: list[str] | None = None) -> int:
         return run_subcommand(argv[0], argv[1:])
     args = parse_args(argv)
     console = Console()
+    onboarded = False
     try:
         try:
             settings = load_settings(args.config, workspace=args.workspace)
         except SetupRequired:
             # 第一次运行：交互终端里直接进入配置向导；单次提问 / 管道输入时只提示
-            if args.prompt or not sys.stdin.isatty():
+            if args.prompt is not None or not sys.stdin.isatty() or not sys.stdout.isatty():
                 raise
-            console.print("[yellow]还没有配置模型，先完成首次配置。[/]\n")
-            if run_init(console) != 0:
+            if run_init(console, start_chat=True, workspace=args.workspace) != 0:
                 return 1
-            console.print()
+            onboarded = True
             settings = load_settings(args.config, workspace=args.workspace)
         setup_logging(settings)
         runtime = _create_runtime(settings, args, console)
@@ -1167,6 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
 
     allow_questions = sys.stdin.isatty() and not args.prompt
     cli = AgentCLI(runtime, console, allow_questions=allow_questions)
+    cli.onboarding_complete = onboarded
     try:
         if args.resume or args.cont:
             sessions = runtime.store.find(args.resume) if args.resume else runtime.store.list(1)

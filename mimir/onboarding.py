@@ -233,18 +233,11 @@ def _configure_models(p: Prompter, models: dict[str, Any], *, tester: Tester) ->
     测试连接是否执行、测试哪个模型完全由用户在列表里自己决定，这一步不会强制全部测或强制不测。
     """
     base_url, api_key, proto = _ask_connection(p)
-    provider, extra = proto.provider, dict(proto.extra)
     model_ids = _fetch_model_ids(p, base_url, api_key, proto)
     keywords = DEFAULT_REASONING_CONTENT_KEYWORDS if proto.key == "openai_compat" else ()
 
     def test_fn(model_id: str, reasoning: str, reasoning_content: bool) -> None:
-        entry: dict[str, Any] = {
-            "provider": provider, "base_url": base_url, "api_key": api_key,
-            "model": model_id, "reasoning": reasoning, **extra,
-        }
-        if reasoning_content:
-            entry["reasoning_content"] = True
-        tester(_parse_model("test", entry))
+        test_connection(base_url, api_key, proto, model_id, reasoning, reasoning_content, tester=tester)
 
     while True:
         rows = p.pick_models("获取到的模型：", model_ids, test_fn, reasoning_content_keywords=keywords)
@@ -252,24 +245,59 @@ def _configure_models(p: Prompter, models: dict[str, Any], *, tester: Tester) ->
             break
         p.console.print("[yellow]没有勾选任何模型，请至少选择一个。[/]")
 
-    specs: list[ModelSpec] = []
+    specs = model_specs(models, base_url, api_key, proto, rows)
+    models.update({s.name: s.entry for s in specs})
+    return specs
+
+
+def test_connection(base_url: str, api_key: str, proto: Protocol, model_id: str,
+                    reasoning: str, reasoning_content: bool, *, tester: Tester = ping_model) -> None:
+    """用当前连接信息和模型设置测试一次，不写配置。"""
+    entry = {"provider": proto.provider, "base_url": base_url, "api_key": api_key,
+             "model": model_id, "reasoning": reasoning, **proto.extra}
+    if reasoning_content:
+        entry["reasoning_content"] = True
+    tester(_parse_model("test", entry))
+
+
+def model_specs(models: dict[str, Any], base_url: str, api_key: str,
+                proto: Protocol, rows: Sequence[ModelRow]) -> list[ModelSpec]:
+    """为本次选择命名并构造配置，不修改已有模型。"""
+    taken = dict(models)
+    specs = []
     for row in rows:
-        name = _sanitize_name(row.model_id, models)
+        name = _sanitize_name(row.model_id, taken)
         entry: dict[str, Any] = {
-            "provider": provider, "base_url": base_url,
+            "provider": proto.provider, "base_url": base_url,
             "api_key": "${" + env_key(name) + "}", "model": row.model_id,
-            "reasoning": row.reasoning, **extra,
+            "reasoning": row.reasoning, **proto.extra,
         }
         if row.reasoning_content:
             entry["reasoning_content"] = True
-        models[name] = entry
+        taken[name] = entry
         specs.append(ModelSpec(name, entry, api_key))
     return specs
 
 
-def run_init(console: Console, *, prompter: Prompter | None = None, tester: Tester = ping_model) -> int:
+def save_models(raw: dict[str, Any], specs: Sequence[ModelSpec], default_name: str) -> None:
+    """确认后保存新增模型、默认模型和密钥，保留其他配置。"""
+    models = {**(raw.get("models") or {}), **{s.name: s.entry for s in specs}}
+    agent = {**(raw.get("agent") or {}), "default_model": default_name}
+    write_env(user_env_path(), {env_key(s.name): s.api_key for s in specs})
+    save_user_config(user_config_path(), _ordered({**raw, "agent": agent, "models": models}))
+
+
+def run_init(console: Console, *, prompter: Prompter | None = None, tester: Tester = ping_model,
+             start_chat: bool = False, workspace: str | Path | None = None) -> int:
     """交互式添加模型（一次可勾选多个），写入 MIMIR_HOME 下的 config.yaml 和 .env。可重复运行，已有的模型不受影响。"""
-    p = prompter or Prompter(console)
+    if prompter is None:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            console.print("[red]交互配置需要终端，请在终端中运行 mimir init，或使用 mimir init --import <目录>。[/]")
+            return 1
+        from .onboarding_ui import OnboardingUI
+
+        return OnboardingUI(console, tester=tester, start_chat=start_chat, workspace=workspace).run()
+    p = prompter
     cfg_path, env_path = user_config_path(), user_env_path()
     try:
         raw = read_yaml(cfg_path) if cfg_path.is_file() else {}
@@ -284,11 +312,7 @@ def run_init(console: Console, *, prompter: Prompter | None = None, tester: Test
         idx = p.select("设为默认模型（从已勾选的模型中选）：", [s.name for s in specs])
         default_name = specs[idx].name
 
-        agent = dict(raw.get("agent") or {})
-        agent["default_model"] = default_name
-        raw.update(agent=agent, models=models)
-        write_env(env_path, {env_key(s.name): s.api_key for s in specs})
-        save_user_config(cfg_path, _ordered(raw))
+        save_models(raw, specs, default_name)
     except (KeyboardInterrupt, EOFError):
         console.print("\n已取消，没有保存任何内容。")
         return 1
