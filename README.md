@@ -58,7 +58,7 @@ API Key（输入时不显示）：**********
 - 协议选好后会自动拉取该服务的模型列表（`GET /models`）：`↑↓` 移动、空格勾选一个或多个模型，每个模型可用 `←→` 单独调整推理强度；模型名命中 DeepSeek/Qwen/Kimi/GLM 等关键词时还能开关思考内容（reasoning_content）回传；按 `Enter` 原地测试连接，`Tab` 完成选择。服务不支持 `/models` 时会提示手动输入模型名（逗号分隔）。
 - 配置名称（`models` 下的键）由模型 ID 自动生成，不用再单独起名字。
 - 想再加一个模型，运行 `mimir init`，原有的模型不受影响。用 `/model <名称>` 在对话中切换。
-- 遇到问题运行 `mimir doctor`，它会检查配置文件、每个模型能否连通，以及 git 等可选工具。
+- 遇到问题运行 `mimir doctor`，它会检查配置文件、模型连接、HTTPS 证书、联网搜索，以及 git 等可选工具。
 
 配置和数据都保存在 `~/.mimir/`（Windows 为 `C:\Users\<用户名>\.mimir\`），可以用环境变量 `MIMIR_HOME` 改到别的目录：
 
@@ -76,7 +76,7 @@ API Key（输入时不显示）：**********
 | `mimir` | 开始对话 |
 | `mimir init` | 添加模型 |
 | `mimir init --import <目录>` | 从旧版本的源码目录导入配置、API Key 和会话数据（原目录不改动） |
-| `mimir doctor` | 检查环境和模型（`--offline` 不测试连接） |
+| `mimir doctor` | 检查环境、模型和搜索（`--offline` 不测试模型和搜索连接） |
 
 常用启动参数：
 
@@ -159,6 +159,8 @@ tools:
 ```
 
 共享 Key 会随发行包交付，可以从安装包中提取；使用默认 Key 的所有用户共同消耗维护者的 Tavily 额度。
+
+运行 `mimir doctor` 可检查搜索是否开启、Key 是否已配置，并用关键词 `Mimir` 实际搜索一次，显示返回条数或失败原因。`mimir doctor --offline` 跳过模型和搜索连接测试，仍检查配置、HTTPS 证书和本地工具。
 
 ## 上下文管理
 

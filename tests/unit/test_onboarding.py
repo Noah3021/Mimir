@@ -9,8 +9,10 @@ import logging
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 from rich.console import Console
@@ -22,6 +24,8 @@ from mimir.onboarding import (
     Prompter,
     _sanitize_name,
     check_ripgrep,
+    check_search,
+    check_web,
     deep_diff,
     import_legacy,
     run_doctor,
@@ -378,7 +382,9 @@ def test_import_legacy_directory(tmp_path, mimir_home, restore_env):
 def test_doctor_without_config_reports_problem(mimir_home):
     console = make_console()
     assert run_doctor(console, offline=True) == 1
-    assert "mimir init" in console.file.getvalue()
+    text = console.file.getvalue()
+    assert "mimir init" in text
+    assert "联网" in text and "HTTPS 证书检查通过" in text
 
 
 def test_doctor_tests_each_model(mimir_home, restore_env):
@@ -427,6 +433,135 @@ def test_main_without_config_non_interactive(mimir_home, capsys):
 def test_main_dispatches_doctor_subcommand(mimir_home, capsys):
     assert main(["doctor", "--offline"]) == 1
     assert "环境检查" in capsys.readouterr().out
+
+
+# ---------------- doctor：联网与搜索检查项 ----------------
+def test_check_web_disabled_does_not_check_certificates(monkeypatch):
+    def unexpected_certificate_check():
+        pytest.fail("关闭联网时不应检查证书")
+
+    monkeypatch.setattr(onboarding.certifi, "where", unexpected_certificate_check)
+    assert check_web(enabled=False) == ("·", "已关闭（tools.web.enabled: false）", 0)
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_check_web_certificate_bundle(tmp_path, monkeypatch, exists):
+    bundle = tmp_path / "cacert.pem"
+    if exists:
+        bundle.write_text("test certificate bundle", encoding="utf-8")
+    monkeypatch.setattr(onboarding.certifi, "where", lambda: str(bundle))
+    status, detail, problems = check_web()
+    assert status == ("✓" if exists else "✗")
+    assert problems == (0 if exists else 1)
+    assert str(bundle) in detail
+    assert ("证书检查通过" if exists else "证书文件不存在") in detail
+
+
+@pytest.mark.parametrize("overrides,offline,status,expected", [
+    ({"web_enabled": False}, False, "·", "tools.web.enabled: false"),
+    ({"disabled": ["web_search"]}, False, "·", "tools.disabled"),
+    ({"web_search_provider": "none"}, False, "·", "未开启"),
+    ({"web_search_api_key": ""}, False, "!", "未配置 API Key"),
+    ({}, True, "✓", "已配置（未测试连接）"),
+])
+def test_check_search_without_request(tools_config, overrides, offline, status, expected):
+    cfg = replace(tools_config, **({"web_search_provider": "tavily", "web_search_api_key": "test-key"} | overrides))
+
+    def unexpected_search(*args, **kwargs):
+        pytest.fail("搜索已关闭、未配置或离线时不应访问网络")
+
+    actual, detail, problems = check_search(cfg, offline=offline, searcher=unexpected_search)
+    assert actual == status and problems == 0 and expected in detail
+    if "web_search_provider" in overrides or "web_search_api_key" in overrides:
+        assert "tools.web.search.provider" in detail and "tools.web.search.api_key" in detail
+        assert "TAVILY_API_KEY" in detail
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_check_search_uses_fixed_query_and_reports_result_count(tools_config, count):
+    cfg = replace(tools_config, web_search_provider="tavily", web_search_api_key="test-key")
+    calls = []
+
+    def searcher(query, **kwargs):
+        calls.append((query, kwargs["cfg"]))
+        return [{"title": "Mimir", "url": "https://example.com/", "snippet": "test"}] * count
+
+    status, detail, problems = check_search(cfg, searcher=searcher)
+    assert calls == [("Mimir", cfg)]
+    assert status == "✓" and problems == 0
+    assert f"返回 {count} 条结果" in detail
+
+
+@pytest.mark.parametrize("error,expected", [
+    (401, "鉴权失败"), (403, "鉴权失败"), (429, "过于频繁"),
+    (432, "额度已达上限"), (433, "额度已达上限"), (500, "HTTP 500"),
+    (httpx.ReadTimeout, "请求超时"), (httpx.ConnectError, "无法连接"),
+    (httpx.ProxyError, "网络请求失败"), (ValueError, "响应格式无效"),
+    (KeyError, "响应格式无效"), (TypeError, "响应格式无效"),
+])
+def test_check_search_failures_are_problems_without_exposing_key(tools_config, error, expected, caplog):
+    key = "tvly-doctor-test-secret"
+    cfg = replace(tools_config, web_search_provider="tavily", web_search_api_key=key)
+
+    def searcher(query, **kwargs):
+        if isinstance(error, int):
+            response = httpx.Response(error, request=httpx.Request("POST", "https://api.tavily.com/search"),
+                                      json={"error": key})
+            raise httpx.HTTPStatusError(key, request=response.request, response=response)
+        raise error(key)
+
+    status, detail, problems = check_search(cfg, searcher=searcher)
+    assert status == "✗" and problems == 1 and expected in detail
+    assert key not in detail and key not in caplog.text
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_doctor_search_respects_offline_and_uses_loaded_configuration(mimir_home, monkeypatch, offline):
+    write_user_config(mimir_home, {
+        "models": {"m": {"provider": "openai", "model": "test", "api_key": "model-key"}},
+        "tools": {"web": {"search": {"provider": "tavily", "api_key": "search-key"}}},
+    })
+    monkeypatch.setattr(onboarding, "check_ripgrep", lambda setting: ("✓", "测试通过", 0))
+    monkeypatch.setattr(onboarding, "check_shell", lambda *a, **kw: ("✓", "测试通过", 0))
+    calls = []
+
+    def searcher(query, *, cfg):
+        calls.append(query)
+        assert cfg.web_search_api_key == "search-key"
+        return [{"title": "Mimir", "url": "https://example.com/", "snippet": "test"}]
+
+    console = make_console()
+    assert run_doctor(console, offline=offline, tester=ok_tester, searcher=searcher) == 0
+    text = console.file.getvalue()
+    assert "联网" in text and "HTTPS 证书检查通过" in text and "搜索" in text
+    assert ("已配置（未测试连接）" if offline else "返回 1 条结果") in text
+    assert calls == ([] if offline else ["Mimir"])
+    assert "search-key" not in text
+
+
+@pytest.mark.parametrize("missing_certificate", [True, False])
+def test_doctor_counts_web_and_search_failures(mimir_home, monkeypatch, missing_certificate):
+    write_user_config(mimir_home, {
+        "models": {"m": {"provider": "openai", "model": "test", "api_key": "model-key"}},
+        "tools": {"web": {"search": {"provider": "tavily", "api_key": "search-key"}}},
+    })
+    monkeypatch.setattr(onboarding, "check_ripgrep", lambda setting: ("✓", "测试通过", 0))
+    monkeypatch.setattr(onboarding, "check_shell", lambda *a, **kw: ("✓", "测试通过", 0))
+    if missing_certificate:
+        monkeypatch.setattr(onboarding.certifi, "where", lambda: str(mimir_home / "missing.pem"))
+    calls = []
+
+    def searcher(query, *, cfg):
+        calls.append(query)
+        raise httpx.ReadTimeout("search-key")
+
+    console = make_console()
+    assert run_doctor(console, tester=ok_tester, searcher=searcher) == 1
+    text = console.file.getvalue()
+    assert "发现 1 个问题" in text
+    assert ("证书文件不存在" if missing_certificate else "请求超时") in text
+    assert calls == ([] if missing_certificate else ["Mimir"])
+    assert "search-key" not in text
 
 
 # ---------------- mimir doctor：ripgrep 检查项（需求文档第 4.6、4.9 节） ----------------

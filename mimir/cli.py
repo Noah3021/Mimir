@@ -1086,7 +1086,7 @@ class _VersionAction(argparse.Action):
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="mimir", description="Mimir —— 基于 LangChain + LangGraph 的个人 CLI 智能体",
-        epilog="子命令：mimir init（添加模型 / --import 导入旧版本配置）、mimir doctor（检查环境和模型）",
+        epilog="子命令：mimir init（添加模型 / --import 导入旧版本配置）、mimir doctor（检查环境、模型和搜索）",
     )
     p.add_argument("-c", "--config", help="配置文件路径（默认为 ~/.mimir/config.yaml，可用环境变量 MIMIR_HOME 改目录）")
     p.add_argument("-m", "--model", help="使用的模型名称（配置中 models 的键名）")
@@ -1125,9 +1125,9 @@ def run_subcommand(name: str, rest: list[str]) -> int:
         p.add_argument("--import", dest="import_dir", metavar="DIR",
                        help="从旧版本的目录（含 config.yaml、.env、data/）导入模型、设置和会话数据，原目录不改动")
     else:
-        p.description = "检查 Python 版本、配置文件和每个模型能否使用。"
+        p.description = "检查运行环境、配置文件、模型连接和联网搜索。"
         p.add_argument("-c", "--config", help="要检查的配置文件（默认为 ~/.mimir/config.yaml）")
-        p.add_argument("--offline", action="store_true", help="不测试模型连接")
+        p.add_argument("--offline", action="store_true", help="不测试模型和搜索连接")
     a = p.parse_args(rest)
     console = Console()
     if name == "init":

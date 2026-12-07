@@ -131,11 +131,14 @@ jobs:
           $doc = (& $exe doctor --offline | Out-String)
           Write-Host $doc
           # doctor --offline 在没有配置文件时会报告"发现问题"并以非零退出码退出，这是预期行为
-          # （本地验证时也遇到过），不代表打包或运行本身有问题，所以这里不检查它的退出码，
-          # 只检查 ripgrep 一项：必须用的是 exe 自带的那份，并且 doctor 用它实际搜索成功。
+          # 这里检查 exe 自带的 ripgrep 和 HTTPS 证书，不检查未配置模型时的退出码。
           $rgLine = ($doc -split "`n" | Where-Object { $_ -match "ripgrep" } | Select-Object -First 1)
           if (-not $rgLine -or -not $rgLine.Contains("自带") -or -not $rgLine.Contains("搜索测试通过")) {
             throw "doctor 没有显示自带的 ripgrep 可用：$rgLine"
+          }
+          $webLine = ($doc -split "`n" | Where-Object { $_ -match "联网" } | Select-Object -First 1)
+          if (-not $webLine -or -not $webLine.Contains("HTTPS 证书检查通过")) {
+            throw "doctor 的联网或 HTTPS 证书检查失败：$webLine"
           }
           # 注意：pwsh 的 run 步骤默认用脚本最后一条命令的退出码作为整个 step 的退出码，
           # 所以必须显式 exit 0，否则 doctor 的非零退出码会被当成 step 失败。

@@ -66,8 +66,11 @@ foreach ($f in "rg.exe", "LICENSE-MIT", "UNLICENSE", "COPYING") {
 }
 
 $rg = Join-Path $OutDir "rg.exe"
-$reported = (& $rg --version | Select-Object -First 1)
-if ($LASTEXITCODE -ne 0 -or $reported -notlike "ripgrep $version*") {
+# Read all output before selecting the first line so rg can exit normally.
+$versionOutput = @(& $rg --version)
+$rgExitCode = $LASTEXITCODE
+$reported = $versionOutput | Select-Object -First 1
+if ($rgExitCode -ne 0 -or $reported -notlike "ripgrep $version*") {
     throw "Unexpected rg --version output: $reported"
 }
 Write-Host "Extracted to ${OutDir}: $reported"

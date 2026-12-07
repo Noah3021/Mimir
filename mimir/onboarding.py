@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import certifi
+import httpx
 import yaml
 from dotenv import dotenv_values
 from prompt_toolkit.shortcuts import prompt as pt_prompt
@@ -31,6 +33,7 @@ from .config import (
     HOME_ENV,
     ConfigError,
     ModelConfig,
+    ToolsConfig,
     _interpolate,
     _parse_model,
     deep_merge,
@@ -42,6 +45,7 @@ from .config import (
 )
 from .providers import PROTOCOLS, Protocol, env_key, list_models
 from .select import ChoiceFn, DEFAULT_REASONING_CONTENT_KEYWORDS, ModelRow, PickerFn, arrow_select, model_picker
+from .tools.web import search_error_message, search_web
 
 CONFIG_HEADER = """\
 # Mimir 用户配置（由 mimir init 生成，可以手动修改）
@@ -51,6 +55,7 @@ CONFIG_HEADER = """\
 
 # 测试连接：成功时正常返回，失败时抛出异常
 Tester = Callable[[ModelConfig], None]
+Searcher = Callable[..., list[dict[str, str]]]
 
 
 # ---------------- 文件读写 ----------------
@@ -514,9 +519,40 @@ def check_shell(setting: str | None, *, enabled: bool = True) -> tuple[str, str,
     return "✓", f"{spec.display_name} · {spec.executable}", 0
 
 
+def check_web(*, enabled: bool = True) -> tuple[str, str, int]:
+    """检查联网开关及 HTTPS 证书文件，返回 (状态符号, 说明, 计入的问题数)。"""
+    if not enabled:
+        return "·", "已关闭（tools.web.enabled: false）", 0
+    bundle = Path(certifi.where())
+    if not bundle.is_file():
+        return "✗", f"HTTPS 证书文件不存在：{bundle}，请重新安装 Mimir", 1
+    return "✓", f"HTTPS 证书检查通过 · {bundle}", 0
+
+
+def check_search(cfg: ToolsConfig, *, offline: bool = False,
+                 searcher: Searcher = search_web) -> tuple[str, str, int]:
+    """检查搜索配置；在线时用固定关键词 Mimir 验证搜索服务。"""
+    if not cfg.web_enabled:
+        return "·", "已关闭（tools.web.enabled: false）", 0
+    if "web_search" in cfg.disabled:
+        return "·", "已关闭（tools.disabled 包含 web_search）", 0
+    hint = "设置 tools.web.search.provider: tavily 和 tools.web.search.api_key（可引用 .env 中的 TAVILY_API_KEY）"
+    if cfg.web_search_provider == "none":
+        return "·", f"未开启，{hint}", 0
+    if not cfg.web_search_api_key:
+        return "!", f"Tavily 未配置 API Key，请{hint}", 0
+    if offline:
+        return "✓", "Tavily · 已配置（未测试连接）", 0
+    try:
+        results = searcher("Mimir", cfg=cfg)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        return "✗", search_error_message(e).removeprefix("错误："), 1
+    return "✓", f"Tavily · 搜索测试通过，返回 {len(results)} 条结果", 0
+
+
 def run_doctor(console: Console, config_path: str | None = None, *, offline: bool = False,
-               tester: Tester = ping_model) -> int:
-    """检查 Python 版本、配置、各模型能否使用、可选工具。有可用模型时返回 0。"""
+               tester: Tester = ping_model, searcher: Searcher = search_web) -> int:
+    """检查运行环境、模型与搜索连接；存在配置或连接问题时返回 1。"""
     problems = 0
 
     def line(status: str, label: str, detail: str) -> None:
@@ -584,6 +620,14 @@ def run_doctor(console: Console, config_path: str | None = None, *, offline: boo
     shell_enabled = settings.tools.shell_enabled if settings is not None else True
     status, detail, is_problem = check_shell(shell_setting, enabled=shell_enabled)
     line(status, "shell", detail)
+    problems += is_problem
+
+    tools = settings.tools if settings is not None else ToolsConfig(workspace=Path.cwd())
+    status, detail, web_problems = check_web(enabled=tools.web_enabled)
+    line(status, "联网", detail)
+    problems += web_problems
+    status, detail, is_problem = check_search(tools, offline=offline or bool(web_problems), searcher=searcher)
+    line(status, "搜索", detail)
     problems += is_problem
 
     console.print("[green]没有发现问题[/]" if not problems else f"[red]发现 {problems} 个问题，按上面的提示处理[/]")
