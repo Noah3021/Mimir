@@ -101,6 +101,22 @@ class ProjectUpdated:
 
 
 @dataclass
+class SubagentProgress:
+    """子智能体执行进度，供终端动态区实时展示。"""
+    call_id: str
+    agent_id: str
+    agent: str
+    description: str
+    step: int
+    activity: str = ""
+    done: bool = False
+    error: bool = False
+    input_tokens: int = 0
+    output_tokens: int = 0
+    elapsed_ms: int = 0
+
+
+@dataclass
 class TurnEnd:
     """本轮结束。interrupted：被用户中断；error：出错时的异常。"""
     usage: Usage | None
@@ -111,7 +127,7 @@ class TurnEnd:
 
 Event = (
     Status | ReasoningDelta | TextDelta | ToolCall | ToolOutput | ToolResult | TodosUpdated
-    | Retry | Compact | ProjectUpdated | TurnEnd
+    | Retry | Compact | ProjectUpdated | SubagentProgress | TurnEnd
 )
 Emit = Callable[[Event], None]
 # 危险操作确认：收到 interrupt 的值（tool / args / id），返回 (决定, 是否本次运行始终允许该工具)
@@ -121,6 +137,34 @@ Questioner = Callable[[dict], dict | None]
 
 class TurnCancelled(Exception):
     """界面请求中断本轮。"""
+
+
+class TurnBridge:
+    """本轮工具与主界面之间的通道：串行审批，子调用临时免批不改变父图重放条件。"""
+
+    def __init__(self, runner: TurnRunner, always_allow: set[str]):
+        self._runner = runner
+        self._always_allow = always_allow
+        self._subagent_allowed: set[str] = set()
+        self._approval_lock = threading.Lock()
+
+    def request_approval(self, value: dict) -> tuple[dict, bool]:
+        with self._approval_lock:
+            if self._runner.cancelled:
+                return {"approved": False}, False
+            tool = str(value.get("tool") or "")
+            if value.get("subagent") and tool in self._subagent_allowed:
+                return {"approved": True}, False
+            decision, always = self._runner.ask(value)
+            if self._runner.cancelled:
+                return {"approved": False}, False
+            if always:
+                self._always_allow.add(tool)
+                self._subagent_allowed.add(tool)
+            return decision, always
+
+    def emit_event(self, event: Event) -> None:
+        self._runner.emit(event)
 
 
 # ====================== 执行 ======================
@@ -136,12 +180,18 @@ class TurnRunner:
         streaming: bool = True,
     ):
         self.rt = runtime
-        self.emit = emit
+        self._emit = emit
+        self._emit_lock = threading.Lock()
         self.ask = ask
         self.ask_question = ask_question
         self.allow_questions = allow_questions and ask_question is not None
         self.streaming = streaming
         self._cancel = threading.Event()
+
+    def emit(self, event: Event) -> None:
+        """串行派发主轮次和工具工作线程的事件；TUI 回调再将刷新交给界面线程。"""
+        with self._emit_lock:
+            self._emit(event)
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -162,21 +212,23 @@ class TurnRunner:
         ctx = getattr(rt, "tool_ctx", None)
         if ctx is not None and not self._cancel.is_set():
             ctx.cancel_event.clear()
-        config = rt.run_config()
-        config["configurable"]["allow_user_questions"] = self.allow_questions
         started = time.perf_counter()
-        rt.begin_turn()
-        try:
-            rt.repair_dangling_tool_calls()
-        except Exception:
-            logger.exception("修复中断的工具调用失败")
-
         payload: Any = None
         always_allow: set[str] = set()
+        bridge = TurnBridge(self, always_allow)
+        if ctx is not None:
+            ctx.turn_bridge = bridge
         question_answers: dict[str, dict] = {}
         pending_question_id: str | None = None
         interrupted, error = False, None
         try:
+            config = rt.run_config()
+            config["configurable"]["allow_user_questions"] = self.allow_questions
+            rt.begin_turn()
+            try:
+                rt.repair_dangling_tool_calls()
+            except Exception:
+                logger.exception("修复中断的工具调用失败")
             while True:
                 self._check_cancel()
                 if payload is None:
@@ -206,10 +258,8 @@ class TurnRunner:
                     self._check_cancel()
                     payload = Command(resume=answer)
                 else:
-                    decision, always = self.ask(value)
+                    decision, _ = bridge.request_approval(value)
                     self._check_cancel()  # 确认期间被中断：不再继续执行
-                    if always:
-                        always_allow.add(value.get("tool", ""))
                     payload = Command(resume=decision)
         except (KeyboardInterrupt, TurnCancelled):
             self.cancel()
@@ -236,6 +286,8 @@ class TurnRunner:
                 except Exception:
                     logger.exception("修复未回答问题的工具调用失败")
         finally:
+            if ctx is not None:
+                ctx.turn_bridge = None
             for name in always_allow:  # 一轮结束后再更新策略，避免中断恢复时重放不一致
                 rt.approval.allow(name)
             try:

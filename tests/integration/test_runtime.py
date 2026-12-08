@@ -1,11 +1,15 @@
 """AgentRuntime：组装、中断修复、切换模型、MIMIR.md 变化检测。create_llm 替换为假模型。"""
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from mimir.agent import AgentRuntime
-from mimir.config import load_settings
+from mimir.config import ContextConfig, load_settings
+from mimir.summary import SUMMARY_SYSTEM
 from mimir.tools.web import FetchResult
 from tests.fakes import ScriptedChatModel, tool_call
 from tests.unit.test_shell_process import _pid_alive, _wait_pid_dead
@@ -312,3 +316,66 @@ def test_usage_recorded(rt, models):
     assert rt.session_usage().input == 10
     rows = rt.usage.by_model(thread_id=rt.thread_id)
     assert rows[0].profile == "m1" and rows[0].usage.calls == 1
+
+
+def test_extra_usage_from_workers_is_counted_without_entering_main_history(rt, models):
+    assert rt.usage.lock is rt.store.lock is rt.store.checkpointer.lock
+    models["m1"].responder = lambda msgs: AIMessage("主回复", usage_metadata={
+        "input_tokens": 10, "output_tokens": 2, "total_tokens": 12,
+    })
+    rt.record_extra_call(AIMessage("上一轮用量", usage_metadata={
+        "input_tokens": 999, "output_tokens": 1, "total_tokens": 1000,
+    }))
+    rt.begin_turn()
+    rt.graph.invoke({"messages": [HumanMessage("主任务")]}, rt.run_config())
+    workers, calls_per_worker = 8, 3
+    barrier = threading.Barrier(workers)
+
+    def record(index):
+        barrier.wait(10)
+        for step in range(calls_per_worker):
+            rt.record_extra_call(AIMessage(
+                "子回复", id=f"sub-{index}-{step}",
+                response_metadata={"agent_profile": "explore", "model_name": "fast"},
+                usage_metadata={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+            ))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(record, range(workers)))
+    total = rt.finish_turn()
+    assert (total.calls, total.input, total.output) == (25, 2410, 482)
+    assert [msg.content for msg in rt.messages()] == ["主任务", "主回复"]
+    assert rt.session_usage().input == 10
+    rows = {row.profile: row for row in rt.usage.by_model(thread_id=rt.thread_id)}
+    assert rows["m1"].usage.calls == 1
+    assert rows["explore"].model == "fast" and rows["explore"].usage.calls == 24
+
+    rt.switch_model("m2")
+    models["m2"].responder = models["m1"].responder
+    next_turn = turn(rt, "继续")
+    assert (next_turn.calls, next_turn.input, next_turn.output) == (1, 10, 2)
+
+
+def test_summary_callback_records_usage_after_model_switch(rt, models):
+    rt.settings.agent.context = ContextConfig(
+        window=4000, high=0.5, low=0.25, output_reserve=0, clear_keep_turns=0, summary_chars=200,
+    )
+    rt.tools = []
+
+    def respond(messages):
+        summary = messages[0].content == SUMMARY_SYSTEM
+        return AIMessage("对话摘要" if summary else "字" * 300, usage_metadata={
+            "input_tokens": 100 if summary else 10,
+            "output_tokens": 20 if summary else 2,
+            "total_tokens": 120 if summary else 12,
+        })
+
+    models["m2"].responder = respond
+    rt.switch_model("m2")
+    turns = [turn(rt, f"第 {index} 轮" + "字" * 300) for index in range(4)]
+    assert [usage.calls for usage in turns] == [1, 1, 1, 2]
+    assert (turns[-1].input, turns[-1].output) == (110, 22)
+    assert rt.context_info()[0] == "对话摘要"
+    assert len(rt.messages()) == 8
+    recorded = rt.usage.by_model(thread_id=rt.thread_id)[0].usage
+    assert (recorded.calls, recorded.input, recorded.output) == (5, 140, 28)

@@ -134,16 +134,26 @@ def truncate_output(
     return _truncate_head_tail(text, limit) if keep == "head_tail" else _truncate_head(text, limit)
 
 
-def set_meta(tool: BaseTool, *, read_only: bool, approval_default: bool = False, preview=None) -> None:
+def set_meta(
+    tool: BaseTool,
+    *,
+    read_only: bool,
+    approval_default: bool = False,
+    preview=None,
+    read_only_when=None,
+) -> None:
     """往 tool.metadata 写入元数据：
 
     read_only: 是否为只读操作（读取外部数据的网络请求也算只读），用于并行执行和未来的计划模式。
     approval_default: 默认是否需要确认。只用于展示和生成默认配置，实际以 tools.require_approval 为准。
     preview: 可选，Callable[[dict], str | None]，给审批框生成预览（如 diff），必须是纯读取、无副作用。
+    read_only_when: 可选，Callable[[dict], bool]，按参数动态判定本次调用是否只读（如 subagent / mcp_call）。
     """
     meta = dict(tool.metadata or {})
     meta["read_only"] = read_only
     meta["approval_default"] = approval_default
     if preview is not None:
         meta["preview"] = preview
+    if read_only_when is not None:
+        meta["read_only_when"] = read_only_when
     tool.metadata = meta

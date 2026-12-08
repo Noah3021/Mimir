@@ -140,3 +140,29 @@ def test_background_errors_and_missing_output_directory(make_tools, monkeypatch)
     no_logs, _ = make_tools(shell_output_dir=None)
     error = no_logs["run_shell"].invoke({"command": "echo test", "run_in_background": True})
     assert error.is_error and "tools.shell.output_dir" in error.text
+
+
+def test_subagent_cannot_start_background_process(make_tools, monkeypatch):
+    tools, ctx = make_tools()
+    assert ctx.is_subagent is False
+    ctx.is_subagent = True
+
+    def unexpected_start(*args, **kwargs):
+        pytest.fail("子智能体后台命令应在启动进程前被拒绝")
+
+    monkeypatch.setattr(ctx.background, "start", unexpected_start)
+    monkeypatch.setattr("mimir.tools.shell._spawn_process", unexpected_start)
+    result = tools["run_shell"].invoke({"command": "echo background", "run_in_background": True})
+    assert isinstance(result, ToolResult) and result.is_error
+    assert result.text == (
+        "错误：子智能体不支持后台运行命令（run_in_background=true），请改为前台执行或交由主智能体启动。"
+    )
+    assert ctx.background.list_tasks() == []
+
+
+def test_subagent_can_run_foreground_command(make_tools):
+    tools, ctx = make_tools()
+    ctx.is_subagent = True
+    result = tools["run_shell"].invoke({"command": _py_exec(ctx.shell_spec.kind, "print('SUBAGENT_FOREGROUND')")})
+    assert "退出码：0" in result and "SUBAGENT_FOREGROUND" in result
+    assert ctx.background.list_tasks() == []

@@ -1216,11 +1216,12 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
     if ctx is None:
         ctx = ToolContext()
 
-    spec, _ = detect_shell(cfg.shell_executable)
-    session = ShellSession(cfg.workspace)
+    spec = ctx.shell_spec if ctx.shell_spec is not None else detect_shell(cfg.shell_executable)[0]
+    session = ctx.shell if ctx.shell is not None else ShellSession(cfg.workspace)
     ctx.shell_spec = spec
     ctx.shell = session
-    ctx.background = BackgroundTasks(cfg.shell_max_background)
+    if not ctx.is_subagent and ctx.background is None:
+        ctx.background = BackgroundTasks(cfg.shell_max_background)
     background = ctx.background
     limit = cfg.max_output_chars
 
@@ -1232,6 +1233,9 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
         run_in_background: Annotated[bool, Field(description="是否后台运行：立即返回任务 ID，用 shell_output 查看输出、kill_shell 结束；timeout 只用于前台")] = False,  # noqa: E501
     ) -> str:
         """执行非交互式 shell 命令。前台等待结束并返回退出码、耗时和输出；开发服务器等常驻命令请设置 run_in_background=true，任务在 Mimir 退出时结束。"""  # noqa: E501
+        if ctx.is_subagent and run_in_background:
+            return ToolResult("错误：子智能体不支持后台运行命令（run_in_background=true），"
+                              "请改为前台执行或交由主智能体启动。", is_error=True)
         _ = description  # 供调用行和审批面板展示给用户，不影响命令执行
         pat = find_blocked_pattern(command, cfg.blocked_patterns)
         if pat is not None:

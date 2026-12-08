@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import atexit
 import logging
+import threading
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from .approval import ApprovalPolicy
-from .config import ConfigError, ModelConfig, ProviderConfig, Settings, normalize_reasoning
+from .config import ConfigError, ModelConfig, ProviderConfig, Settings, mimir_home, normalize_reasoning
 from .graph import build_agent_graph
 from .llm import create_llm
 from .memory import SessionStore
 from .project_context import ProjectContext, collect_project_context, latest_update, read_project_file
 from .prompts import render_system_prompt
+from .subagents import SubagentRunner, build_subagent_tool, load_subagent_specs
 from .tools import build_tools
 from .tools.context import ToolContext
 from .tools.shell import cleanup_expired_tool_outputs
@@ -42,7 +44,7 @@ class AgentRuntime:
         self.approval = ApprovalPolicy(settings.tools.require_approval, enabled=approval_enabled,
                                        arg_rules={"web_fetch": web_fetch_needs_approval})
         self.store = SessionStore(settings.memory.db_path)
-        self.usage = UsageStore(self.store.conn)
+        self.usage = UsageStore(self.store.conn, lock=self.store.lock)
         self.transcript = TranscriptWriter(
             settings.memory.transcripts_dir, settings.tools.workspace, enabled=settings.memory.transcripts_enabled
         )
@@ -51,14 +53,23 @@ class AgentRuntime:
         self._reasoning_override: dict[str, str] = {}
         self._turn_start = 0
         self._turn_started_at: str | None = None
-        self._extra_calls: list[AIMessage] = []  # 本轮不在消息历史里的模型调用（如上下文摘要）
+        self._extra_calls: list[AIMessage] = []  # 本轮不在消息历史里的模型调用（如上下文摘要、子智能体）
+        self._extra_calls_lock = threading.Lock()
         # 系统提示词缓存：键为 (会话 ID, 模型名)。同一会话内保持逐字不变，以命中提示词缓存
         self._prompt_cache: tuple[tuple[str, str], str] | None = None
         # 项目上下文缓存：键为会话 ID。每个会话只收集一次（快照），会话内保持不变
         self._project_cache: tuple[str, ProjectContext] | None = None
+        self._project_cache_lock = threading.Lock()
         self._todo_snapshot_pending = False
         self.thread_id = SessionStore.new_session_id()
         self.tool_ctx.session_id = self.thread_id
+        specs, subagent_warnings = load_subagent_specs(
+            settings.tools.workspace, mimir_home(),
+            default_max_steps=settings.agent.subagents.max_steps,
+        )
+        self.subagents = SubagentRunner(self, specs, subagent_warnings)
+        if "subagent" not in settings.tools.disabled:
+            self.tools.append(build_subagent_tool(self.subagents))
         self.model_name = ""
         self.graph = None
         try:
@@ -90,6 +101,11 @@ class AgentRuntime:
         self.settings.providers = dict(providers)
         self.settings.models = dict(models)
 
+    def create_subagent_llm(self, mc: ModelConfig, *, reasoning: str | None = None):
+        """按当前运行时配置创建子智能体模型实例，供 SubagentRunner 调用。"""
+        level = reasoning if reasoning is not None else self.reasoning_for(mc.name)
+        return create_llm(mc, streaming=self.settings.cli.stream, reasoning=level)
+
     def switch_model(self, name: str, *, reasoning: str | None = None) -> None:
         mc = self.settings.models.get(name)
         if mc is None:
@@ -112,7 +128,7 @@ class AgentRuntime:
                 profile=name,
                 max_tool_output_chars=self.settings.tools.max_output_chars,
                 max_stream_retries=self.settings.agent.stream_retries,
-                on_usage=self._extra_calls.append,  # 摘要请求不进入消息历史，单独记录用量
+                on_usage=self.record_extra_call,  # 摘要请求不进入消息历史，单独记录用量
                 cancel_event=self.tool_ctx.cancel_event,
                 todo_nudge_calls=self.settings.agent.todo_nudge_calls,
             )
@@ -151,15 +167,16 @@ class AgentRuntime:
 
     def project_info(self) -> ProjectContext:
         """当前会话的项目上下文快照（项目说明文件 + git 状态）。新建 / 恢复会话时才重新收集，会话内不变。"""
-        if self._project_cache and self._project_cache[0] == self.thread_id:
-            return self._project_cache[1]
-        p = self.settings.agent.project
-        ctx = collect_project_context(self.settings.tools.workspace, file=p.file, git=p.git_status,
-                                      max_chars=p.max_chars)
-        self._project_cache = (self.thread_id, ctx)
-        logger.info("项目上下文：项目说明 %s，git 状态%s", ctx.project_file or "无",
-                    "已收集" if ctx.git else "无")
-        return ctx
+        with self._project_cache_lock:
+            if self._project_cache and self._project_cache[0] == self.thread_id:
+                return self._project_cache[1]
+            p = self.settings.agent.project
+            ctx = collect_project_context(self.settings.tools.workspace, file=p.file, git=p.git_status,
+                                          max_chars=p.max_chars)
+            self._project_cache = (self.thread_id, ctx)
+            logger.info("项目上下文：项目说明 %s，git 状态%s", ctx.project_file or "无",
+                        "已收集" if ctx.git else "无")
+            return ctx
 
     def check_project_update(self) -> dict | None:
         """每轮开始时调用：项目说明文件与模型最近看到的版本不同时，返回要记在本轮用户消息上的更新记录。
@@ -261,6 +278,7 @@ class AgentRuntime:
         self.thread_id = SessionStore.new_session_id()
         self.tool_ctx.session_id = self.thread_id
         self.tool_ctx.reset_session()
+        self.subagents.clear_contexts()
         return self.thread_id
 
     def resume_session(self, thread_id: str) -> None:
@@ -271,6 +289,7 @@ class AgentRuntime:
         self.thread_id = thread_id
         self.tool_ctx.session_id = thread_id
         self.tool_ctx.reset_session()
+        self.subagents.clear_contexts()
         self._todo_snapshot_pending = True
 
     def record_turn(self, user_input: str) -> None:
@@ -278,10 +297,16 @@ class AgentRuntime:
         self.store.touch(self.thread_id, title, self.model_name)
 
     # ---------- 每轮开始 / 结束 ----------
+    def record_extra_call(self, message: AIMessage) -> None:
+        """收集不进入主会话历史的模型调用，供摘要与子智能体共享。"""
+        with self._extra_calls_lock:
+            self._extra_calls.append(message)
+
     def begin_turn(self) -> None:
         """记录本轮开始时的消息数与时间，供明文记录和用量统计区分本轮消息。"""
         self._turn_started_at = now_iso()
-        self._extra_calls.clear()
+        with self._extra_calls_lock:
+            self._extra_calls.clear()
         try:
             self._turn_start = len(self.messages())
         except Exception:
@@ -290,8 +315,10 @@ class AgentRuntime:
 
     def finish_turn(self) -> Usage:
         """把本轮新产生的模型调用用量写入数据库，并返回本轮用量。"""
-        msgs = self.messages()[self._turn_start:] + self._extra_calls
-        self._extra_calls.clear()  # 不能重新赋值：图里绑定的是这个列表的 append
+        msgs = self.messages()[self._turn_start:]
+        with self._extra_calls_lock:
+            msgs.extend(self._extra_calls)
+            self._extra_calls.clear()
         self.usage.record(self.thread_id, msgs, profile=self.model_name, model_id=self.model_config.model)
         return summarize(msgs)
 

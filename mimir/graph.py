@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import Any
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
@@ -174,13 +174,28 @@ def _execute_tool_call(
     return ToolMessage(output, tool_call_id=call_id, name=name, status=status), state_update
 
 
+def is_tool_call_read_only(call: dict, tools_by_name: Mapping[str, BaseTool]) -> bool:
+    """判断单次工具调用是否只读且可并行（支持静态 read_only 与按参数动态判定的 read_only_when）。"""
+    name = call.get("name", "")
+    tool = tools_by_name.get(name)
+    if tool is None or name == "shell_output":
+        return False
+    meta = tool.metadata or {}
+    predicate = meta.get("read_only_when")
+    if callable(predicate):
+        try:
+            return bool(predicate(call.get("args") or {}))
+        except Exception:
+            return False
+    return bool(meta.get("read_only"))
+
+
 def _group_tool_calls(calls: Sequence[dict], tools_by_name: dict[str, BaseTool]) -> list[list[dict]]:
     """连续只读调用并行成组，其余调用与消费日志游标的 shell_output 单独成组。"""
     groups: list[list[dict]] = []
     reads: list[dict] = []
     for call in calls:
-        tool = tools_by_name.get(call["name"])
-        if tool is not None and (tool.metadata or {}).get("read_only") and call["name"] != "shell_output":
+        if is_tool_call_read_only(call, tools_by_name):
             reads.append(call)
         else:
             if reads:
