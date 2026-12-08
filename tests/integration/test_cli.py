@@ -267,10 +267,12 @@ def test_subagent_cli_receipt_and_agents_history_are_scoped_to_current_session(a
     assert "module.py:1" not in out(app)
 
 
-def test_agents_metadata_without_checkpoint_shows_empty_history(app):
+def test_agents_metadata_without_checkpoint_shows_empty_history(app, tmp_path):
     app.rt.store.save_subagent_run(app.rt.thread_id, "a1b2c3d4", agent_name="explore",
                                   description="尚未开始", model="m1")
     app.rt.transcript.enabled = False
+    app.rt.transcript.dir = tmp_path / ("very-long-segment-" * 6)
+    app.console.width = 60
     app.handle_command("/agents a1b2c3d4")
     assert "暂无对话记录" in out(app) and "明文记录已关闭" in out(app)
 

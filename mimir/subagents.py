@@ -857,8 +857,8 @@ def render_agents(runtime: AgentRuntime, agent_id: str = "") -> Group | Text:
             Text(f"创建：{run.created_at} · 更新：{run.updated_at}", style="dim"),
         ]
         path = runtime.transcript.path(f"sub:{runtime.thread_id}:{run.agent_id}")
-        note = "（明文记录已关闭）" if not runtime.transcript.enabled else ""
-        parts.append(Text(f"JSONL：{path.as_posix()}{note}", style="dim", overflow="fold"))
+        label = "JSONL（明文记录已关闭）：" if not runtime.transcript.enabled else "JSONL："
+        parts.append(Text(f"{label}{path.as_posix()}", style="dim", overflow="fold"))
         snapshot = runtime.store.checkpointer.get_tuple({"configurable": {
             "thread_id": f"sub:{runtime.thread_id}:{run.agent_id}", "checkpoint_ns": "",
         }})
