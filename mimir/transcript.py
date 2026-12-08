@@ -2,6 +2,7 @@
 
 - SQLite checkpointer 负责“恢复对话”；这里只做“只追加”的可读记录，写入失败不影响对话本身。
 - 目录结构：<transcripts_dir>/<工作目录名>/<会话ID>.jsonl
+- 子智能体：<transcripts_dir>/<工作目录名>/<父会话ID>.subagents/<agent_id>.jsonl
 - 每条记录的 type：user（你的输入）/ assistant（模型回复，含推理、工具调用、token 用量）/ tool（工具结果）
 """
 from __future__ import annotations
@@ -9,6 +10,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -45,8 +48,12 @@ class TranscriptWriter:
         self.workspace = workspace
         self.dir = root / workspace_dirname(workspace)
         self._seen: dict[str, set[str]] = {}  # 会话 ID -> 已写入的消息 ID
+        self._lock = threading.Lock()
 
     def path(self, thread_id: str) -> Path:
+        if thread_id.startswith("sub:"):
+            _, parent_thread_id, agent_id = thread_id.split(":", 2)
+            return self.dir / f"{parent_thread_id}.subagents" / f"{agent_id}.jsonl"
         return self.dir / f"{thread_id}.jsonl"
 
     def _load_seen(self, thread_id: str) -> set[str]:
@@ -84,27 +91,29 @@ class TranscriptWriter:
         """
         if not self.enabled or not messages:
             return 0
-        seen = self._load_seen(thread_id)
-        now = now_iso()
-        lines, keys = [], []
-        for i, m in enumerate(messages):
-            key = m.id or f"{m.type}-{i}"
-            if key in seen:
-                continue
-            backfilled = i < backfill_before
-            ts = user_time if (isinstance(m, HumanMessage) and user_time and not backfilled) else now
-            rec = self._record(m, key, thread_id, profile, model_id, ts)
-            if backfilled:
-                rec["backfilled"] = True
-            lines.append(json.dumps(rec, ensure_ascii=False, default=str))
-            keys.append(key)
-        if not lines:
-            return 0
-        self.dir.mkdir(parents=True, exist_ok=True)
-        with self.path(thread_id).open("a", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-        seen.update(keys)
-        return len(lines)
+        with self._lock:
+            seen = self._load_seen(thread_id)
+            now = now_iso()
+            lines, keys = [], []
+            for i, m in enumerate(messages):
+                key = m.id or f"{m.type}-{i}"
+                if key in seen:
+                    continue
+                backfilled = i < backfill_before
+                ts = user_time if (isinstance(m, HumanMessage) and user_time and not backfilled) else now
+                rec = self._record(m, key, thread_id, profile, model_id, ts)
+                if backfilled:
+                    rec["backfilled"] = True
+                lines.append(json.dumps(rec, ensure_ascii=False, default=str))
+                keys.append(key)
+            if not lines:
+                return 0
+            path = self.path(thread_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            seen.update(keys)
+            return len(lines)
 
     def _record(self, m: BaseMessage, key: str, thread_id: str, profile: str, model_id: str, ts: str) -> dict[str, Any]:
         rec: dict[str, Any] = {
@@ -144,5 +153,13 @@ class TranscriptWriter:
         return rec
 
     def delete(self, thread_id: str) -> None:
-        self._seen.pop(thread_id, None)
-        self.path(thread_id).unlink(missing_ok=True)
+        with self._lock:
+            self.path(thread_id).unlink(missing_ok=True)
+            if not thread_id.startswith("sub:"):
+                subdir = (self.dir / f"{thread_id}.subagents").resolve()
+                if subdir.is_relative_to(self.dir.resolve()) and subdir.is_dir():
+                    shutil.rmtree(subdir)
+            prefix = f"sub:{thread_id}:"
+            for key in list(self._seen):
+                if key == thread_id or key.startswith(prefix):
+                    del self._seen[key]

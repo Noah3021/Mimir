@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import date
 
@@ -50,7 +51,7 @@ def test_format_usage_line():
 
 def test_usage_store():
     with closing(sqlite3.connect(":memory:")) as connection:
-        store = UsageStore(connection)
+        store = UsageStore(connection, lock=threading.RLock())
         msgs = [ai("a1"), HumanMessage("q"), ai("a2", inp=50, out=5, agent_profile="other", model_name="m-2")]
         assert store.record("t1", msgs, profile="main", model_id="m-1") == 2
         assert store.record("t1", msgs, profile="main", model_id="m-1") == 0  # 按 message_id 去重
