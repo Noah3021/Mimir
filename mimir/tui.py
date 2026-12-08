@@ -116,13 +116,15 @@ def cache_text(session: Usage | None) -> StyleAndTextTuples:
             ("class:dim", f" · 命中 {fmt_tokens(session.cache_read)}")]
 
 
-# 底部状态栏的数据：(审批是否开启, (上下文已用, 窗口), 整个会话累计的用量, Shell 当前子目录)
+# 底部状态栏数据：审批、上下文、会话用量、Shell 子目录、后台任务数、当前模型及推理强度
 class FooterState(NamedTuple):
     approval_enabled: bool
     context: tuple[int, int] | None
     session: Usage | None
     shell_cwd: str | None = None
     background_count: int = 0
+    model: str = ""
+    reasoning: str = ""
 
 
 TOOL_OUTPUT_MAX_LINES = 5
@@ -259,6 +261,8 @@ class FixedInputUI:
     def __init__(self, cli: AgentCLI, *, input: Any = None, output: Any = None):  # noqa: A002
         self.cli = cli
         self.real_console: Console = cli.console
+        self._input = input
+        self._output = output
         cs = self.real_console.color_system
         self.color_system = "truecolor" if cs == "windows" else cs  # 输出经 prompt_toolkit 走 VT 序列
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -294,6 +298,7 @@ class FixedInputUI:
         self._submitted = 0
         self._outstanding = 0
         self._waiting: set[concurrent.futures.Future] = set()
+        self._active_sub_cancel: Callable[[], None] | None = None
 
         session = cli.session
         self.buffer = Buffer(
@@ -335,6 +340,12 @@ class FixedInputUI:
         self.cli.printer = DynamicPrinter(self, self.cli.settings.cli.show_reasoning)
         old_approver, self.cli.approver = self.cli.approver, self.ask_approval
         old_questioner, self.cli.questioner = self.cli.questioner, self.ask_question
+        old_provider_adder = self.cli.provider_adder
+        if self.cli.provider_adder == self.cli._add_provider:
+            self.cli.provider_adder = self.run_provider_wizard
+        old_model_selector = self.cli.model_selector
+        if self.cli.model_selector == self.cli._select_model:
+            self.cli.model_selector = self.run_model_selector
         try:
             self.app.run(pre_run=self._pre_run)
         finally:
@@ -351,6 +362,8 @@ class FixedInputUI:
                 self.worker.join(2)
             self.cli.console, self.cli.printer = self.real_console, old_printer
             self.cli.approver, self.cli.questioner = old_approver, old_questioner
+            self.cli.provider_adder = old_provider_adder
+            self.cli.model_selector = old_model_selector
         self.real_console.print("[dim]再见！[/]")
 
     def _pre_run(self) -> None:
@@ -413,8 +426,8 @@ class FixedInputUI:
 
         self._track(run_in_terminal(write))
 
-    def run_in_terminal_sync(self, func: Callable[[], Any]) -> Any:
-        """（后台线程）暂停界面，在终端里执行 func（例如读一行确认输入），返回它的结果或抛出它的异常。"""
+    def run_in_terminal_sync(self, func: Callable[[], Any], *, in_executor: bool = False) -> Any:
+        """（后台线程）暂停界面，在终端里执行 func（例如读一行确认输入或子交互界面），返回结果或抛出异常。"""
         fut: concurrent.futures.Future = concurrent.futures.Future()
         self._waiting.add(fut)
 
@@ -426,11 +439,60 @@ class FixedInputUI:
             except BaseException as e:  # 包括 Ctrl+C 的 KeyboardInterrupt，交给后台线程处理
                 fut.set_exception(e)
 
-        self.call(lambda: self._track(run_in_terminal(body)))
+        self.call(lambda: self._track(run_in_terminal(body, in_executor=in_executor)))
         try:
             return fut.result()
         finally:
             self._waiting.discard(fut)
+
+    def run_provider_wizard(self):
+        """（后台线程）暂停聊天界面，在终端中运行添加提供商向导，结束后自动恢复界面。"""
+        from .onboarding_ui import OnboardingUI
+
+        def body():
+            ui = OnboardingUI(
+                self.real_console,
+                mode="in_chat",
+                current_model=self.cli.rt.model_name,
+                workspace=self.cli.settings.tools.workspace,
+                config_path=self.cli.settings.config_path,
+                input=self._input,
+                output=self._output,
+            )
+
+            def cancel_wizard() -> None:
+                loop = ui._loop
+                if loop is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(ui._cancel)
+                    except RuntimeError:
+                        pass
+
+            self._active_sub_cancel = cancel_wizard
+            try:
+                return ui.run_result()
+            finally:
+                self._active_sub_cancel = None
+
+        try:
+            return self.run_in_terminal_sync(body, in_executor=True)
+        except (KeyboardInterrupt, EOFError):
+            return None
+
+    def run_model_selector(self, groups):
+        """（后台线程）暂停聊天界面，在终端中运行按提供商分组的模型选择器。"""
+        from .select import Cancelled, select_grouped_model
+
+        def body():
+            try:
+                return select_grouped_model(groups, app_input=self._input, app_output=self._output)
+            except Cancelled:
+                return None
+
+        try:
+            return self.run_in_terminal_sync(body, in_executor=True)
+        except (KeyboardInterrupt, EOFError):
+            return None
 
     def _track(self, task: asyncio.Future) -> None:
         self._prints.add(task)
@@ -752,11 +814,16 @@ class FixedInputUI:
         return out
 
     def _footer_fragments(self) -> StyleAndTextTuples:
-        """底部一行：审批 │ 上下文 │ 缓存（│ Shell: 子目录）（│ 后台任务 N）（│ 临时提示）。"""
-        enabled, usage, session, shell_cwd, background_count = self.footer_state
+        """底部一行：（模型 · 推理 │ ）审批 │ 上下文 │ 缓存（│ Shell: 子目录）（│ 后台任务 N）（│ 临时提示）。"""
+        enabled, usage, session, shell_cwd, background_count, model, reasoning = self.footer_state
         sep = ("class:rule", "  │  ")
-        out: StyleAndTextTuples = [("class:approval", "  审批：开启")] if enabled \
-            else [("class:approval-off", "  审批：关闭")]
+        out: StyleAndTextTuples = []
+        if model:
+            model_text = f"{model} · 推理 {reasoning}" if reasoning else model
+            out += [("class:status", f"  {model_text}"), sep]
+            out += [("class:approval", "审批：开启")] if enabled else [("class:approval-off", "审批：关闭")]
+        else:
+            out += [("class:approval", "  审批：开启")] if enabled else [("class:approval-off", "  审批：关闭")]
         out += [sep, *context_bar(usage), sep, *cache_text(session)]
         if shell_cwd:
             out += [sep, ("class:dim", f"Shell: {shell_cwd}")]
@@ -919,6 +986,8 @@ class FixedInputUI:
             return
         self.exiting = True
         self.interrupt()
+        if self._active_sub_cancel is not None:
+            self._active_sub_cancel()
         self.resolve_question(None)
         self.resolve_approval({"approved": False})
         self.pending.clear()
@@ -1149,4 +1218,6 @@ class FixedInputUI:
         return FooterState(
             self.cli.rt.approval.enabled, usage, session,
             self._current_shell_cwd(), self._current_background_count(),
+            self.cli.rt.model_config.model or self.cli.rt.model_name,
+            self.cli.rt.reasoning_level,
         )

@@ -28,8 +28,17 @@ from rich.text import Text
 from . import __version__
 from .agent import AgentRuntime
 from .branding import banner_renderable, short_path
-from .config import REASONING_LEVELS, ConfigError, Settings, SetupRequired, load_settings
+from .config import (
+    REASONING_LEVELS,
+    ConfigError,
+    Settings,
+    SetupRequired,
+    load_providers_and_models,
+    load_settings,
+)
 from .onboarding import run_doctor, run_import, run_init
+from .providers import protocol_label
+from .select import Cancelled, ModelChoiceGroup, ModelChoiceItem, format_model_label, select_grouped_model
 from .graph import extract_chunk, message_text
 from .usage import Usage, fmt_tokens, format_usage_line, usage_of
 from . import turn
@@ -45,7 +54,8 @@ COMMANDS = [
     ("/resume <ID|序号>", "恢复历史会话（序号来自 /sessions）"),
     ("/delete <ID|序号>", "删除历史会话"),
     ("/history [条数]", "查看当前会话的消息记录（如 /history 20 只看最近 20 条，省略则显示全部）"),
-    ("/model [名称]", "查看或切换模型"),
+    ("/provider [add]", "查看提供商列表，或添加新的模型提供商"),
+    ("/model", "按提供商选择模型并调整推理强度"),
     ("/think [级别]", "查看或设置推理强度（off/low/medium/high/xhigh）"),
     ("/usage", "查看 token 用量（当前会话 / 今天 / 全部）"),
     ("/tools", "查看可用工具"),
@@ -223,6 +233,8 @@ class AgentCLI:
         *,
         ask_question=None,
         allow_questions: bool = False,
+        provider_adder=None,
+        model_selector=None,
     ):
         self.rt = runtime
         self.console = console
@@ -233,6 +245,8 @@ class AgentCLI:
         self._runner: TurnRunner | None = None  # 正在执行的一轮对话
         self.approver = self._ask_approval  # 危险操作确认；新界面运行时换成底部的选择框
         self.questioner = ask_question or self._ask_question
+        self.provider_adder = provider_adder or self._add_provider
+        self.model_selector = model_selector or self._select_model
         self.allow_questions = allow_questions
         self.onboarding_complete = False
         self.session = self._make_prompt_session()
@@ -282,8 +296,9 @@ class AgentCLI:
             return None
 
     def completion_words(self) -> list[str]:
-        words = [c.split()[0] for c, _ in COMMANDS] + ["/quit", "/approve on", "/approve off", "/tasks kill"]
-        words += [f"/model {n}" for n in self.settings.models]
+        words = [c.split()[0] for c, _ in COMMANDS] + [
+            "/quit", "/approve on", "/approve off", "/tasks kill", "/provider add",
+        ]
         words += [f"/think {lv}" for lv in REASONING_LEVELS]
         return words
 
@@ -371,7 +386,7 @@ class AgentCLI:
             return
         c.print()
         c.print(banner_renderable(
-            self.settings.agent.name, __version__, self.rt.model_config.model, self.rt.reasoning_level,
+            self.settings.agent.name, __version__, "", "",
             short_path(self.settings.tools.workspace),
             width=c.width, unicode=(c.encoding or "").lower().replace("-", "").startswith("utf"),
         ))
@@ -623,6 +638,7 @@ class AgentCLI:
             "/resume": self.cmd_resume,
             "/delete": self.cmd_delete,
             "/history": self.cmd_history,
+            "/provider": self.cmd_provider, "/providers": self.cmd_provider,
             "/model": self.cmd_model, "/models": self.cmd_model,
             "/think": self.cmd_think, "/reasoning": self.cmd_think,
             "/usage": self.cmd_usage,
@@ -777,30 +793,195 @@ class AgentCLI:
                 self.console.print(tool_result_text(m, 120))
         self.console.rule()
 
-    def cmd_model(self, arg: str) -> None:
-        if not arg:
-            table = Table(title="模型", title_justify="left")
-            for col in ("", "名称", "类型", "模型 ID", "推理", "说明", "状态"):
+    def _add_provider(self):
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            self.console.print("[red]添加提供商需要交互终端，请在终端中运行 /provider add。[/]")
+            return None
+        from .onboarding_ui import OnboardingUI
+
+        return OnboardingUI(
+            self.console,
+            mode="in_chat",
+            current_model=self.rt.model_name,
+            workspace=self.settings.tools.workspace,
+            config_path=self.settings.config_path,
+        ).run_result()
+
+    def cmd_provider(self, arg: str) -> None:
+        sub = arg.strip().lower()
+        if not sub:
+            counts: dict[str, int] = {name: 0 for name in self.settings.providers}
+            ungrouped = 0
+            for mc in self.settings.models.values():
+                if mc.provider_name and mc.provider_name in counts:
+                    counts[mc.provider_name] += 1
+                else:
+                    ungrouped += 1
+            if not self.settings.providers:
+                if ungrouped:
+                    self.console.print(
+                        f"[dim]暂无已命名的提供商（当前有 {ungrouped} 个未分组模型），输入 /provider add 添加[/]"
+                    )
+                else:
+                    self.console.print("[dim]暂无已配置的提供商，输入 /provider add 添加[/]")
+                return
+            table = Table(title="提供商列表", title_justify="left")
+            for col in ("名称", "接口协议", "Base URL", "模型数", "状态"):
                 table.add_column(col)
-            for name, mc in self.settings.models.items():
-                cur = "*" if name == self.rt.model_name else ""
-                status = "[green]可用[/]" if mc.available else f"[red]缺少 {', '.join(mc.missing_fields())}[/]"
-                table.add_row(cur, name, mc.provider, escape(mc.model or "-"), self.rt.reasoning_for(name),
-                              escape(mc.description), status)
+            for name, pc in self.settings.providers.items():
+                status = "[green]可用[/]" if pc.available else f"[red]缺少 {', '.join(pc.missing_fields())}[/]"
+                table.add_row(
+                    escape(name),
+                    protocol_label(pc.protocol),
+                    escape(pc.base_url or "-"),
+                    str(counts.get(name, 0)),
+                    status,
+                )
             self.console.print(table)
-            self.console.print("[dim]用 /model <名称> 切换[/]")
+            if ungrouped:
+                self.console.print(f"[dim]另有 {ungrouped} 个未分组模型，输入 /model 查看[/]")
+            self.console.print("[dim]用 /provider add 添加新提供商 · /model 选择模型[/]")
             return
-        if arg == self.rt.model_name:
-            self.console.print(f"[dim]当前已是 {escape(arg)}[/]")
+
+        if sub != "add":
+            self.console.print("[yellow]用法：/provider 或 /provider add[/]")
+            return
+
+        result = self.provider_adder()
+        if result is None or not result.saved:
+            self.console.print("[dim]已取消，没有保存任何内容。[/]")
+            return
+
+        providers, models = load_providers_and_models(self.settings.config_path)
+        self.rt.reload_models(providers, models)
+        names = "、".join(result.model_names)
+        if result.selected_model:
+            try:
+                self.rt.switch_model(result.selected_model)
+            except ConfigError as e:
+                self.console.print(f"[green]已添加提供商[/] {escape(result.provider_name)}：{escape(names)}")
+                self.console.print(f"[red]自动切换模型失败：{escape(str(e))}[/]")
+                return
+            mc = self.rt.model_config
+            self.console.print(
+                f"[green]已添加提供商[/] {escape(result.provider_name)}（{escape(names)}），"
+                f"已切换当前模型为 {escape(mc.name)}（推理 {self.rt.reasoning_level}），当前会话上下文保留"
+            )
+            return
+        self.console.print(
+            f"[green]已添加提供商[/] {escape(result.provider_name)}：{escape(names)}"
+            "[dim]（输入 /model 选择切换）[/]"
+        )
+
+    def model_choice_groups(self) -> list[ModelChoiceGroup]:
+        """按提供商分组组装模型选择项；旧配置中未关联提供商的模型归入末尾的“未分组”。"""
+        grouped: dict[str, list[ModelChoiceItem]] = {name: [] for name in self.settings.providers}
+        ungrouped: list[ModelChoiceItem] = []
+        for name, mc in self.settings.models.items():
+            item = ModelChoiceItem(
+                name=name,
+                model_id=mc.model or "-",
+                reasoning=self.rt.reasoning_for(name),
+                available=mc.available,
+                missing_fields=tuple(mc.missing_fields()),
+                current=(name == self.rt.model_name),
+                provider_type=mc.provider,
+            )
+            if mc.provider_name and mc.provider_name in grouped:
+                grouped[mc.provider_name].append(item)
+            else:
+                ungrouped.append(item)
+
+        groups: list[ModelChoiceGroup] = []
+        for pname, pc in self.settings.providers.items():
+            items = grouped.get(pname) or []
+            if not items:
+                continue
+            subtitle = protocol_label(pc.protocol)
+            if pc.base_url:
+                subtitle = f"{subtitle} · {pc.base_url}"
+            groups.append(ModelChoiceGroup(title=pname, subtitle=subtitle, items=items))
+        if ungrouped:
+            groups.append(ModelChoiceGroup(title="未分组", items=ungrouped))
+        return groups
+
+    def _print_grouped_models(self, groups: Sequence[ModelChoiceGroup]) -> None:
+        self.console.print("[bold]模型列表[/]")
+        for group in groups:
+            header = Text.assemble(("● ", "cyan"), (group.title, "bold cyan"))
+            if group.subtitle:
+                header.append(f"  {group.subtitle}", style="dim")
+            self.console.print()
+            self.console.print(header)
+            id_counts: dict[str, int] = {}
+            for item in group.items:
+                key = item.model_id or item.name
+                id_counts[key] = id_counts.get(key, 0) + 1
+            table = Table(show_header=False, box=None, padding=(0, 2))
+            for _ in range(4):
+                table.add_column()
+            for item in group.items:
+                cur = "*" if item.current else " "
+                primary, alias = format_model_label(
+                    item.name, item.model_id, duplicate_model_id=id_counts[item.model_id or item.name] > 1,
+                )
+                label = escape(primary) + (f"[dim]{escape(alias)}[/]" if alias else "")
+                status = "[green]可用[/]" if item.available else f"[red]缺少 {', '.join(item.missing_fields)}[/]"
+                table.add_row(f"  {cur}", label, f"推理 {item.reasoning}", status)
+            self.console.print(table)
+        self.console.print()
+        self.console.print("[dim]在交互终端中输入 /model 用方向键选择模型与推理强度 · /provider add 添加提供商[/]")
+
+    def _select_model(self, groups: Sequence[ModelChoiceGroup]) -> tuple[str, str] | None:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            self._print_grouped_models(groups)
+            return None
+        try:
+            return select_grouped_model(groups)
+        except Cancelled:
+            return None
+
+    def cmd_model(self, arg: str) -> None:
+        if arg.strip():
+            self.console.print(
+                "[yellow]已取消 /model <名称> 切换方式，请直接输入 /model，使用方向键选择模型与推理强度[/]"
+            )
+            return
+        groups = self.model_choice_groups()
+        if not groups:
+            self.console.print("[dim]暂无已配置的模型，输入 /provider add 添加提供商[/]")
+            return
+        picked = self.model_selector(groups)
+        if picked is None:
+            return
+        name, reasoning = picked
+        old_name = self.rt.model_name
+        old_reasoning = self.rt.reasoning_level
+        if name == old_name and reasoning == old_reasoning:
+            mc = self.rt.model_config
+            primary, alias = format_model_label(mc.name, mc.model)
+            self.console.print(f"[dim]当前已是 {escape(primary + alias)}（推理 {reasoning}）[/]")
             return
         try:
-            self.rt.switch_model(arg)
+            self.rt.switch_model(name, reasoning=reasoning)
         except ConfigError as e:
             self.console.print(f"[red]{escape(str(e))}[/]")
             return
         mc = self.rt.model_config
-        self.console.print(f"[green]已切换到[/] {mc.name}（{escape(mc.model)}，推理 {self.rt.reasoning_level}），"
-                           "当前会话上下文保留")
+        primary, alias = format_model_label(mc.name, mc.model)
+        display = primary + alias
+        if name == old_name:
+            self.console.print(
+                f"[green]{escape(display)} 的推理强度已设为[/] {self.rt.reasoning_level}"
+                f"[dim]（仅本次运行有效，默认值在 {escape(str(self.settings.config_path))} 中修改）[/]"
+            )
+            return
+        details = [f"{mc.provider_name}" if mc.provider_name else "", f"推理 {self.rt.reasoning_level}"]
+        detail_text = "，".join(part for part in details if part)
+        self.console.print(
+            f"[green]已切换到[/] {escape(display)}（{escape(detail_text)}），"
+            "当前会话上下文保留"
+        )
 
     def cmd_think(self, arg: str) -> None:
         if not arg:
@@ -928,7 +1109,11 @@ class AgentCLI:
         rows = [
             ("配置文件", str(s.config_path)),
             ("智能体名称", s.agent.name),
-            ("当前模型", f"{self.rt.model_name}（{self.rt.model_config.provider} / {self.rt.model_config.model}）"),
+            (
+                "当前模型",
+                f"{self.rt.model_name}（{self.rt.model_config.provider_name or self.rt.model_config.provider}"
+                f" / {self.rt.model_config.model}）",
+            ),
             ("推理强度", self.rt.reasoning_level),
             ("当前会话", self.rt.thread_id),
             ("工作目录", str(s.tools.workspace)),
