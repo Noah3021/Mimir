@@ -971,7 +971,7 @@ def test_tui_in_chat_provider_add_and_grouped_model_selector(cli, monkeypatch):
         assert ui.wait_idle(2)
         assert cli.rt.model_name == "deepseek-chat"
         assert cli.rt.reasoning_level == "medium"
-        assert "deepseek-chat · 推理 medium" in plain(ui._footer_fragments())
+        assert wait_for(lambda: "deepseek-chat · 推理 medium" in plain(ui._footer_fragments()))
 
     text = drive(cli, add_and_switch)
     assert "已添加提供商 中转站A" in text
