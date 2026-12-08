@@ -29,7 +29,7 @@ pipx install git+https://github.com/Noah3021/Mimir
 
 ```
 $ mimir
-Mimir v1.2.0
+Mimir v1.3.0
 当前工作目录
 
 ● 欢迎使用 Mimir
