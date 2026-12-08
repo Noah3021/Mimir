@@ -360,7 +360,14 @@ class ModelChoiceGroup:
     items: list[ModelChoiceItem] = field(default_factory=list)
 
 
-GroupedModelSelectorFn = Callable[[Sequence[ModelChoiceGroup]], tuple[str, str] | None]
+@dataclass(frozen=True)
+class ModelDeletion:
+    """分组模型选择器中按 Delete 请求删除当前高亮模型。"""
+
+    name: str
+
+
+GroupedModelSelectorFn = Callable[[Sequence[ModelChoiceGroup]], tuple[str, str] | ModelDeletion | None]
 
 
 def _pad_cwidth(text: str, width: int) -> str:
@@ -402,8 +409,8 @@ def select_grouped_model(
     selector_fn: GroupedModelSelectorFn | None = None,
     app_input: Any = None,
     app_output: Any = None,
-) -> tuple[str, str]:
-    """按提供商分组的交互式模型选择器：↑↓ 选择模型，←→ 调整推理强度，Enter 确认，Esc 取消。
+) -> tuple[str, str] | ModelDeletion:
+    """按提供商分组的交互式模型选择器：↑↓ 选择模型，←→ 调整推理强度，Enter 切换，Delete 删除，Esc 取消。
 
     返回 (模型配置名称, 推理强度)。按 Esc / Ctrl+C 取消时抛出 Cancelled。
     """
@@ -420,7 +427,7 @@ def select_grouped_model(
     start_idx = next((i for i, item in enumerate(flat_items) if item.current), 0)
     current_item = flat_items[start_idx]
     initial_reasoning = current_item.reasoning
-    state: dict[str, Any] = {"idx": start_idx, "cancelled": False, "error": ""}
+    state: dict[str, Any] = {"idx": start_idx, "cancelled": False, "delete": False, "error": ""}
 
     # 预先计算每项的主显示名与可选别名后缀（避免清洗键名与真实 model_id 重复并排显示）
     item_labels: list[tuple[str, str]] = []
@@ -491,7 +498,7 @@ def select_grouped_model(
 
     def footer_fragments() -> StyleAndTextTuples:
         active = flat_items[state["idx"]]
-        hint = "↑↓ 选择模型 · ←→ 调整推理强度 · Enter 确认切换 · Esc 取消"
+        hint = "↑↓ 选择模型 · ←→ 调整推理强度 · Enter 确认切换 · Delete 删除模型 · Esc 取消"
         if active.provider_type == "deepseek":
             hint += " · DeepSeek 仅区分开/关"
         out: StyleAndTextTuples = [("class:select-dim", hint)]
@@ -535,6 +542,11 @@ def select_grouped_model(
             return
         event.app.exit(result=True)
 
+    @kb.add("delete", eager=True)
+    def _(event):
+        state["delete"] = True
+        event.app.exit(result=True)
+
     @kb.add("c-c", eager=True)
     @kb.add("c-d", eager=True)
     @kb.add("escape", eager=True)
@@ -573,4 +585,6 @@ def select_grouped_model(
     if state["cancelled"]:
         raise Cancelled
     chosen = flat_items[state["idx"]]
+    if state["delete"]:
+        return ModelDeletion(chosen.name)
     return chosen.name, chosen.reasoning

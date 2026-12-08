@@ -30,6 +30,7 @@ from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.document import Document
+from prompt_toolkit.data_structures import Point
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import ANSI, StyleAndTextTuples
 from prompt_toolkit.history import InMemoryHistory
@@ -46,13 +47,14 @@ from rich.padding import Padding
 from rich.text import Text
 
 from .cli import EXIT_WORDS, AgentCLI, stream_renderable
-from .turn import THINKING
+from .subagent_ui import SubagentBrowser
+from .turn import THINKING, SubagentProgress
 from .usage import Usage, fmt_tokens, summarize
 
 logger = logging.getLogger("mimir")
 
 SPINNER = "·✢✳✻✽✻✳✢"
-HINT = "/help 查看命令 · Esc+Enter 换行 · Esc 中断回答 · Shift+Tab 开关审批 · 连按两次 Ctrl+C 退出"
+HINT = "/help 查看命令 · ← 选择子智能体 · Esc+Enter 换行 · Esc 中断回答 · Shift+Tab 开关审批 · 连按两次 Ctrl+C 退出"
 INTERRUPTING = "正在中断…（当前步骤结束后停止）"
 
 STYLE = Style.from_dict({
@@ -129,15 +131,17 @@ class FooterState(NamedTuple):
 
 TOOL_OUTPUT_MAX_LINES = 5
 TODO_MAX_ITEMS = 6
+SUBAGENT_MAX_LINES = 4
 
 
 class _Approval:
     """底部正在等待的一次危险操作确认。future 的结果是 (决定, 是否始终允许)，由后台线程等待。"""
 
-    __slots__ = ("tool", "future", "selected")
+    __slots__ = ("tool", "subagent", "future", "selected")
 
-    def __init__(self, tool: str, future: concurrent.futures.Future):
-        self.tool, self.future, self.selected = tool, future, 0
+    def __init__(self, value: dict, future: concurrent.futures.Future):
+        self.tool, self.future, self.selected = str(value.get("tool", "?")), future, 0
+        self.subagent = value.get("subagent")
 
 
 class _Question:
@@ -250,6 +254,9 @@ class DynamicPrinter:
         snapshot = [dict(item) for item in todos]
         self.ui.call(lambda: self.ui.update_todos(snapshot))
 
+    def subagent_progress(self, progress: SubagentProgress) -> None:
+        self.ui.call(lambda: self.ui.update_subagent(progress))
+
     def discard(self) -> None:
         self.ui.call(self.ui.discard_stream)
 
@@ -276,6 +283,7 @@ class FixedInputUI:
         self._tool_out_lines: list[str] = []
         self._tool_out_cur = ""
         self._tool_out_cr = False
+        self.subagents: dict[str, tuple[SubagentProgress, float]] = {}
         self.pending: deque[str] = deque()  # 排队等待处理的输入
         self.approval: _Approval | None = None  # 正在等待的危险操作确认
         self.question: _Question | None = None
@@ -290,6 +298,10 @@ class FixedInputUI:
         self._last_ctrl_c = 0.0
         self.footer_state = self._footer_state()
         self._prints: set[asyncio.Future] = set()
+        self.agent_browser: SubagentBrowser | None = None
+        self._browser_loading = False
+        self._browser_updated = 0.0
+        self._deferred_prints: list[tuple[str, Callable[[], None] | None]] = []
 
         # 后台线程：按顺序处理输入
         self.queue: queue.Queue[str | None] = queue.Queue()
@@ -316,6 +328,12 @@ class FixedInputUI:
             dont_extend_height=True,
             wrap_lines=True,
             get_line_prefix=lambda line, wrap: [("class:prompt", "› ")] if line == 0 and wrap == 0 else [("", "  ")],
+        )
+        self.browser_control = FormattedTextControl(
+            lambda: self.agent_browser.body() if self.agent_browser else [], focusable=True,
+            get_cursor_position=lambda: Point(x=0, y=(self.agent_browser.selected
+                                                     if self.agent_browser and self.agent_browser.agent_id is None
+                                                     else self.agent_browser.cursor if self.agent_browser else 0)),
         )
         self.app: Application = Application(
             layout=Layout(self._layout(), focused_element=self.input_window),
@@ -346,6 +364,9 @@ class FixedInputUI:
         old_model_selector = self.cli.model_selector
         if self.cli.model_selector == self.cli._select_model:
             self.cli.model_selector = self.run_model_selector
+        old_removal_selector = self.cli.removal_selector
+        if self.cli.removal_selector == self.cli._select_removal:
+            self.cli.removal_selector = self.run_removal_selector
         try:
             self.app.run(pre_run=self._pre_run)
         finally:
@@ -364,6 +385,7 @@ class FixedInputUI:
             self.cli.approver, self.cli.questioner = old_approver, old_questioner
             self.cli.provider_adder = old_provider_adder
             self.cli.model_selector = old_model_selector
+            self.cli.removal_selector = old_removal_selector
         self.real_console.print("[dim]再见！[/]")
 
     def _pre_run(self) -> None:
@@ -404,6 +426,8 @@ class FixedInputUI:
         """定时刷新动画、提示和后台任务数量。"""
         while True:
             await asyncio.sleep(0.12)
+            if self.agent_browser is not None and time.monotonic() - self._browser_updated >= 0.25:
+                self._refresh_agent_browser()
             count = self._current_background_count()
             if count != self.footer_state.background_count:
                 self.footer_state = self.footer_state._replace(background_count=count)
@@ -417,6 +441,9 @@ class FixedInputUI:
     # ====================== 打印到上方 ======================
     def print_ansi(self, text: str, done: Callable[[], None] | None = None) -> None:
         """（界面线程）暂时擦掉界面，把 text 打印到上方，再重画界面。按调用顺序依次打印。"""
+        if self.agent_browser is not None:
+            self._deferred_prints.append((text, done))
+            return
         def write() -> None:
             out = self.app.output
             out.write_raw(text.replace("\r\n", "\n").replace("\n", "\r\n"))  # 不依赖终端把 LF 当作换行 + 回车
@@ -493,6 +520,53 @@ class FixedInputUI:
             return self.run_in_terminal_sync(body, in_executor=True)
         except (KeyboardInterrupt, EOFError):
             return None
+
+    def run_removal_selector(self, title: str, labels: list[str]) -> int | None:
+        from .select import Cancelled, arrow_select
+
+        def body():
+            try:
+                return arrow_select(title, labels, app_input=self._input, app_output=self._output)
+            except Cancelled:
+                return None
+
+        return self.run_in_terminal_sync(body, in_executor=True)
+
+    def open_agent_browser(self) -> None:
+        self.agent_browser = SubagentBrowser(self.cli.rt)
+        self.app.layout.focus(self.browser_control)
+        self._refresh_agent_browser()
+
+    def close_agent_browser(self) -> None:
+        self.agent_browser = None
+        self.app.layout.focus(self.input_window)
+        prints, self._deferred_prints = self._deferred_prints, []
+        for text, done in prints:
+            self.print_ansi(text, done)
+
+    def _refresh_agent_browser(self) -> None:
+        browser = self.agent_browser
+        if browser is None or self._browser_loading:
+            return
+        agent_id = browser.agent_id
+        self._browser_loading = True
+
+        def read():
+            try:
+                snapshot = browser.snapshot(agent_id)
+            except Exception:
+                logger.exception("读取子智能体界面失败")
+                snapshot = None
+
+            def apply():
+                self._browser_loading = False
+                self._browser_updated = time.monotonic()
+                if self.agent_browser is browser and browser.agent_id == agent_id and snapshot is not None:
+                    browser.update(snapshot)
+
+            self.call(apply)
+
+        threading.Thread(target=read, name="mimir-subagent-view", daemon=True).start()
 
     def _track(self, task: asyncio.Future) -> None:
         self._prints.add(task)
@@ -617,6 +691,51 @@ class FixedInputUI:
         self.todos = [dict(item) for item in todos]
         self._todos_hidden = False
 
+    def update_subagent(self, progress: SubagentProgress) -> None:
+        """（界面线程）更新活跃子任务；同批全部完成时自动收起，保留审批、焦点和输入状态。"""
+        if progress.done:
+            if progress.call_id in self.subagents:
+                started = self.subagents[progress.call_id][1]
+                self.subagents[progress.call_id] = (progress, started)
+            if all(event.done for event, _ in self.subagents.values()):
+                self.subagents.clear()
+        else:
+            started = self.subagents.get(progress.call_id, (progress, time.monotonic()))[1]
+            self.subagents[progress.call_id] = (progress, started)
+
+    def _subagent_lines(self) -> list[StyleAndTextTuples]:
+        height = self._region_heights()["subagents"]
+        if not height:
+            return []
+        width = self.term_size()[0]
+        entries = list(self.subagents.values())
+        visible = height if len(entries) <= height else height - 1
+        now = time.monotonic()
+        lines: list[StyleAndTextTuples] = []
+        for event, started in entries[:visible]:
+            elapsed = int(event.elapsed_ms / 1000) if event.done and event.elapsed_ms else int(now - started)
+            if event.done:
+                icon = "✗" if event.error else "✓"
+                style = "class:ctx-high" if event.error else "class:cache-high"
+            else:
+                icon = "◐"
+                style = "class:status"
+            head = f"  {icon} [{event.agent} #{event.agent_id}] {event.description} · {event.activity}"
+            suffix = f"（第 {event.step} 步 · {elapsed}s）"
+            lines.append([(style, self._fit_with_suffix(head, suffix, width))])
+        if visible < len(entries):
+            lines.append([("class:dim", self._one_line(f"  …另有 {len(entries) - visible} 个子智能体运行中", width))])
+        return lines
+
+    @classmethod
+    def _fit_with_suffix(cls, head: str, suffix: str, width: int) -> str:
+        """窄终端下优先保留末尾（步数与耗时），只截断前面的描述和活动。"""
+        suffix_w = get_cwidth(suffix)
+        if suffix_w >= width - 4:
+            return cls._one_line(head + suffix, width)
+        fitted_head = cls._one_line(head, width - suffix_w)
+        return cls._one_line(fitted_head + suffix, width)
+
     @staticmethod
     def _one_line(text: str, width: int) -> str:
         line = Text(text.replace("\n", " ").replace("\r", " ").expandtabs(4))
@@ -643,6 +762,10 @@ class FixedInputUI:
         queued = len(self.pending)
         count = len(self.todos) if not self._todos_hidden else 0
         todo_rows = min(count, TODO_MAX_ITEMS) + int(count > TODO_MAX_ITEMS)
+        subagents = min(len(self.subagents), SUBAGENT_MAX_LINES,
+                        max(0, remaining - int(has_stream) - int(bool(tool_lines)) - int(bool(queued))
+                            - int(bool(todo_rows))))
+        remaining -= subagents
         todos = min(todo_rows, max(0, remaining - int(has_stream) - int(bool(tool_lines)) - int(bool(queued))))
         remaining -= todos
         tool_output = min(tool_lines, max(0, remaining - int(has_stream) - int(bool(queued))))
@@ -650,7 +773,8 @@ class FixedInputUI:
         queued = min(queued, max(0, remaining - int(has_stream)))
         remaining -= queued
         return {"stream": remaining if has_stream else 0, "tool_output": tool_output,
-                "interaction": interaction, "status": status, "queued": queued, "todos": todos}
+                "interaction": interaction, "status": status, "queued": queued, "todos": todos,
+                "subagents": subagents}
 
     def _todo_lines(self) -> list[StyleAndTextTuples]:
         height = self._region_heights()["todos"]
@@ -684,8 +808,9 @@ class FixedInputUI:
         if ap is None:
             return []
         width = self.term_size()[0]
+        source = f" [子智能体: {ap.subagent['agent']} · {ap.subagent['description']}]" if ap.subagent else ""
         lines: list[StyleAndTextTuples] = [
-            [("class:approval-title", self._one_line(f"  ⚠ 需要确认：{ap.tool}（详情见上方）", width))],
+            [("class:approval-title", self._one_line(f"  ⚠ 需要确认{source}：{ap.tool}（详情见上方）", width))],
         ]
         for index, (label, _, _) in enumerate(APPROVAL_CHOICES):
             selected = index == ap.selected
@@ -766,6 +891,11 @@ class FixedInputUI:
                 filter=Condition(lambda: bool(self._tool_output_lines())),
             ),
             ConditionalContainer(
+                Window(FormattedTextControl(lambda: self._join_lines(self._subagent_lines())),
+                       height=lambda: Dimension.exact(len(self._subagent_lines())), wrap_lines=False),
+                filter=Condition(lambda: bool(self._subagent_lines())),
+            ),
+            ConditionalContainer(
                 Window(FormattedTextControl(lambda: self._join_lines(self._interaction_lines())),
                        height=lambda: Dimension.exact(len(self._interaction_lines())), wrap_lines=False),
                 filter=Condition(lambda: bool(self._interaction_lines())),
@@ -786,7 +916,17 @@ class FixedInputUI:
             rule(),
             Window(FormattedTextControl(self._footer_fragments), height=1),
         ])
-        return FloatContainer(body, floats=[
+        browser = HSplit([
+            Window(FormattedTextControl(lambda: self.agent_browser.title() if self.agent_browser else []),
+                   height=lambda: 2 if self.agent_browser and self.agent_browser.agent_id else 1, wrap_lines=False),
+            rule(), Window(self.browser_control, wrap_lines=True), rule(),
+            Window(FormattedTextControl(lambda: self.agent_browser.footer() if self.agent_browser else []), height=1),
+        ])
+        content = HSplit([
+            ConditionalContainer(body, filter=Condition(lambda: self.agent_browser is None)),
+            ConditionalContainer(browser, filter=Condition(lambda: self.agent_browser is not None)),
+        ])
+        return FloatContainer(content, floats=[
             Float(xcursor=True, ycursor=True, content=CompletionsMenu(max_height=8, scroll_offset=1)),
         ])
 
@@ -836,6 +976,23 @@ class FixedInputUI:
     # ====================== 按键 ======================
     def _key_bindings(self) -> KeyBindings:
         kb = KeyBindings()
+        browsing = Condition(lambda: self.agent_browser is not None)
+        can_browse = Condition(lambda: self.agent_browser is None and self.approval is None and self.question is None
+                               and not self.buffer.complete_state and self.buffer.cursor_position == 0)
+
+        @kb.add("left", filter=can_browse, eager=True)
+        def _(event):
+            self.open_agent_browser()
+
+        @kb.add("right", filter=browsing, eager=True)
+        def _(event):
+            self.close_agent_browser()
+
+        for key, amount in (("up", -1), ("down", 1), ("pageup", -10), ("pagedown", 10),
+                            ("home", -1000000), ("end", 1000000)):
+            @kb.add(key, filter=browsing, eager=True)
+            def _(event, amount=amount):
+                self.agent_browser.move(amount)
 
         @kb.add("enter", eager=True)
         def _(event):
@@ -847,7 +1004,9 @@ class FixedInputUI:
 
         @kb.add("escape")
         def _(event):
-            if self.question is not None:
+            if self.agent_browser is not None:
+                self.close_agent_browser()
+            elif self.question is not None:
                 self.cancel_question()
             elif self.buffer.complete_state:
                 self.buffer.cancel_completion()
@@ -859,7 +1018,9 @@ class FixedInputUI:
         @kb.add("c-c")
         def _(event):
             now = time.monotonic()
-            if now - self._last_ctrl_c < 2:
+            if self.agent_browser is not None:
+                self.close_agent_browser()
+            elif now - self._last_ctrl_c < 2:
                 self.request_exit()
             elif self.question is not None:
                 self.cancel_question()
@@ -949,6 +1110,10 @@ class FixedInputUI:
         self.hint, self.hint_until = text, time.monotonic() + seconds
 
     def submit(self) -> None:
+        if self.agent_browser is not None:
+            self.agent_browser.enter()
+            self._refresh_agent_browser()
+            return
         line = self.buffer.text.strip()
         if self.question is not None:
             if line.lower() in EXIT_WORDS:
@@ -968,11 +1133,33 @@ class FixedInputUI:
         if line.lower() in EXIT_WORDS:
             self.request_exit()
             return
+        if self.running and (line.lower() == "/agents" or line.lower().startswith("/agents ")):
+            self._run_immediate_command(line)
+            return
         self.pending.append(line)
         with self._cv:
             self._submitted += 1
             self._outstanding += 1
         self.queue.put(line)
+
+    def _run_immediate_command(self, line: str) -> None:
+        """回答期间即时执行只读查询命令（如 /agents），不排队等本轮结束。"""
+        with self._cv:
+            self._submitted += 1
+            self._outstanding += 1
+
+        def body() -> None:
+            try:
+                self.cli.handle_command(line)
+            except Exception as e:
+                logger.exception("即时命令执行失败：%s", line)
+                self.cli.console.print(f"[red]出错：{type(e).__name__}: {e}[/]", markup=True)
+            finally:
+                with self._cv:
+                    self._outstanding -= 1
+                    self._cv.notify_all()
+
+        threading.Thread(target=body, name="mimir-cmd", daemon=True).start()
 
     def interrupt(self) -> None:
         runner = self.cli._runner
@@ -984,6 +1171,8 @@ class FixedInputUI:
         """（界面线程）退出：中断当前回答，丢弃排队的输入，等后台线程结束、输出打印完再退出界面。"""
         if self.exiting:
             return
+        if self.agent_browser is not None:
+            self.close_agent_browser()
         self.exiting = True
         self.interrupt()
         if self._active_sub_cancel is not None:
@@ -1031,7 +1220,7 @@ class FixedInputUI:
         try:
             if self.loop is None:  # 界面已退出
                 raise EOFError
-            self.call(lambda: self._open_approval(tool, fut))
+            self.call(lambda: self._open_approval(value, fut))
             decision, always = fut.result()
         except EOFError:
             decision, always = {"approved": False}, False
@@ -1042,13 +1231,15 @@ class FixedInputUI:
                                                interrupted=runner is not None and runner.cancelled))
         return decision, always
 
-    def _open_approval(self, tool: str, fut: concurrent.futures.Future) -> None:
+    def _open_approval(self, value: dict, fut: concurrent.futures.Future) -> None:
         if fut.done():
             return
         if self.exiting:  # 正在退出：不再询问，直接拒绝
             fut.set_result(({"approved": False}, False))
             return
-        self._stash, self.approval = self.buffer.document, _Approval(tool, fut)
+        if self.agent_browser is not None:
+            self.close_agent_browser()
+        self._stash, self.approval = self.buffer.document, _Approval(value, fut)
         self.buffer.reset()
         if self.buffer.complete_state:
             self.buffer.cancel_completion()
@@ -1100,6 +1291,8 @@ class FixedInputUI:
             fut.set_result(None)
             return
         self._stash = self.buffer.document
+        if self.agent_browser is not None:
+            self.close_agent_browser()
         self.question = _Question(value, fut)
         self.buffer.reset()
 
@@ -1189,12 +1382,14 @@ class FixedInputUI:
         if self.pending:
             self.pending.popleft()
         if not item.startswith("/"):
+            self.subagents.clear()
             if self.todos and all(item["status"] == "completed" for item in self.todos):
                 self._todos_hidden = True
             self.running, self.turn_started, self.status = True, time.monotonic(), THINKING
 
     def _end(self, state: FooterState) -> None:
         self.running = False
+        self.subagents.clear()
         self.clear_tool_output()
         self.footer_state = state
 

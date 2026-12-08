@@ -13,12 +13,18 @@ from .shell import build_shell_tools
 from .web import build_web_tools
 
 
-def build_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[BaseTool]:
+def build_tools(
+    cfg: ToolsConfig,
+    ctx: ToolContext | None = None,
+    *,
+    reuse_probes: bool = False,
+) -> list[BaseTool]:
     # 不传 ctx 时（测试里常见）也新建一份共享给所有工具，保证 FileTracker 等检查照常生效
     if ctx is None:
         ctx = ToolContext()
     # ripgrep 只查找一次：工具描述和后端选择在 AgentRuntime 的生命周期内都不变
-    ctx.rg_path = find_ripgrep(cfg.search_ripgrep)
+    if not reuse_probes:
+        ctx.rg_path = find_ripgrep(cfg.search_ripgrep)
     extra_read_dirs = (cfg.shell_output_dir,) if cfg.shell_output_dir is not None else ()
     tools: list[BaseTool] = [
         *build_basic_tools(),

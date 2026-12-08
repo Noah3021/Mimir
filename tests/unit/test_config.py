@@ -103,6 +103,43 @@ def test_todo_nudge_calls_requires_positive_integer(cfg_dir, workspace, value):
         load(cfg_dir, text, workspace)
 
 
+def test_subagents_defaults_and_override(cfg_dir, workspace):
+    defaults = load(cfg_dir, BASE, workspace).agent.subagents
+    assert defaults.max_steps == 25
+    assert defaults.models == {}
+    text = BASE.replace("agent:\n", "agent:\n  subagents:\n    max_steps: 60\n    models: {explore: fast-profile}\n")
+    custom = load(cfg_dir, text, workspace).agent.subagents
+    assert custom.max_steps == 60
+    assert custom.models == {"explore": "fast-profile"}
+
+
+@pytest.mark.parametrize("value", [1, 100])
+def test_subagents_max_steps_boundaries(cfg_dir, workspace, value):
+    text = BASE.replace("agent:\n", f"agent:\n  subagents:\n    max_steps: {value}\n")
+    assert load(cfg_dir, text, workspace).agent.subagents.max_steps == value
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "101", "true", "false", "25.5", "null", "bad"])
+def test_subagents_max_steps_invalid(cfg_dir, workspace, value):
+    text = BASE.replace("agent:\n", f"agent:\n  subagents:\n    max_steps: {value}\n")
+    with pytest.raises(ConfigError, match=r"agent\.subagents\.max_steps"):
+        load(cfg_dir, text, workspace)
+
+
+@pytest.mark.parametrize("value", ["null", "[]", "false", "bad"])
+def test_subagents_section_requires_mapping(cfg_dir, workspace, value):
+    text = BASE.replace("agent:\n", f"agent:\n  subagents: {value}\n")
+    with pytest.raises(ConfigError, match=r"agent\.subagents"):
+        load(cfg_dir, text, workspace)
+
+
+@pytest.mark.parametrize("value", ["[]", "null", "{explore: null}", "{explore: 1}", "{1: fast}", "{'': fast}"])
+def test_subagents_models_requires_string_mapping(cfg_dir, workspace, value):
+    text = BASE.replace("agent:\n", f"agent:\n  subagents:\n    models: {value}\n")
+    with pytest.raises(ConfigError, match=r"agent\.subagents\.models"):
+        load(cfg_dir, text, workspace)
+
+
 def test_relative_paths_resolve_against_config_dir(cfg_dir, workspace):
     s = load(cfg_dir, BASE + "memory:\n  db_path: data/x.db\n", workspace)
     assert s.memory.db_path == (cfg_dir / "data" / "x.db").resolve()

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from dataclasses import dataclass, fields
 from datetime import datetime
 from collections.abc import Sequence
@@ -94,26 +95,28 @@ class UsageRow:
 class UsageStore:
     """每次模型调用一行，message_id 去重。删除会话不会删除用量记录。"""
 
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn: sqlite3.Connection, *, lock: threading.RLock):
         self.conn = conn
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS usage_log (
-                   message_id       TEXT PRIMARY KEY,
-                   ts               TEXT,
-                   day              TEXT,
-                   thread_id        TEXT,
-                   profile          TEXT,
-                   model            TEXT,
-                   input_tokens     INTEGER,
-                   output_tokens    INTEGER,
-                   reasoning_tokens INTEGER,
-                   cache_read       INTEGER,
-                   cache_write      INTEGER
-               )"""
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_log(day)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_thread ON usage_log(thread_id)")
-        conn.commit()
+        self.lock = lock
+        with self.lock:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS usage_log (
+                       message_id       TEXT PRIMARY KEY,
+                       ts               TEXT,
+                       day              TEXT,
+                       thread_id        TEXT,
+                       profile          TEXT,
+                       model            TEXT,
+                       input_tokens     INTEGER,
+                       output_tokens    INTEGER,
+                       reasoning_tokens INTEGER,
+                       cache_read       INTEGER,
+                       cache_write      INTEGER
+                   )"""
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_log(day)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_thread ON usage_log(thread_id)")
+            conn.commit()
 
     def record(self, thread_id: str, messages: Sequence[BaseMessage], *, profile: str, model_id: str) -> int:
         now = datetime.now()
@@ -132,9 +135,10 @@ class UsageStore:
             ))
         if not rows:
             return 0
-        cur = self.conn.executemany("INSERT OR IGNORE INTO usage_log VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
-        self.conn.commit()
-        return cur.rowcount
+        with self.lock:
+            cur = self.conn.executemany("INSERT OR IGNORE INTO usage_log VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+            self.conn.commit()
+            return cur.rowcount
 
     def by_model(self, *, thread_id: str | None = None, day: str | None = None) -> list[UsageRow]:
         where, args = [], []
@@ -150,8 +154,10 @@ class UsageStore:
             + (("WHERE " + " AND ".join(where)) if where else "")
             + " GROUP BY profile, model ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC"
         )
+        with self.lock:
+            rows = self.conn.execute(sql, args).fetchall()
         result = []
-        for p, mdl, n, i, o, r, cr, cw in self.conn.execute(sql, args).fetchall():
+        for p, mdl, n, i, o, r, cr, cw in rows:
             result.append(UsageRow(p or "-", mdl or "-", Usage(
                 input=i or 0, output=o or 0, reasoning=r or 0, cache_read=cr or 0, cache_write=cw or 0, calls=n or 0)))
         return result

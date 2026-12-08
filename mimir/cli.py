@@ -5,6 +5,7 @@ import argparse
 import json
 import logging
 import sys
+from dataclasses import replace
 from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
@@ -37,8 +38,18 @@ from .config import (
     load_settings,
 )
 from .onboarding import run_doctor, run_import, run_init
+from .model_management import delete_models, select_model
 from .providers import protocol_label
-from .select import Cancelled, ModelChoiceGroup, ModelChoiceItem, format_model_label, select_grouped_model
+from .select import (
+    Cancelled,
+    ModelChoiceGroup,
+    ModelChoiceItem,
+    ModelDeletion,
+    arrow_select,
+    format_model_label,
+    select_grouped_model,
+)
+from .subagents import render_agents, subagent_result_text
 from .graph import extract_chunk, message_text
 from .usage import Usage, fmt_tokens, format_usage_line, usage_of
 from . import turn
@@ -54,13 +65,14 @@ COMMANDS = [
     ("/resume <ID|序号>", "恢复历史会话（序号来自 /sessions）"),
     ("/delete <ID|序号>", "删除历史会话"),
     ("/history [条数]", "查看当前会话的消息记录（如 /history 20 只看最近 20 条，省略则显示全部）"),
-    ("/provider [add]", "查看提供商列表，或添加新的模型提供商"),
-    ("/model", "按提供商选择模型并调整推理强度"),
+    ("/provider [add|delete 名称]", "查看、添加或删除提供商及其模型"),
+    ("/model", "选择模型与推理强度，按 Delete 删除选中模型"),
     ("/think [级别]", "查看或设置推理强度（off/low/medium/high/xhigh）"),
     ("/usage", "查看 token 用量（当前会话 / 今天 / 全部）"),
     ("/tools", "查看可用工具"),
     ("/tasks [kill <ID>]", "查看后台任务，或结束指定任务"),
     ("/todos", "查看当前会话的完整任务清单"),
+    ("/agents [agent_id]", "查看子智能体角色、运行记录或指定子任务的对话摘要"),
     ("/approve on|off", "开启/关闭危险操作确认"),
     ("/config", "查看当前配置"),
     ("/clear", "清屏"),
@@ -113,7 +125,12 @@ def tool_call_text(tc: dict) -> Text:
     brief = None
     if isinstance(args, dict):
         brief = next((str(args[k]) for k in _BRIEF_KEYS if args.get(k) not in (None, "")), None)
-    if tc.get("name") == "web_fetch" and isinstance(args, dict):
+    if tc.get("name") == "subagent" and isinstance(args, dict):
+        brief = f"{args.get('agent', '?')}: {args.get('description') or '子任务'}"
+        if args.get("resume"):
+            brief += f" · resume=#{args['resume']}"
+        brief = short(brief)
+    elif tc.get("name") == "web_fetch" and isinstance(args, dict):
         brief = str(args.get("url") or "")
     else:
         brief = short(brief if brief is not None else (args or ""))
@@ -200,6 +217,10 @@ class StreamPrinter:
         """逐行模式沿用工具结果展示，完整清单由 /todos 查看。"""
         pass
 
+    def subagent_progress(self, progress: turn.SubagentProgress) -> None:
+        """逐行模式由工具调用和完成回执展示状态，不打印子任务的中间步骤。"""
+        pass
+
     def _render(self):
         # 思考过程的标题也放在 Live 内，重试丢弃时一并清除
         return stream_renderable(self.mode or "text", self.buf)
@@ -243,10 +264,12 @@ class AgentCLI:
         self.listing: list = []  # 最近一次 /sessions 的结果，用于按序号恢复
         self._status = ""  # 输入框下方的状态栏，每次等待输入前刷新
         self._runner: TurnRunner | None = None  # 正在执行的一轮对话
+        self._subagent_progress: dict[str, turn.SubagentProgress] = {}
         self.approver = self._ask_approval  # 危险操作确认；新界面运行时换成底部的选择框
         self.questioner = ask_question or self._ask_question
         self.provider_adder = provider_adder or self._add_provider
         self.model_selector = model_selector or self._select_model
+        self.removal_selector = self._select_removal
         self.allow_questions = allow_questions
         self.onboarding_complete = False
         self.session = self._make_prompt_session()
@@ -298,7 +321,9 @@ class AgentCLI:
     def completion_words(self) -> list[str]:
         words = [c.split()[0] for c, _ in COMMANDS] + [
             "/quit", "/approve on", "/approve off", "/tasks kill", "/provider add",
+            "/provider delete",
         ]
+        words += [f"/provider delete {name}" for name in self.settings.providers]
         words += [f"/think {lv}" for lv in REASONING_LEVELS]
         return words
 
@@ -441,6 +466,7 @@ class AgentCLI:
     def run_turn(self, user_input: str) -> None:
         """执行一轮对话。执行逻辑在 TurnRunner 里，这里只负责显示它发出的事件。"""
         self.console.print()
+        self._subagent_progress.clear()
         self._runner = TurnRunner(
             self.rt, self.on_event, self.approver,
             ask_question=self.questioner, allow_questions=self.allow_questions,
@@ -450,6 +476,7 @@ class AgentCLI:
             self._runner.run(user_input)
         finally:
             self._runner = None
+            self._subagent_progress.clear()
             self.printer.end()
         self.console.print()
 
@@ -470,8 +497,21 @@ class AgentCLI:
                 self.printer.tool_output(ev.call_id, ev.text)
         elif isinstance(ev, turn.ToolResult):
             self.printer.end()
+            progress = self._subagent_progress.pop(ev.message.tool_call_id, None)
             if show_tools:
-                self.console.print(tool_result_text(ev.message))
+                if ev.message.name == "subagent" and progress is not None:
+                    if not progress.done:
+                        failed = ev.message.status == "error"
+                        progress = replace(progress, done=True, error=failed,
+                                           activity="执行失败" if failed else "已完成")
+                        self.printer.subagent_progress(progress)
+                    self.console.print(subagent_result_text(ev.message, progress))
+                else:
+                    self.console.print(tool_result_text(ev.message))
+        elif isinstance(ev, turn.SubagentProgress):
+            self._subagent_progress[ev.call_id] = ev
+            if show_tools:
+                self.printer.subagent_progress(ev)
         elif isinstance(ev, turn.TodosUpdated):
             self.printer.todos_updated(ev.todos)
         elif isinstance(ev, turn.Retry):
@@ -568,8 +608,10 @@ class AgentCLI:
     def approval_panel(self, value: dict) -> Panel:
         """需要确认的操作详情：命令、要写入的内容或修改的 diff。"""
         tool = value.get("tool", "?")
+        subagent = value.get("subagent")
+        source = f" [子智能体: {subagent['agent']} · {subagent['description']}]" if subagent else ""
         return Panel(self._format_args(tool, value.get("args") or {}),
-                     title=f"[bold yellow]需要确认：{escape(tool)}[/]", border_style="yellow")
+                     title=f"[bold yellow]需要确认{escape(source)}：{escape(tool)}[/]", border_style="yellow")
 
     def _ask_approval(self, value: dict) -> tuple[dict, bool]:
         self.printer.end()
@@ -645,6 +687,7 @@ class AgentCLI:
             "/tools": self.cmd_tools,
             "/tasks": self.cmd_tasks,
             "/todos": self.cmd_todos,
+            "/agents": self.cmd_agents,
             "/approve": self.cmd_approve,
             "/config": self.cmd_config,
             "/clear": self.cmd_clear,
@@ -679,6 +722,9 @@ class AgentCLI:
         for index, item in enumerate(todos, 1):
             table.add_row(str(index), Text(item["content"]), statuses[item["status"]])
         self.console.print(table)
+
+    def cmd_agents(self, arg: str) -> None:
+        self.console.print(render_agents(self.rt, arg))
 
     def cmd_new(self, _: str) -> None:
         sid = self.rt.new_session()
@@ -739,16 +785,19 @@ class AgentCLI:
         ans = self.console.input(f"确认删除会话 {s.thread_id}（{escape(s.title)}）？[y/N] ").strip().lower()
         if ans not in ("y", "yes", "是"):
             return
+        subagent_threads = [f"sub:{s.thread_id}:{run.agent_id}"
+                            for run in self.rt.store.list_subagent_runs(s.thread_id)]
         self.rt.store.delete(s.thread_id)
         try:
             self.rt.transcript.delete(s.thread_id)
         except OSError:
             logger.exception("删除对话记录文件失败")
-        try:
-            from .tools.shell import delete_session_tool_outputs
-            delete_session_tool_outputs(self.settings.tools.shell_output_dir, s.thread_id)
-        except Exception:
-            logger.exception("删除工具输出目录失败")
+        from .tools.shell import delete_session_tool_outputs
+        for thread_id in (s.thread_id, *subagent_threads):
+            try:
+                delete_session_tool_outputs(self.settings.tools.shell_output_dir, thread_id)
+            except Exception:
+                logger.exception("删除工具输出目录失败")
         if background is not None:
             background.discard_session(s.thread_id)
         self.listing = [x for x in self.listing if x.thread_id != s.thread_id]
@@ -809,6 +858,9 @@ class AgentCLI:
 
     def cmd_provider(self, arg: str) -> None:
         sub = arg.strip().lower()
+        if sub == "delete" or sub.startswith("delete "):
+            self._delete_model_or_provider("provider", arg.partition(" ")[2].strip())
+            return
         if not sub:
             counts: dict[str, int] = {name: 0 for name in self.settings.providers}
             ungrouped = 0
@@ -840,11 +892,11 @@ class AgentCLI:
             self.console.print(table)
             if ungrouped:
                 self.console.print(f"[dim]另有 {ungrouped} 个未分组模型，输入 /model 查看[/]")
-            self.console.print("[dim]用 /provider add 添加新提供商 · /model 选择模型[/]")
+            self.console.print("[dim]用 /provider add 添加 · /provider delete 删除 · /model 选择或删除模型[/]")
             return
 
         if sub != "add":
-            self.console.print("[yellow]用法：/provider 或 /provider add[/]")
+            self.console.print("[yellow]用法：/provider 或 /provider add 或 /provider delete [名称][/]")
             return
 
         result = self.provider_adder()
@@ -857,7 +909,7 @@ class AgentCLI:
         names = "、".join(result.model_names)
         if result.selected_model:
             try:
-                self.rt.switch_model(result.selected_model)
+                select_model(self.rt, result.selected_model, self.rt.reasoning_for(result.selected_model))
             except ConfigError as e:
                 self.console.print(f"[green]已添加提供商[/] {escape(result.provider_name)}：{escape(names)}")
                 self.console.print(f"[red]自动切换模型失败：{escape(str(e))}[/]")
@@ -930,9 +982,47 @@ class AgentCLI:
                 table.add_row(f"  {cur}", label, f"推理 {item.reasoning}", status)
             self.console.print(table)
         self.console.print()
-        self.console.print("[dim]在交互终端中输入 /model 用方向键选择模型与推理强度 · /provider add 添加提供商[/]")
+        self.console.print("[dim]/model 选择模型与推理强度 · Delete 删除选中模型 · /provider add 添加提供商[/]")
 
-    def _select_model(self, groups: Sequence[ModelChoiceGroup]) -> tuple[str, str] | None:
+    def _select_removal(self, title: str, labels: list[str]) -> int | None:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            self.console.print(Text("请指定要删除的名称：" + "、".join(labels), style="yellow"))
+            return None
+        try:
+            return arrow_select(title, labels)
+        except Cancelled:
+            return None
+
+    def _delete_model_or_provider(self, kind: str, name: str) -> None:
+        entries = self.settings.providers if kind == "provider" else self.settings.models
+        label = "提供商" if kind == "provider" else "模型"
+        if not entries:
+            self.console.print(f"[yellow]暂无可删除的{label}[/]")
+            return
+        if not name:
+            names = list(entries)
+            index = self.removal_selector(f"选择要删除的{label}", names)
+            if index is None:
+                return
+            name = names[index]
+        if name not in entries:
+            self.console.print(Text(f"找不到{label}：{name}", style="red"))
+            return
+        models = ([key for key, mc in self.settings.models.items() if mc.provider_name == name]
+                  if kind == "provider" else [name])
+        if len(models) == len(self.settings.models):
+            self.console.print("[yellow]至少保留一个模型，请先添加替代模型后再删除。[/]")
+            return
+        detail = f"，以及下属模型：{'、'.join(models)}" if kind == "provider" and models else ""
+        self.console.print(Text(f"将删除{label} {name}{detail}。", style="yellow"))
+        answer = self.console.input("确认删除？[y/N] ").strip().lower()
+        if answer not in ("y", "yes", "是"):
+            self.console.print("[dim]已取消删除[/]")
+            return
+        current = delete_models(self.rt, models, provider=name if kind == "provider" else None)
+        self.console.print(Text(f"已删除{label} {name}，当前模型：{current}。", style="green"))
+
+    def _select_model(self, groups: Sequence[ModelChoiceGroup]) -> tuple[str, str] | ModelDeletion | None:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             self._print_grouped_models(groups)
             return None
@@ -944,7 +1034,7 @@ class AgentCLI:
     def cmd_model(self, arg: str) -> None:
         if arg.strip():
             self.console.print(
-                "[yellow]已取消 /model <名称> 切换方式，请直接输入 /model，使用方向键选择模型与推理强度[/]"
+                "[yellow]请直接输入 /model 打开模型选择界面，使用 Delete 删除选中模型[/]"
             )
             return
         groups = self.model_choice_groups()
@@ -954,18 +1044,26 @@ class AgentCLI:
         picked = self.model_selector(groups)
         if picked is None:
             return
+        if isinstance(picked, ModelDeletion):
+            try:
+                current = delete_models(self.rt, [picked.name])
+            except (ConfigError, OSError) as e:
+                self.console.print(Text(f"删除模型失败：{e}", style="red"))
+                return
+            self.console.print(Text(f"已删除模型 {picked.name}，当前模型：{current}。", style="green"))
+            return
         name, reasoning = picked
         old_name = self.rt.model_name
         old_reasoning = self.rt.reasoning_level
+        try:
+            select_model(self.rt, name, reasoning)
+        except (ConfigError, OSError) as e:
+            self.console.print(Text(f"切换并保存模型失败：{e}", style="red"))
+            return
         if name == old_name and reasoning == old_reasoning:
             mc = self.rt.model_config
             primary, alias = format_model_label(mc.name, mc.model)
             self.console.print(f"[dim]当前已是 {escape(primary + alias)}（推理 {reasoning}）[/]")
-            return
-        try:
-            self.rt.switch_model(name, reasoning=reasoning)
-        except ConfigError as e:
-            self.console.print(f"[red]{escape(str(e))}[/]")
             return
         mc = self.rt.model_config
         primary, alias = format_model_label(mc.name, mc.model)
@@ -973,14 +1071,14 @@ class AgentCLI:
         if name == old_name:
             self.console.print(
                 f"[green]{escape(display)} 的推理强度已设为[/] {self.rt.reasoning_level}"
-                f"[dim]（仅本次运行有效，默认值在 {escape(str(self.settings.config_path))} 中修改）[/]"
+                "[dim]（已保存，下次启动继续使用）[/]"
             )
             return
         details = [f"{mc.provider_name}" if mc.provider_name else "", f"推理 {self.rt.reasoning_level}"]
         detail_text = "，".join(part for part in details if part)
         self.console.print(
             f"[green]已切换到[/] {escape(display)}（{escape(detail_text)}），"
-            "当前会话上下文保留"
+            "当前会话上下文保留，已记住本次选择"
         )
 
     def cmd_think(self, arg: str) -> None:
@@ -991,12 +1089,12 @@ class AgentCLI:
                 self.console.print("[dim]DeepSeek 只区分开/关：off 为关闭，其他级别均为开启[/]")
             return
         try:
-            self.rt.set_reasoning(arg)
+            select_model(self.rt, self.rt.model_name, arg)
         except ConfigError as e:
             self.console.print(f"[red]{escape(str(e))}[/]")
             return
         self.console.print(f"[green]{self.rt.model_name} 的推理强度已设为[/] {self.rt.reasoning_level}"
-                           f"[dim]（仅本次运行有效，默认值在 {escape(str(self.settings.config_path))} 中修改）[/]")
+                           "[dim]（已保存，下次启动继续使用）[/]")
 
     @staticmethod
     def _usage_cells(u: Usage) -> list[str]:
@@ -1041,7 +1139,8 @@ class AgentCLI:
                    "按参数" if t.name in self.rt.approval.arg_rules else ""
             if t.name in self.rt.approval.session_allowed:
                 need = "已始终允许"
-            read_only = "是" if (t.metadata or {}).get("read_only") else ""
+            meta = t.metadata or {}
+            read_only = "是" if meta.get("read_only") else ("按参数" if callable(meta.get("read_only_when")) else "")
             table.add_row(t.name, read_only, need, (t.description or "").strip().splitlines()[0])
         self.console.print(table)
         if not self.rt.approval.enabled:

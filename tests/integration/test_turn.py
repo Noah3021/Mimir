@@ -457,3 +457,197 @@ def test_new_session_clears_pending_resume_snapshot(rt, model):
     rt.resume_session(rt.thread_id)
     run(rt, "恢复空清单")
     assert all(todo_reminder_of(m) is None for m in rt.messages())
+
+
+def child_approval(index=0, tool_name="write_file"):
+    return {"tool": tool_name, "args": {"path": f"child-{index}.txt"}, "id": f"child-{index}",
+            "subagent": {"agent": "general", "agent_id": f"{index:08x}", "description": "写入子任务结果"}}
+
+
+@pytest.mark.parametrize("outcome", ["complete", "cancel", "model-error", "begin-error"])
+def test_turn_bridge_is_attached_at_start_and_removed_on_every_exit(rt, model, monkeypatch, outcome):
+    bridges = []
+    begin_turn = rt.begin_turn
+
+    def begin():
+        bridges.append(rt.tool_ctx.turn_bridge)
+        assert bridges[-1] is not None
+        begin_turn()
+        if outcome == "begin-error":
+            raise RuntimeError("无法开始本轮")
+
+    monkeypatch.setattr(rt, "begin_turn", begin)
+    if outcome == "model-error":
+        model.script = [RuntimeError("模型失败")]
+    end, _, _ = run(rt, setup=(lambda runner: runner.cancel()) if outcome == "cancel" else None)
+    assert end.interrupted is (outcome == "cancel")
+    assert (end.error is not None) is (outcome in {"model-error", "begin-error"})
+    assert rt.tool_ctx.turn_bridge is None
+    if outcome == "complete":
+        run(rt, "下一轮")
+        assert len(bridges) == 2 and bridges[0] is not bridges[1]
+        assert rt.tool_ctx.turn_bridge is None
+
+
+@pytest.mark.parametrize("first_source", ["parent", "child"])
+def test_always_allow_is_immediate_for_children_and_preserves_parent_replay(rt, model, workspace, first_source):
+    decisions = []
+
+    @tool
+    def child_step(index: int) -> str:
+        """通过本轮通道审批子任务。"""
+        assert rt.approval.needs("write_file", {})
+        decision, always = rt.tool_ctx.turn_bridge.request_approval(child_approval(index))
+        decisions.append((decision, always))
+        return "已允许" if decision["approved"] else "已拒绝"
+
+    rt.tools.append(child_step)
+    rt.switch_model(rt.model_name)
+    calls = [tool_call("child_step", {"index": index}, f"child-{index}") for index in range(2)]
+    if first_source == "parent":
+        calls.insert(0, tool_call("write_file", {"path": "first.txt", "content": "首次写入"}, "parent-first"))
+    model.script = [*calls, tool_call("write_file", {"path": "last.txt", "content": "最后写入"}, "parent-last"), "完成"]
+    asked = []
+
+    def ask(value):
+        assert rt.approval.needs("write_file", {})
+        asked.append(value)
+        return {"approved": True}, len(asked) == 1
+
+    end, _, _ = run(rt, ask=ask)
+    assert end.error is None and not end.interrupted
+    assert len(asked) == 2 and asked[-1]["id"] == "parent-last"
+    assert bool(asked[0].get("subagent")) is (first_source == "child")
+    assert decisions == [({"approved": True}, first_source == "child"), ({"approved": True}, False)]
+    assert (workspace / "last.txt").read_text(encoding="utf-8") == "最后写入"
+    assert "write_file" in rt.approval.session_allowed
+    assert rt.tool_ctx.turn_bridge is None
+
+
+def test_child_approval_rejection_preserves_feedback_and_does_not_allow_later_calls(rt, model):
+    responses = []
+
+    @tool
+    def child_step(index: int) -> ToolResult:
+        """把子任务审批结果交回模型。"""
+        decision, always = rt.tool_ctx.turn_bridge.request_approval(child_approval(index))
+        responses.append((decision, always))
+        return ToolResult(decision.get("feedback", "已允许"), is_error=not decision["approved"])
+
+    rt.tools.append(child_step)
+    rt.switch_model(rt.model_name)
+    model.script = [tool_calls(("child_step", {"index": 0}, "c0"), ("child_step", {"index": 1}, "c1")), "已调整"]
+    asked = []
+
+    def ask(value):
+        asked.append(value)
+        return ({"approved": False, "feedback": "请先缩小修改范围"}, False) if len(asked) == 1 else (
+            {"approved": True}, False,
+        )
+
+    end, _, _ = run(rt, ask=ask)
+    assert end.error is None and len(asked) == 2
+    results = [message for message in rt.messages() if isinstance(message, ToolMessage)]
+    assert results[0].status == "error" and results[0].content == "请先缩小修改范围"
+    assert results[1].status == "success"
+    assert responses == [({"approved": False, "feedback": "请先缩小修改范围"}, False), ({"approved": True}, False)]
+    assert "write_file" not in rt.approval.session_allowed
+
+
+def test_parallel_child_approvals_and_events_use_serial_callbacks(rt, model):
+    barrier = threading.Barrier(8)
+    event_entered, release_event = threading.Event(), threading.Event()
+    approval_entered, release_approval = threading.Event(), threading.Event()
+    event_guard, approval_guard = threading.Lock(), threading.Lock()
+    events, asked = [], []
+
+    @tool
+    def child_step(index: int) -> str:
+        """并发请求界面事件和审批。"""
+        barrier.wait(5)
+        bridge = rt.tool_ctx.turn_bridge
+        bridge.emit_event(turn.Status(f"子任务状态 {index}"))
+        decision, _ = bridge.request_approval(child_approval(index))
+        return "已允许" if decision["approved"] else "已拒绝"
+
+    set_meta(child_step, read_only=True)
+    rt.tools.append(child_step)
+    rt.switch_model(rt.model_name)
+    model.script = [tool_calls(*(("child_step", {"index": i}, f"c{i}") for i in range(8))), "完成"]
+
+    def emit(event):
+        assert event_guard.acquire(blocking=False), "界面事件回调不能并发执行"
+        try:
+            if isinstance(event, turn.Status) and event.text.startswith("子任务状态"):
+                event_entered.set()
+                assert release_event.wait(5)
+            events.append(event)
+        finally:
+            event_guard.release()
+
+    def ask(value):
+        assert approval_guard.acquire(blocking=False), "同一时刻只能显示一个审批框"
+        try:
+            asked.append(value)
+            approval_entered.set()
+            assert release_approval.wait(5)
+            return {"approved": True}, False
+        finally:
+            approval_guard.release()
+
+    runner = turn.TurnRunner(rt, emit, ask, streaming=False)
+    results = []
+    worker = threading.Thread(target=lambda: results.append(runner.run("并发审批")), daemon=True)
+    worker.start()
+    try:
+        assert event_entered.wait(10)
+        release_event.set()
+        assert approval_entered.wait(10)
+        release_approval.set()
+    finally:
+        release_event.set()
+        release_approval.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    assert len(results) == 1 and results[0].error is None
+    assert {value["id"] for value in asked} == {f"child-{index}" for index in range(8)}
+    assert {
+        event.text for event in events if isinstance(event, turn.Status) and event.text.startswith("子任务状态")
+    } == {
+        f"子任务状态 {index}" for index in range(8)
+    }
+    messages = [message for message in rt.messages() if isinstance(message, ToolMessage)]
+    assert [message.tool_call_id for message in messages] == [f"c{index}" for index in range(8)]
+    assert all(message.content == "已允许" for message in messages)
+    assert events[-1] is results[0] and rt.tool_ctx.turn_bridge is None
+
+
+def test_cancelling_child_approval_denies_waiting_requests_without_saving_allow(rt, model):
+    barrier = threading.Barrier(8)
+    decisions = []
+
+    @tool
+    def child_step(index: int) -> ToolResult:
+        """取消后所有待审批请求都停止。"""
+        barrier.wait(5)
+        decision, always = rt.tool_ctx.turn_bridge.request_approval(child_approval(index))
+        decisions.append((decision, always))
+        return ToolResult("已拒绝", is_error=not decision["approved"])
+
+    set_meta(child_step, read_only=True)
+    rt.tools.append(child_step)
+    rt.switch_model(rt.model_name)
+    model.script = [tool_calls(*(("child_step", {"index": i}, f"c{i}") for i in range(8))), "不应执行"]
+    asked, holder = [], {}
+
+    def ask(value):
+        asked.append(value)
+        holder["runner"].cancel()
+        return {"approved": True}, True
+
+    end, _, _ = run(rt, ask=ask, setup=lambda runner: holder.setdefault("runner", runner))
+    assert end.interrupted and end.error is None and len(asked) == 1
+    assert decisions == [({"approved": False}, False)] * 8
+    assert "write_file" not in rt.approval.session_allowed
+    assert rt.tool_ctx.turn_bridge is None
+    assert len([message for message in rt.messages() if isinstance(message, ToolMessage)]) == 8

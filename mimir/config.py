@@ -148,6 +148,12 @@ class ProjectConfig:
 
 
 @dataclass
+class SubagentsConfig:
+    max_steps: int = 25
+    models: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class AgentConfig:
     name: str
     system_prompt: str
@@ -157,6 +163,7 @@ class AgentConfig:
     todo_nudge_calls: int = 10       # 清单未更新时，触发一次提醒所需的工具调用数
     context: ContextConfig = field(default_factory=ContextConfig)
     project: ProjectConfig = field(default_factory=ProjectConfig)
+    subagents: SubagentsConfig = field(default_factory=SubagentsConfig)
 
 
 @dataclass
@@ -436,6 +443,21 @@ def _parse_project(raw: Any) -> ProjectConfig:
     )
 
 
+def _parse_subagents(raw: Any) -> SubagentsConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("agent.subagents 必须是键值对")
+    max_steps = raw.get("max_steps", 25)
+    if type(max_steps) is not int or not 1 <= max_steps <= 100:
+        raise ConfigError("agent.subagents.max_steps 必须为 1..100 的正整数")
+    models = raw.get("models", {})
+    if not isinstance(models, dict) or any(
+        not isinstance(name, str) or not name.strip() or not isinstance(model, str) or not model.strip()
+        for name, model in models.items()
+    ):
+        raise ConfigError("agent.subagents.models 必须是角色名到模型 profile 名的非空字符串映射")
+    return SubagentsConfig(max_steps=max_steps, models={name.strip(): model.strip() for name, model in models.items()})
+
+
 def read_yaml(path: Path) -> dict[str, Any]:
     """读取 YAML 配置文件；空文件返回 {}。"""
     try:
@@ -523,6 +545,7 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
         todo_nudge_calls=todo_nudge_calls,
         context=_parse_context(a.get("context") or {}),
         project=_parse_project(a.get("project") or {}),
+        subagents=_parse_subagents(a.get("subagents", {})),
     )
 
     # ---- tools ----

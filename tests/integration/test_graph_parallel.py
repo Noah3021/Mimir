@@ -43,6 +43,40 @@ def test_grouping_preserves_serial_barriers():
     assert _group_tool_calls([], tools) == []
 
 
+def test_grouping_supports_dynamic_read_only_when():
+    @tool
+    def dynamic(mode: str) -> str:
+        """按参数动态区分只读和可写。"""
+        return mode
+
+    def predicate(args: dict) -> bool:
+        if args.get("mode") == "boom":
+            raise RuntimeError("判定出错时按非只读串行")
+        return args.get("mode") == "ro"
+
+    set_meta(dynamic, read_only=False, read_only_when=predicate)
+
+    @tool
+    def reader() -> str:
+        """静态只读工具。"""
+        return "ok"
+
+    set_meta(reader, read_only=True)
+    tools = {"dynamic": dynamic, "reader": reader}
+    calls = [
+        {"name": "reader", "args": {}, "id": "0"},
+        {"name": "dynamic", "args": {"mode": "ro"}, "id": "1"},
+        {"name": "dynamic", "args": {"mode": "rw"}, "id": "2"},
+        {"name": "dynamic", "args": {"mode": "ro"}, "id": "3"},
+        {"name": "dynamic", "args": {"mode": "boom"}, "id": "4"},
+        {"name": "reader", "args": {}, "id": "5"},
+    ]
+    groups = _group_tool_calls(calls, tools)
+    assert [[call["id"] for call in group] for group in groups] == [
+        ["0", "1"], ["2"], ["3"], ["4"], ["5"],
+    ]
+
+
 def test_parallel_reads_wait_for_write_barrier(make_graph):
     barriers = [threading.Barrier(2), threading.Barrier(2)]
     lock = threading.Lock()
