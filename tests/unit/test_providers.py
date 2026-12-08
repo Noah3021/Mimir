@@ -4,7 +4,15 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from mimir.providers import PROTOCOLS, env_key, list_models
+from mimir.config import _ENV_PATTERN
+from mimir.providers import (
+    PROTOCOLS,
+    env_key,
+    get_protocol,
+    list_models,
+    protocol_label,
+    provider_env_key,
+)
 
 
 def _resp(url: str, status_code: int, json_body):
@@ -87,3 +95,35 @@ def test_protocols_defined():
 
 def test_env_key():
     assert env_key("claude") == "MIMIR_CLAUDE_API_KEY"
+
+
+def test_get_protocol_and_label():
+    assert get_protocol("openai_compat").label == "OpenAI 兼容"
+    assert get_protocol("responses").extra["use_responses_api"] is True
+    assert get_protocol("anthropic").provider == "anthropic"
+    assert protocol_label("responses") == "OpenAI Responses"
+    assert protocol_label("unknown") == "unknown"
+    with pytest.raises(ValueError, match="不支持的接口协议"):
+        get_protocol("bad")
+
+
+def test_provider_env_key_ascii_chinese_and_dedup():
+    k_en = provider_env_key("OpenAI")
+    assert k_en == "MIMIR_PROVIDER_OPENAI_API_KEY"
+    assert _ENV_PATTERN.fullmatch("${" + k_en + "}")
+
+    k_zh = provider_env_key("阿里云百炼")
+    assert k_zh.startswith("MIMIR_PROVIDER_") and k_zh.endswith("_API_KEY")
+    assert _ENV_PATTERN.fullmatch("${" + k_zh + "}")  # 纯中文提供商名也能生成合法 ASCII 环境变量
+    assert k_zh == provider_env_key("阿里云百炼")       # 确定性
+    assert k_zh != provider_env_key("硅基流动")
+
+    # 混合中英文不因英文部分相同而撞车
+    assert provider_env_key("中转站A") != provider_env_key("代理站A")
+    assert _ENV_PATTERN.fullmatch("${" + provider_env_key("中转站A") + "}")
+
+    # 已有同名变量时自动追加序号
+    assert provider_env_key("OpenAI", existing={k_en}) == "MIMIR_PROVIDER_OPENAI_2_API_KEY"
+    assert provider_env_key("OpenAI", existing={k_en, "MIMIR_PROVIDER_OPENAI_2_API_KEY"}) == (
+        "MIMIR_PROVIDER_OPENAI_3_API_KEY"
+    )

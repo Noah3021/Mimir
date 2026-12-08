@@ -347,3 +347,123 @@ def test_default_prompt_marks_external_data_and_preserves_custom_prompt(cfg_dir,
     assert sentence in prompt.split("## 指令来源\n", 1)[1].split("## 运行环境", 1)[0]
     custom = BASE.replace("agent:\n", "agent:\n  system_prompt: 自定义提示词\n")
     assert load(cfg_dir, custom, workspace).agent.system_prompt == "自定义提示词"
+
+
+# ---------------- providers 配置段与向下兼容 ----------------
+def test_providers_section_inheritance_and_override(cfg_dir, workspace, monkeypatch):
+    monkeypatch.setenv("P_RELAY_KEY", "sk-relay")
+    monkeypatch.setenv("P_CLAUDE_KEY", "sk-ant")
+    text = """
+providers:
+  阿里云百炼:
+    protocol: openai_compat
+    base_url: https://dashscope.example.com/v1
+    api_key: ${P_RELAY_KEY}
+  OpenAI官方:
+    protocol: responses
+    base_url: https://api.openai.com/v1
+    api_key: ${P_RELAY_KEY}
+  Claude中转:
+    protocol: anthropic
+    base_url: https://claude.example.com
+    api_key: ${P_CLAUDE_KEY}
+agent:
+  default_model: ds
+models:
+  ds:
+    provider_name: 阿里云百炼
+    model: deepseek-chat
+    reasoning: high
+    reasoning_content: true
+  gpt5:
+    provider_name: OpenAI官方
+    model: gpt-5
+    reasoning: medium
+  claude:
+    provider_name: Claude中转
+    model: claude-sonnet-4-5
+    max_tokens: 4096
+  legacy:
+    provider: deepseek
+    model: deepseek-reasoner
+    base_url: https://legacy.example.com
+    api_key: sk-legacy
+"""
+    s = load(cfg_dir, text, workspace)
+    assert list(s.providers) == ["阿里云百炼", "OpenAI官方", "Claude中转"]
+    assert s.providers["阿里云百炼"].available is True
+
+    ds = s.models["ds"]
+    assert ds.provider_name == "阿里云百炼"
+    assert ds.provider == "openai"
+    assert ds.base_url == "https://dashscope.example.com/v1"
+    assert ds.api_key == "sk-relay"
+    assert ds.reasoning == "high" and ds.reasoning_content is True
+
+    gpt5 = s.models["gpt5"]
+    assert gpt5.provider == "openai"
+    assert gpt5.extra.get("use_responses_api") is True
+    assert gpt5.extra.get("reasoning_summary") == "auto"
+
+    claude = s.models["claude"]
+    assert claude.provider == "anthropic"
+    assert claude.max_tokens == 4096  # 单模型覆盖协议默认的 8192
+
+    legacy = s.models["legacy"]
+    assert legacy.provider_name is None
+    assert legacy.provider == "deepseek"
+    assert legacy.api_key == "sk-legacy"
+
+
+def test_model_referencing_unknown_provider_rejected(cfg_dir, workspace):
+    text = """
+providers:
+  已知服务:
+    protocol: openai_compat
+    base_url: https://a.example.com/v1
+    api_key: sk-a
+models:
+  m1:
+    provider_name: 不存在服务
+    model: gpt-5
+"""
+    with pytest.raises(ConfigError, match="不在 providers 中"):
+        load(cfg_dir, text, workspace)
+
+
+def test_provider_invalid_protocol_rejected(cfg_dir, workspace):
+    text = """
+providers:
+  bad:
+    protocol: grpc
+    base_url: https://a.example.com/v1
+    api_key: sk-a
+models:
+  m1:
+    provider_name: bad
+    model: gpt-5
+"""
+    with pytest.raises(ConfigError, match="protocol 无效"):
+        load(cfg_dir, text, workspace)
+
+
+def test_load_providers_and_models_reloads_latest(cfg_dir, workspace):
+    from mimir.config import load_providers_and_models
+
+    p = cfg_dir / "config.yaml"
+    p.write_text(
+        "providers:\n"
+        "  P1:\n"
+        "    protocol: openai_compat\n"
+        "    base_url: https://p1.example.com/v1\n"
+        "    api_key: sk-1\n"
+        "models:\n"
+        "  m1:\n"
+        "    provider_name: P1\n"
+        "    model: m1\n",
+        encoding="utf-8",
+    )
+    providers, models = load_providers_and_models(p)
+    assert list(providers) == ["P1"]
+    assert models["m1"].provider_name == "P1"
+    assert models["m1"].api_key == "sk-1"

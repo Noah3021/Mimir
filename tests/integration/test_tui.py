@@ -909,3 +909,71 @@ def test_cli_loop_keeps_question_interaction_enabled(cli, model, monkeypatch):
         cli.loop()
     assert not errors
     assert "回答已收到" in output.text() and cli.allow_questions is True
+
+
+def test_tui_in_chat_provider_add_and_grouped_model_selector(cli, monkeypatch):
+    """在 FixedInputUI 对话中通过真实按键完成 /provider add 热重载，再用 /model 方向键切换模型和推理强度。"""
+    from mimir import onboarding_ui, select as select_mod
+    from mimir.providers import provider_env_key
+
+    monkeypatch.setattr(onboarding_ui, "list_models", lambda *a, **kw: ["deepseek-chat", "gpt-5"])
+    monkeypatch.delenv(provider_env_key("中转站A"), raising=False)
+
+    created_wizards: list[onboarding_ui.OnboardingUI] = []
+    orig_cls = onboarding_ui.OnboardingUI
+
+    def spy_wizard(*args, **kwargs):
+        inst = orig_cls(*args, **kwargs)
+        created_wizards.append(inst)
+        return inst
+
+    monkeypatch.setattr(onboarding_ui, "OnboardingUI", spy_wizard)
+
+    selector_entered = threading.Event()
+    orig_select = select_mod.select_grouped_model
+
+    def spy_select(*args, **kwargs):
+        selector_entered.set()
+        return orig_select(*args, **kwargs)
+
+    monkeypatch.setattr(select_mod, "select_grouped_model", spy_select)
+
+    def add_and_switch(ui, pipe):
+        # 1. 对话内输入 /provider add，等首帧渲染完成再输入，避免 pre_run 与 input.attach 竞态
+        pipe.send_text("/provider add\r")
+        assert wait_for(
+            lambda: bool(created_wizards) and created_wizards[0].app.renderer.last_rendered_screen is not None,
+        )
+        wiz = created_wizards[0]
+        pipe.send_text("中转站A\r")
+        assert wait_for(lambda: wiz.step == "url")
+        pipe.send_text("https://relay.example.com/v1\r")
+        assert wait_for(lambda: wiz.step == "key")
+        pipe.send_text("sk-tui-secret\r")
+        assert wait_for(lambda: wiz.step == "protocol")
+        pipe.send_text("\r")
+        assert wait_for(lambda: wiz.step == "models")
+        pipe.send_text(" \t")
+        assert wait_for(lambda: wiz.step == "switch")
+        pipe.send_text("\r")  # 保持当前模型 m1
+        assert wait_for(lambda: wiz.step == "confirm")
+        pipe.send_text("\r")
+        assert ui.wait_idle(1)
+        assert cli.rt.model_name == "m1"
+        assert "deepseek-chat" in cli.settings.models
+
+        # 2. 输入 /model：分组为 [中转站A: deepseek-chat, 未分组: m1]，初始光标在 m1，
+        # 上移到 deepseek-chat，右移两次 off->low->medium，回车确认
+        pipe.send_text("/model\r")
+        assert selector_entered.wait(5)
+        time.sleep(0.1)
+        pipe.send_text("\x1b[A\x1b[C\x1b[C\r")
+        assert ui.wait_idle(2)
+        assert cli.rt.model_name == "deepseek-chat"
+        assert cli.rt.reasoning_level == "medium"
+        assert "deepseek-chat · 推理 medium" in plain(ui._footer_fragments())
+
+    text = drive(cli, add_and_switch)
+    assert "已添加提供商 中转站A" in text
+    assert "已切换到 deepseek-chat" in text
+    assert "sk-tui-secret" not in text

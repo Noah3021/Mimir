@@ -11,26 +11,32 @@ Application，测试里直接返回约定好的结果，不用真的起界面。
 """
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from prompt_toolkit.application import Application
+from prompt_toolkit.data_structures import Point
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.styles import Style
+from prompt_toolkit.utils import get_cwidth
 
 from .config import REASONING_LEVELS
 
 STYLE = Style.from_dict({
     "select-title": "bold",
+    "select-group": "bold #00afff",
     "select-choice": "#bcbcbc",
     "select-choice-selected": "bold #00afff",
     "select-dim": "#7a7a7a",
+    "select-ok": "ansigreen",
+    "select-error": "ansired",
 })
 
 ChoiceFn = Callable[[str, list[str]], int]
@@ -328,3 +334,243 @@ def model_picker(title: str, model_ids: Sequence[str], *, test_fn: TestFn,
     if state["cancelled"]:
         raise Cancelled
     return [r for r in rows if r.checked]
+
+
+# ==================== 对话内按提供商分组的模型选择器（/model） ====================
+
+@dataclass
+class ModelChoiceItem:
+    """分组模型选择器中的单个模型选项。"""
+
+    name: str
+    model_id: str
+    reasoning: str = "off"
+    available: bool = True
+    missing_fields: tuple[str, ...] = ()
+    current: bool = False
+    provider_type: str = "openai"
+
+
+@dataclass
+class ModelChoiceGroup:
+    """分组模型选择器中的一个提供商分组（或未分组）。"""
+
+    title: str
+    subtitle: str = ""
+    items: list[ModelChoiceItem] = field(default_factory=list)
+
+
+GroupedModelSelectorFn = Callable[[Sequence[ModelChoiceGroup]], tuple[str, str] | None]
+
+
+def _pad_cwidth(text: str, width: int) -> str:
+    pad = width - get_cwidth(text)
+    return text + (" " * max(0, pad))
+
+
+def _norm_model_token(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def format_model_label(
+    name: str,
+    model_id: str,
+    *,
+    duplicate_model_id: bool = False,
+) -> tuple[str, str]:
+    """返回 (主显示名, 可选别名后缀)。
+
+    优先显示真实 model_id；仅当配置名不是从 model_id 自动清洗出来的（如旧配置别名 custom），
+    或同一分组内存在多个相同 model_id 时，才附加 `（<配置名>）`。
+    """
+    primary = model_id if model_id and model_id != "-" else name
+    if not name or not primary:
+        return primary or name, ""
+    if duplicate_model_id:
+        return primary, f"（{name}）"
+    n_name = _norm_model_token(name)
+    n_model = _norm_model_token(primary)
+    # _sanitize_name 重名时会在末尾加 -2/-3，也视为同一来源不重复显示（同组重复已由 duplicate_model_id 兜底）
+    if n_name == n_model or (n_model and re.fullmatch(re.escape(n_model) + r"\d+", n_name)):
+        return primary, ""
+    return primary, f"（{name}）"
+
+
+def select_grouped_model(
+    groups: Sequence[ModelChoiceGroup],
+    *,
+    selector_fn: GroupedModelSelectorFn | None = None,
+    app_input: Any = None,
+    app_output: Any = None,
+) -> tuple[str, str]:
+    """按提供商分组的交互式模型选择器：↑↓ 选择模型，←→ 调整推理强度，Enter 确认，Esc 取消。
+
+    返回 (模型配置名称, 推理强度)。按 Esc / Ctrl+C 取消时抛出 Cancelled。
+    """
+    non_empty_groups = [g for g in groups if g.items]
+    flat_items = [item for g in non_empty_groups for item in g.items]
+    if not flat_items:
+        raise ValueError("模型列表不能为空")
+    if selector_fn is not None:
+        picked = selector_fn(non_empty_groups)
+        if picked is None:
+            raise Cancelled
+        return picked
+
+    start_idx = next((i for i, item in enumerate(flat_items) if item.current), 0)
+    current_item = flat_items[start_idx]
+    initial_reasoning = current_item.reasoning
+    state: dict[str, Any] = {"idx": start_idx, "cancelled": False, "error": ""}
+
+    # 预先计算每项的主显示名与可选别名后缀（避免清洗键名与真实 model_id 重复并排显示）
+    item_labels: list[tuple[str, str]] = []
+    for group in non_empty_groups:
+        id_counts: dict[str, int] = {}
+        for item in group.items:
+            key = item.model_id or item.name
+            id_counts[key] = id_counts.get(key, 0) + 1
+        for item in group.items:
+            key = item.model_id or item.name
+            item_labels.append(format_model_label(
+                item.name, item.model_id, duplicate_model_id=id_counts[key] > 1,
+            ))
+
+    label_col = min(max(get_cwidth(p + s) for p, s in item_labels), 44)
+    cur_primary, cur_alias = item_labels[start_idx]
+
+    item_line_y: dict[int, int] = {}
+
+    def header_fragments() -> StyleAndTextTuples:
+        out: StyleAndTextTuples = [
+            ("class:select-group", "● "),
+            ("class:select-title", "选择模型"),
+            ("class:select-dim", f"（当前：{cur_primary}{cur_alias} · 推理 {initial_reasoning}）"),
+        ]
+        return out
+
+    def list_fragments() -> StyleAndTextTuples:
+        out: StyleAndTextTuples = []
+        y = 0
+        flat_pos = 0
+        for gi, group in enumerate(non_empty_groups):
+            if gi:
+                out.append(("", "\n"))
+                y += 1
+            out.append(("class:select-group", f"  {group.title}"))
+            if group.subtitle:
+                out.append(("class:select-dim", f"  {group.subtitle}"))
+            out.append(("", "\n"))
+            y += 1
+            for item in group.items:
+                item_line_y[flat_pos] = y
+                sel = flat_pos == state["idx"]
+                prefix = "  ❯ " if sel else "    "
+                cur = "* " if item.current else "  "
+                style = "class:select-choice-selected" if sel else "class:select-choice"
+                primary, alias = item_labels[flat_pos]
+                full_width = get_cwidth(primary + alias)
+                pad = " " * max(0, label_col - full_width)
+                out.append((style, f"{prefix}{cur}{primary}"))
+                if alias:
+                    out.append(("class:select-choice-selected" if sel else "class:select-dim", alias))
+                if pad:
+                    out.append(("", pad))
+                reasoning_txt = _pad_cwidth(f"推理 ◂ {item.reasoning} ▸", 14)
+                out.append((style, f"  {reasoning_txt}"))
+                if item.available:
+                    out.append(("class:select-ok" if sel else "class:select-dim", "  可用"))
+                else:
+                    missing = ", ".join(item.missing_fields) or "配置不完整"
+                    out.append(("class:select-error", f"  缺少 {missing}"))
+                out.append(("", "\n"))
+                y += 1
+                flat_pos += 1
+        if out and out[-1] == ("", "\n"):
+            out.pop()
+        return out
+
+    def footer_fragments() -> StyleAndTextTuples:
+        active = flat_items[state["idx"]]
+        hint = "↑↓ 选择模型 · ←→ 调整推理强度 · Enter 确认切换 · Esc 取消"
+        if active.provider_type == "deepseek":
+            hint += " · DeepSeek 仅区分开/关"
+        out: StyleAndTextTuples = [("class:select-dim", hint)]
+        if state["error"]:
+            out.append(("", "\n"))
+            out.append(("class:select-error", f"✗ {state['error']}"))
+        return out
+
+    kb = KeyBindings()
+
+    @kb.add("up", eager=True)
+    def _(event):
+        state["idx"] = (state["idx"] - 1) % len(flat_items)
+        state["error"] = ""
+
+    @kb.add("down", eager=True)
+    def _(event):
+        state["idx"] = (state["idx"] + 1) % len(flat_items)
+        state["error"] = ""
+
+    @kb.add("left", eager=True)
+    def _(event):
+        item = flat_items[state["idx"]]
+        i = REASONING_LEVELS.index(item.reasoning)
+        item.reasoning = REASONING_LEVELS[(i - 1) % len(REASONING_LEVELS)]
+        state["error"] = ""
+
+    @kb.add("right", eager=True)
+    def _(event):
+        item = flat_items[state["idx"]]
+        i = REASONING_LEVELS.index(item.reasoning)
+        item.reasoning = REASONING_LEVELS[(i + 1) % len(REASONING_LEVELS)]
+        state["error"] = ""
+
+    @kb.add("enter", eager=True)
+    def _(event):
+        item = flat_items[state["idx"]]
+        if not item.available:
+            missing = "、".join(item.missing_fields) or "必要配置"
+            state["error"] = f"模型 {item.name} 缺少 {missing}，无法切换"
+            return
+        event.app.exit(result=True)
+
+    @kb.add("c-c", eager=True)
+    @kb.add("c-d", eager=True)
+    @kb.add("escape", eager=True)
+    def _(event):
+        state["cancelled"] = True
+        event.app.exit(result=False)
+
+    # 预先计算一次行号，确保首帧 get_cursor_position 有效
+    list_fragments()
+
+    list_window = Window(
+        FormattedTextControl(
+            list_fragments,
+            get_cursor_position=lambda: Point(x=0, y=item_line_y.get(state["idx"], 0)),
+        ),
+        wrap_lines=False,
+    )
+    app: Application = Application(
+        layout=Layout(HSplit([
+            Window(FormattedTextControl(header_fragments), height=1, dont_extend_height=True),
+            Window(height=1, dont_extend_height=True),
+            list_window,
+            Window(height=1, dont_extend_height=True),
+            Window(FormattedTextControl(footer_fragments), height=lambda: 2 if state["error"] else 1,
+                   dont_extend_height=True),
+        ])),
+        key_bindings=kb,
+        style=STYLE,
+        full_screen=False,
+        mouse_support=False,
+        erase_when_done=True,
+        input=app_input,
+        output=app_output,
+    )
+    app.run()
+    if state["cancelled"]:
+        raise Cancelled
+    chosen = flat_items[state["idx"]]
+    return chosen.name, chosen.reasoning

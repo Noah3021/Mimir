@@ -43,12 +43,12 @@ from .config import (
     user_config_path,
     user_env_path,
 )
-from .providers import PROTOCOLS, Protocol, env_key, list_models
+from .providers import PROTOCOLS, Protocol, env_key, list_models, provider_env_key
 from .select import ChoiceFn, DEFAULT_REASONING_CONTENT_KEYWORDS, ModelRow, PickerFn, arrow_select, model_picker
 from .tools.web import search_error_message, search_web
 
 CONFIG_HEADER = """\
-# Mimir 用户配置（由 mimir init 生成，可以手动修改）
+# Mimir 用户配置（由 mimir init 或 /provider add 生成，可以手动修改）
 # 这里只写和默认配置不同的部分，其余设置见安装包中的 mimir/default_config.yaml，想改哪一项就在这里写哪一项。
 # API Key 保存在同目录的 .env 中，这里用 ${环境变量名} 引用。
 """
@@ -96,8 +96,8 @@ def save_user_config(path: Path, data: dict[str, Any]) -> None:
 
 
 def _ordered(raw: dict[str, Any]) -> dict[str, Any]:
-    """agent、models 放在最前面，便于阅读。"""
-    head = {k: raw[k] for k in ("agent", "models") if raw.get(k)}
+    """providers、agent、models 放在最前面，便于阅读。"""
+    head = {k: raw[k] for k in ("providers", "agent", "models") if raw.get(k)}
     return {**head, **{k: v for k, v in raw.items() if k not in head}}
 
 
@@ -177,10 +177,51 @@ class Prompter:
 
 
 @dataclass
+class ProviderSpec:
+    name: str                 # 提供商名称（providers 下的键）
+    protocol: Protocol        # 接口协议
+    base_url: str
+    api_key: str              # 真实的 Key，写入 .env
+    env_var: str              # 环境变量名，例如 MIMIR_PROVIDER_OPENAI_API_KEY
+
+    @property
+    def entry(self) -> dict[str, Any]:
+        return {
+            "protocol": self.protocol.key,
+            "base_url": self.base_url,
+            "api_key": "${" + self.env_var + "}",
+        }
+
+
+@dataclass
 class ModelSpec:
     name: str                 # 配置名称（models 下的键）
-    entry: dict[str, Any]     # 写入配置的内容，api_key 为 ${环境变量} 引用
-    api_key: str              # 真实的 Key，写入 .env
+    entry: dict[str, Any]     # 写入配置的内容
+    api_key: str = ""         # 真实 Key（旧平铺结构写入 .env；新结构由 ProviderSpec 统一保存）
+
+
+_ENV_REF_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-?[^}]*)?\}")
+
+
+def _collect_env_keys(raw: dict[str, Any], env_path: Path | None = None) -> set[str]:
+    """收集已有 .env 和配置中引用的环境变量名，生成新提供商变量时避开重名。"""
+    keys: set[str] = set()
+    if env_path is not None and env_path.is_file():
+        keys.update(k for k in dotenv_values(env_path) if k)
+
+    def scan(value: Any) -> None:
+        if isinstance(value, dict):
+            for v in value.values():
+                scan(v)
+        elif isinstance(value, list):
+            for v in value:
+                scan(v)
+        elif isinstance(value, str):
+            keys.update(_ENV_REF_PATTERN.findall(value))
+
+    scan(raw.get("providers"))
+    scan(raw.get("models"))
+    return keys
 
 
 def _sanitize_name(model_id: str, taken: dict[str, Any]) -> str:
@@ -197,12 +238,18 @@ def _sanitize_name(model_id: str, taken: dict[str, Any]) -> str:
     return name
 
 
-def _ask_connection(p: Prompter) -> tuple[str, str, Protocol]:
-    """Step 1 + Step 2：问 Base URL + API Key，再用方向键选接口协议（PR: mimir init 配置引导重新设计）。
-
-    不再先选供应商品牌；协议三选一来自 providers.PROTOCOLS（OpenAI 兼容 / OpenAI Responses /
-    Anthropic 兼容），决定底层 provider 和写入配置的额外字段。
-    """
+def _ask_connection(p: Prompter, existing_providers: dict[str, Any] | None = None) -> tuple[str, str, str, Protocol]:
+    """Step 1-4：问提供商名称、Base URL、API Key，再用方向键选接口协议。"""
+    taken = existing_providers or {}
+    provider_name = ""
+    while True:
+        provider_name = p.ask("提供商名称（例如 阿里云百炼、OpenAI官方、中转站A）")
+        if not provider_name:
+            continue
+        if provider_name in taken:
+            p.console.print(f"[red]提供商「{escape(provider_name)}」已存在，请换一个名称。[/]")
+            continue
+        break
     base_url = ""
     while not base_url:
         base_url = p.ask("Base URL（例如 https://api.your-relay.com/v1）")
@@ -210,7 +257,7 @@ def _ask_connection(p: Prompter) -> tuple[str, str, Protocol]:
     while not api_key:
         api_key = p.secret("API Key（输入时不显示）")
     idx = p.select("接口协议：", [proto.label for proto in PROTOCOLS])
-    return base_url, api_key, PROTOCOLS[idx]
+    return provider_name, base_url, api_key, PROTOCOLS[idx]
 
 
 def _fetch_model_ids(p: Prompter, base_url: str, api_key: str, proto: Protocol) -> list[str]:
@@ -225,14 +272,22 @@ def _fetch_model_ids(p: Prompter, base_url: str, api_key: str, proto: Protocol) 
         return [m.strip() for m in manual.split(",") if m.strip()]
 
 
-def _configure_models(p: Prompter, models: dict[str, Any], *, tester: Tester) -> list[ModelSpec]:
-    """Step 1-3：Base URL/Key/协议 -> 获取模型列表 -> 勾选 + 推理强度 + reasoning_content + 原地测试。
+def _configure_models(
+    p: Prompter,
+    raw: dict[str, Any],
+    models: dict[str, Any],
+    *,
+    tester: Tester,
+    env_path: Path | None = None,
+) -> tuple[ProviderSpec, list[ModelSpec]]:
+    """提供商名称/Base URL/Key/协议 -> 获取模型列表 -> 勾选 + 推理强度 + reasoning_content + 原地测试。
 
     reasoning_content 开关只在协议是 OpenAI 兼容时才出现（Responses / Anthropic 的思考内容用
     各自协议自带的字段，不涉及 reasoning_content），且仅对模型名命中关键词的模型展开。
     测试连接是否执行、测试哪个模型完全由用户在列表里自己决定，这一步不会强制全部测或强制不测。
     """
-    base_url, api_key, proto = _ask_connection(p)
+    existing_providers = dict(raw.get("providers") or {})
+    provider_name, base_url, api_key, proto = _ask_connection(p, existing_providers)
     model_ids = _fetch_model_ids(p, base_url, api_key, proto)
     keywords = DEFAULT_REASONING_CONTENT_KEYWORDS if proto.key == "openai_compat" else ()
 
@@ -245,9 +300,11 @@ def _configure_models(p: Prompter, models: dict[str, Any], *, tester: Tester) ->
             break
         p.console.print("[yellow]没有勾选任何模型，请至少选择一个。[/]")
 
-    specs = model_specs(models, base_url, api_key, proto, rows)
+    provider_spec, specs = provider_and_model_specs(
+        raw, provider_name, base_url, api_key, proto, rows, env_path=env_path,
+    )
     models.update({s.name: s.entry for s in specs})
-    return specs
+    return provider_spec, specs
 
 
 def test_connection(base_url: str, api_key: str, proto: Protocol, model_id: str,
@@ -279,6 +336,59 @@ def model_specs(models: dict[str, Any], base_url: str, api_key: str,
     return specs
 
 
+def provider_and_model_specs(
+    raw: dict[str, Any],
+    provider_name: str,
+    base_url: str,
+    api_key: str,
+    proto: Protocol,
+    rows: Sequence[ModelRow],
+    *,
+    env_path: Path | None = None,
+) -> tuple[ProviderSpec, list[ModelSpec]]:
+    """构造提供商配置和下属模型配置，不修改已有提供商或模型。"""
+    existing_env = _collect_env_keys(raw, env_path=env_path)
+    env_var = provider_env_key(provider_name, existing=existing_env)
+    provider_spec = ProviderSpec(
+        name=provider_name, protocol=proto, base_url=base_url, api_key=api_key, env_var=env_var,
+    )
+    taken = dict(raw.get("models") or {})
+    specs: list[ModelSpec] = []
+    for row in rows:
+        name = _sanitize_name(row.model_id, taken)
+        entry: dict[str, Any] = {
+            "provider_name": provider_name,
+            "model": row.model_id,
+            "reasoning": row.reasoning,
+        }
+        if row.reasoning_content:
+            entry["reasoning_content"] = True
+        taken[name] = entry
+        specs.append(ModelSpec(name=name, entry=entry))
+    return provider_spec, specs
+
+
+def save_provider_models(
+    raw: dict[str, Any],
+    provider_spec: ProviderSpec,
+    specs: Sequence[ModelSpec],
+    *,
+    default_name: str | None = None,
+    config_path: Path | None = None,
+    env_path: Path | None = None,
+) -> None:
+    """保存新增提供商、下属模型与密钥，保留其他配置。default_name 为 None 时不修改默认启动模型。"""
+    cfg = config_path or user_config_path()
+    env = env_path or (cfg.parent / ".env" if config_path is not None else user_env_path())
+    providers = {**(raw.get("providers") or {}), provider_spec.name: provider_spec.entry}
+    models = {**(raw.get("models") or {}), **{s.name: s.entry for s in specs}}
+    updated: dict[str, Any] = {**raw, "providers": providers, "models": models}
+    if default_name is not None:
+        updated["agent"] = {**(raw.get("agent") or {}), "default_model": default_name}
+    write_env(env, {provider_spec.env_var: provider_spec.api_key})
+    save_user_config(cfg, _ordered(updated))
+
+
 def save_models(raw: dict[str, Any], specs: Sequence[ModelSpec], default_name: str) -> None:
     """确认后保存新增模型、默认模型和密钥，保留其他配置。"""
     models = {**(raw.get("models") or {}), **{s.name: s.entry for s in specs}}
@@ -306,20 +416,24 @@ def run_init(console: Console, *, prompter: Prompter | None = None, tester: Test
         if models:
             console.print(f"已有模型：{escape(', '.join(models))}。这次新加的不会影响它们。")
 
-        specs = _configure_models(p, models, tester=tester)
+        provider_spec, specs = _configure_models(p, raw, models, tester=tester, env_path=env_path)
 
         # Step 4：设默认模型——始终从这次勾选的模型里单选，不管是不是第一次配置
         idx = p.select("设为默认模型（从已勾选的模型中选）：", [s.name for s in specs])
         default_name = specs[idx].name
 
-        save_models(raw, specs, default_name)
+        save_provider_models(
+            raw, provider_spec, specs, default_name=default_name, config_path=cfg_path, env_path=env_path,
+        )
     except (KeyboardInterrupt, EOFError):
         console.print("\n已取消，没有保存任何内容。")
         return 1
-    console.print(f"[green]已保存[/]：模型 {escape(', '.join(s.name for s in specs))}"
-                  f"（共 {len(specs)} 个），默认模型 {escape(default_name)}")
+    console.print(
+        f"[green]已保存[/]：提供商 {escape(provider_spec.name)} · 模型 {escape(', '.join(s.name for s in specs))}"
+        f"（共 {len(specs)} 个），默认模型 {escape(default_name)}"
+    )
     console.print(f"[dim]配置 {escape(str(cfg_path))}；API Key {escape(str(env_path))}。"
-                  "再运行 mimir init 可以添加更多模型，或接入另一个 Base URL / Key。[/]")
+                  "可在对话内输入 /provider add 或再运行 mimir init 添加更多提供商。[/]")
     return 0
 
 
@@ -616,9 +730,11 @@ def run_doctor(console: Console, config_path: str | None = None, *, offline: boo
         for name, mc in settings.models.items():
             label = f"模型 {name}" + ("（默认）" if name == settings.agent.default_model else "")
             if mc.missing_fields():
-                line("✗", label, f"缺少 {', '.join(mc.missing_fields())}")
+                via = f"（提供商 {mc.provider_name}）" if mc.provider_name else ""
+                line("✗", label, f"缺少 {', '.join(mc.missing_fields())}{via}")
                 continue
-            desc = f"{mc.provider} · {mc.model}" + (f" · {mc.base_url}" if mc.base_url else "")
+            prefix = f"{mc.provider_name} · " if mc.provider_name else ""
+            desc = f"{prefix}{mc.provider} · {mc.model}" + (f" · {mc.base_url}" if mc.base_url else "")
             if offline:
                 line("✓", label, f"{desc}（未测试连接）")
                 usable += 1

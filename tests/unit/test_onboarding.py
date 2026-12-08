@@ -181,80 +181,129 @@ def test_fetch_model_ids_falls_back_to_manual_input_on_failure(mimir_home, resto
 
 # ---------------- mimir init：完整流程 ----------------
 def test_init_first_model(mimir_home, workspace, restore_env, fake_models):
-    restore_env("MIMIR_GPT_5_API_KEY")
+    restore_env("MIMIR_PROVIDER_RELAY_API_KEY")
     console = make_console()
     picks = [ModelRow(model_id="gpt-5", checked=True, reasoning="off")]
     # choices: [0]=协议选 OpenAI 兼容，[0]=默认模型选第 1 个（也是唯一一个）
-    p = scripted(console, "https://api.relay.com/v1", choices=(0, 0), picks=picks)
+    p = scripted(console, "Relay", "https://api.relay.com/v1", choices=(0, 0), picks=picks)
     assert run_init(console, prompter=p, tester=ok_tester) == 0
 
     raw = yaml.safe_load((mimir_home / "config.yaml").read_text(encoding="utf-8"))
     assert raw["agent"] == {"default_model": "gpt-5"}
+    prov = raw["providers"]["Relay"]
+    assert prov["protocol"] == "openai_compat"
+    assert prov["base_url"] == "https://api.relay.com/v1"
+    assert prov["api_key"] == "${MIMIR_PROVIDER_RELAY_API_KEY}"  # 配置里只有引用，没有真实的 Key
     m = raw["models"]["gpt-5"]
-    assert m["api_key"] == "${MIMIR_GPT_5_API_KEY}"          # 配置里只有引用，没有真实的 Key
-    assert m["model"] == "gpt-5" and m["provider"] == "openai"
-    assert m["base_url"] == "https://api.relay.com/v1"
+    assert m["provider_name"] == "Relay" and m["model"] == "gpt-5"
     assert "sk-test" not in (mimir_home / "config.yaml").read_text(encoding="utf-8")
-    assert 'MIMIR_GPT_5_API_KEY="sk-test"' in (mimir_home / ".env").read_text(encoding="utf-8")
+    assert 'MIMIR_PROVIDER_RELAY_API_KEY="sk-test"' in (mimir_home / ".env").read_text(encoding="utf-8")
 
     s = load_settings(workspace=workspace)                   # 生成的配置能直接加载
     assert s.agent.default_model == "gpt-5"
+    assert s.providers["Relay"].api_key == "sk-test"
+    assert s.models["gpt-5"].provider_name == "Relay"
     assert s.models["gpt-5"].api_key == "sk-test"
 
 
+def test_init_chinese_provider_name_loads_cleanly(mimir_home, workspace, restore_env, fake_models):
+    from mimir.providers import provider_env_key
+
+    env_var = provider_env_key("阿里云百炼")
+    restore_env(env_var)
+    console = make_console()
+    picks = [ModelRow(model_id="deepseek-chat", checked=True, reasoning="high", reasoning_content=True)]
+    p = scripted(console, "阿里云百炼", "https://dashscope.example.com/v1", choices=(0, 0), picks=picks)
+    assert run_init(console, prompter=p, tester=ok_tester) == 0
+
+    s = load_settings(workspace=workspace)
+    assert "阿里云百炼" in s.providers
+    assert s.models["deepseek-chat"].provider_name == "阿里云百炼"
+    assert s.models["deepseek-chat"].api_key == "sk-test"
+    assert s.models["deepseek-chat"].reasoning_content is True
+
+
 def test_init_picks_multiple_models_at_once(mimir_home, restore_env, fake_models):
-    restore_env("MIMIR_GPT_5_API_KEY", "MIMIR_CLAUDE_SONNET_5_5_API_KEY")
+    restore_env("MIMIR_PROVIDER_RELAY_API_KEY")
     console = make_console()
     picks = [
         ModelRow(model_id="gpt-5", checked=True, reasoning="off"),
         ModelRow(model_id="claude-sonnet-5-5", checked=True, reasoning="high", reasoning_content=False),
     ]
     # choices: [0]=协议，[1]=默认模型选第 2 个（claude-sonnet-5-5）
-    p = scripted(console, "https://api.relay.com/v1", choices=(0, 1), picks=picks)
+    p = scripted(console, "Relay", "https://api.relay.com/v1", choices=(0, 1), picks=picks)
     assert run_init(console, prompter=p, tester=ok_tester) == 0
 
     raw = yaml.safe_load((mimir_home / "config.yaml").read_text(encoding="utf-8"))
     assert set(raw["models"]) == {"gpt-5", "claude-sonnet-5-5"}
     assert raw["agent"]["default_model"] == "claude-sonnet-5-5"
     assert raw["models"]["claude-sonnet-5-5"]["reasoning"] == "high"
+    assert raw["models"]["claude-sonnet-5-5"]["provider_name"] == "Relay"
     assert "reasoning_content" not in raw["models"]["gpt-5"]  # 默认关闭时不写入这个字段
 
 
 def test_init_second_run_default_always_comes_from_this_runs_picks(mimir_home, restore_env, fake_models):
     """不管是不是第一次配置，设默认模型始终从本次勾选的模型中选，不会沿用之前的默认模型。"""
-    restore_env("MIMIR_DEEPSEEK_CHAT_API_KEY", "MIMIR_GPT_5_API_KEY")
+    restore_env("MIMIR_PROVIDER_RELAY1_API_KEY", "MIMIR_PROVIDER_RELAY2_API_KEY")
     console = make_console()
     first_picks = [ModelRow(model_id="deepseek-chat", checked=True)]
-    run_init(console, prompter=scripted(console, "https://api.relay.com/v1", choices=(0, 0), picks=first_picks),
-              tester=ok_tester)
+    run_init(
+        console,
+        prompter=scripted(console, "Relay1", "https://api.relay.com/v1", choices=(0, 0), picks=first_picks),
+        tester=ok_tester,
+    )
 
     second_picks = [ModelRow(model_id="gpt-5", checked=True)]
-    p2 = scripted(console, "https://api2.relay.com/v1", choices=(0, 0), picks=second_picks)
+    p2 = scripted(console, "Relay2", "https://api2.relay.com/v1", choices=(0, 0), picks=second_picks)
     assert run_init(console, prompter=p2, tester=ok_tester) == 0
 
     raw = yaml.safe_load((mimir_home / "config.yaml").read_text(encoding="utf-8"))
+    assert set(raw["providers"]) == {"Relay1", "Relay2"}
     assert set(raw["models"]) == {"deepseek-chat", "gpt-5"}   # 原有模型不受影响
     assert raw["agent"]["default_model"] == "gpt-5"           # 默认模型改成了这次勾选的
 
 
-def test_init_protocol_responses_adds_use_responses_api(mimir_home, restore_env, fake_models):
-    restore_env("MIMIR_GPT_5_API_KEY")
+def test_init_rejects_duplicate_provider_name(mimir_home, restore_env, fake_models):
+    restore_env("MIMIR_PROVIDER_RELAY1_API_KEY", "MIMIR_PROVIDER_RELAY2_API_KEY")
+    console = make_console()
+    run_init(
+        console,
+        prompter=scripted(console, "Relay1", "https://api.relay.com/v1", choices=(0, 0),
+                          picks=[ModelRow(model_id="deepseek-chat", checked=True)]),
+        tester=ok_tester,
+    )
+    # 第二次先填重名 Relay1（被拒），再改填 Relay2
+    p2 = scripted(console, "Relay1", "Relay2", "https://api2.relay.com/v1", choices=(0, 0),
+                  picks=[ModelRow(model_id="gpt-5", checked=True)])
+    assert run_init(console, prompter=p2, tester=ok_tester) == 0
+    assert "已存在" in console.file.getvalue()
+
+
+def test_init_protocol_responses_adds_use_responses_api(mimir_home, workspace, restore_env, fake_models):
+    restore_env("MIMIR_PROVIDER_OPENAI_API_KEY")
     console = make_console()
     picks = [ModelRow(model_id="gpt-5", checked=True)]
-    p = scripted(console, "https://api.relay.com/v1", choices=(1, 0), picks=picks)  # 协议选 1=OpenAI Responses
+    # 协议选 1=OpenAI Responses
+    p = scripted(console, "OpenAI", "https://api.relay.com/v1", choices=(1, 0), picks=picks)
     run_init(console, prompter=p, tester=ok_tester)
-    m = yaml.safe_load((mimir_home / "config.yaml").read_text(encoding="utf-8"))["models"]["gpt-5"]
-    assert m["use_responses_api"] is True
+    raw = yaml.safe_load((mimir_home / "config.yaml").read_text(encoding="utf-8"))
+    assert raw["providers"]["OpenAI"]["protocol"] == "responses"
+    s = load_settings(workspace=workspace)
+    assert s.models["gpt-5"].extra["use_responses_api"] is True
 
 
-def test_init_protocol_anthropic_sets_provider_and_max_tokens(mimir_home, restore_env, fake_models):
-    restore_env("MIMIR_CLAUDE_API_KEY")
+def test_init_protocol_anthropic_sets_provider_and_max_tokens(mimir_home, workspace, restore_env, fake_models):
+    restore_env("MIMIR_PROVIDER_ANTHROPIC_API_KEY")
     console = make_console()
     picks = [ModelRow(model_id="claude", checked=True)]
-    p = scripted(console, "https://api.relay.com/v1", choices=(2, 0), picks=picks)  # 协议选 2=Anthropic 兼容
+    # 协议选 2=Anthropic 兼容
+    p = scripted(console, "Anthropic", "https://api.relay.com/v1", choices=(2, 0), picks=picks)
     run_init(console, prompter=p, tester=ok_tester)
-    m = yaml.safe_load((mimir_home / "config.yaml").read_text(encoding="utf-8"))["models"]["claude"]
-    assert m["provider"] == "anthropic" and m["max_tokens"] == 8192
+    raw = yaml.safe_load((mimir_home / "config.yaml").read_text(encoding="utf-8"))
+    assert raw["providers"]["Anthropic"]["protocol"] == "anthropic"
+    s = load_settings(workspace=workspace)
+    m = s.models["claude"]
+    assert m.provider == "anthropic" and m.max_tokens == 8192
 
 
 def test_init_retries_when_nothing_checked(mimir_home, restore_env, fake_models):
@@ -266,9 +315,9 @@ def test_init_retries_when_nothing_checked(mimir_home, restore_env, fake_models)
         attempts["n"] += 1
         return [] if attempts["n"] == 1 else picks_second
 
-    restore_env("MIMIR_GPT_5_API_KEY")
+    restore_env("MIMIR_PROVIDER_RELAY_API_KEY")
     console = make_console()
-    p = scripted(console, "https://api.relay.com/v1", choices=(0, 0))
+    p = scripted(console, "Relay", "https://api.relay.com/v1", choices=(0, 0))
     p.picker_fn = picker_fn
     assert run_init(console, prompter=p, tester=ok_tester) == 0
     assert attempts["n"] == 2
@@ -293,7 +342,7 @@ def test_configure_models_test_fn_invokes_tester_with_correct_config(mimir_home,
     """
     import mimir.onboarding as onboarding_module
 
-    restore_env("MIMIR_DEEPSEEK_CHAT_API_KEY")
+    restore_env("MIMIR_PROVIDER_RELAY_API_KEY")
     console = make_console()
     captured = {}
 
@@ -304,7 +353,7 @@ def test_configure_models_test_fn_invokes_tester_with_correct_config(mimir_home,
     monkeypatch.setattr(onboarding_module, "model_picker", fake_model_picker)
 
     spy_calls = []
-    p = scripted(console, "https://api.relay.com/v1", choices=(0, 0))
+    p = scripted(console, "Relay", "https://api.relay.com/v1", choices=(0, 0))
     assert run_init(console, prompter=p, tester=spy_calls.append) == 0
     assert spy_calls == []  # fake_model_picker 没调用 test_fn，run_init 本身不会测试连接
 
@@ -326,7 +375,7 @@ def test_configure_models_test_fn_propagates_failure(mimir_home, restore_env, fa
     """test_fn 对测试失败不做任何吞掉处理——异常原样抛出，交给 model_picker 的 Enter 处理器捕获显示。"""
     import mimir.onboarding as onboarding_module
 
-    restore_env("MIMIR_GPT_5_API_KEY")
+    restore_env("MIMIR_PROVIDER_RELAY_API_KEY")
     console = make_console()
     captured = {}
 
@@ -339,7 +388,7 @@ def test_configure_models_test_fn_propagates_failure(mimir_home, restore_env, fa
     def failing_tester(mc):
         raise RuntimeError("401 Unauthorized")
 
-    p = scripted(console, "https://api.relay.com/v1", choices=(0, 0))
+    p = scripted(console, "Relay", "https://api.relay.com/v1", choices=(0, 0))
     assert run_init(console, prompter=p, tester=failing_tester) == 0
 
     with pytest.raises(RuntimeError, match="401 Unauthorized"):

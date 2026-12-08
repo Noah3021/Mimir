@@ -7,7 +7,7 @@ import logging
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from .approval import ApprovalPolicy
-from .config import ConfigError, ModelConfig, Settings, normalize_reasoning
+from .config import ConfigError, ModelConfig, ProviderConfig, Settings, normalize_reasoning
 from .graph import build_agent_graph
 from .llm import create_llm
 from .memory import SessionStore
@@ -81,43 +81,54 @@ class AgentRuntime:
     def reasoning_level(self) -> str:
         return self.reasoning_for(self.model_name)
 
-    def switch_model(self, name: str) -> None:
+    def reload_models(
+        self,
+        providers: dict[str, ProviderConfig],
+        models: dict[str, ModelConfig],
+    ) -> None:
+        """热更新运行时可用的提供商与模型列表，不影响当前会话上下文与状态。"""
+        self.settings.providers = dict(providers)
+        self.settings.models = dict(models)
+
+    def switch_model(self, name: str, *, reasoning: str | None = None) -> None:
         mc = self.settings.models.get(name)
         if mc is None:
             raise ConfigError(f"未知模型：{name}（可选：{', '.join(self.settings.models)}）")
-        llm = create_llm(mc, streaming=self.settings.cli.stream, reasoning=self.reasoning_for(name))
-        self.graph = build_agent_graph(
-            llm=llm,
-            tools=self.tools,
-            system_prompt=lambda: self._system_prompt(mc),
-            project_context=self.project_info,
-            approval=self.approval,
-            checkpointer=self.store.checkpointer,
-            context=self.settings.agent.context,
-            context_window=mc.context_window,
-            profile=name,
-            max_tool_output_chars=self.settings.tools.max_output_chars,
-            max_stream_retries=self.settings.agent.stream_retries,
-            on_usage=self._extra_calls.append,  # 摘要请求不进入消息历史，单独记录用量
-            cancel_event=self.tool_ctx.cancel_event,
-            todo_nudge_calls=self.settings.agent.todo_nudge_calls,
-        )
-        self.model_name = name
+        has_old = name in self._reasoning_override
+        old_reasoning = self._reasoning_override.get(name)
+        if reasoning is not None:
+            self._reasoning_override[name] = normalize_reasoning(reasoning, "推理强度")
+        try:
+            llm = create_llm(mc, streaming=self.settings.cli.stream, reasoning=self.reasoning_for(name))
+            self.graph = build_agent_graph(
+                llm=llm,
+                tools=self.tools,
+                system_prompt=lambda: self._system_prompt(mc),
+                project_context=self.project_info,
+                approval=self.approval,
+                checkpointer=self.store.checkpointer,
+                context=self.settings.agent.context,
+                context_window=mc.context_window,
+                profile=name,
+                max_tool_output_chars=self.settings.tools.max_output_chars,
+                max_stream_retries=self.settings.agent.stream_retries,
+                on_usage=self._extra_calls.append,  # 摘要请求不进入消息历史，单独记录用量
+                cancel_event=self.tool_ctx.cancel_event,
+                todo_nudge_calls=self.settings.agent.todo_nudge_calls,
+            )
+            self.model_name = name
+        except Exception:
+            if reasoning is not None:
+                if has_old:
+                    assert old_reasoning is not None
+                    self._reasoning_override[name] = old_reasoning
+                else:
+                    self._reasoning_override.pop(name, None)
+            raise
         logger.info("使用模型 %s (%s)，推理强度 %s", name, mc.model, self.reasoning_for(name))
 
     def set_reasoning(self, level: str) -> None:
-        level = normalize_reasoning(level, "推理强度")
-        name = self.model_name
-        old = self._reasoning_override.get(name)
-        self._reasoning_override[name] = level
-        try:
-            self.switch_model(name)
-        except Exception:
-            if old is None:
-                self._reasoning_override.pop(name, None)
-            else:
-                self._reasoning_override[name] = old
-            raise
+        self.switch_model(self.model_name, reasoning=level)
 
     def _system_prompt(self, mc: ModelConfig) -> str:
         """每个会话（及模型）只渲染一次。

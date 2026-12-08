@@ -238,3 +238,98 @@ def test_arrow_select_arrow_key_only_alias():
         pipe.send_text("\x1b[A\r")  # 上：从第 0 项绕到最后一项，不勾选，直接确认
         idxs = arrow_multiselect("选几个", ["a", "b", "c"], app_input=pipe, app_output=_Output())
     assert idxs == []
+
+
+# ---------------- 分组模型选择器（/model） ----------------
+def test_select_grouped_model_selector_fn_injection():
+    from mimir.select import ModelChoiceGroup, ModelChoiceItem, select_grouped_model
+
+    groups = [
+        ModelChoiceGroup(
+            title="阿里云百炼",
+            subtitle="OpenAI 兼容 · https://dashscope.example.com/v1",
+            items=[ModelChoiceItem(name="ds", model_id="deepseek-chat", reasoning="high", current=True)],
+        ),
+    ]
+    assert select_grouped_model(groups, selector_fn=lambda g: ("ds", "medium")) == ("ds", "medium")
+    with pytest.raises(Cancelled):
+        select_grouped_model(groups, selector_fn=lambda g: None)
+
+
+def test_select_grouped_model_empty_raises():
+    from mimir.select import ModelChoiceGroup, select_grouped_model
+
+    with pytest.raises(ValueError, match="不能为空"):
+        select_grouped_model([ModelChoiceGroup(title="空组", items=[])])
+
+
+def test_select_grouped_model_real_keys_skip_group_header_and_adjust_reasoning():
+    from mimir.select import ModelChoiceGroup, ModelChoiceItem, select_grouped_model
+
+    groups = [
+        ModelChoiceGroup(
+            title="阿里云百炼",
+            subtitle="OpenAI 兼容",
+            items=[
+                ModelChoiceItem(name="ds", model_id="deepseek-chat", reasoning="off", current=True),
+                ModelChoiceItem(name="qwen", model_id="qwen3-max", reasoning="low"),
+            ],
+        ),
+        ModelChoiceGroup(
+            title="OpenAI官方",
+            subtitle="OpenAI Responses",
+            items=[
+                ModelChoiceItem(name="gpt5", model_id="gpt-5", reasoning="medium"),
+            ],
+        ),
+    ]
+    with create_pipe_input() as pipe:
+        # 初始光标在 ds（第 0 项）；下移两次跨过 OpenAI官方分组头到达 gpt5；右移一次 medium -> high；回车确认
+        pipe.send_text("\x1b[B\x1b[B\x1b[C\r")
+        picked = select_grouped_model(groups, app_input=pipe, app_output=_Output())
+    assert picked == ("gpt5", "high")
+
+
+def test_select_grouped_model_starts_on_current_and_blocks_unavailable():
+    from mimir.select import ModelChoiceGroup, ModelChoiceItem, select_grouped_model
+
+    groups = [
+        ModelChoiceGroup(
+            title="提供商A",
+            items=[
+                ModelChoiceItem(name="broken", model_id="bad", available=False, missing_fields=("api_key",)),
+                ModelChoiceItem(name="ok", model_id="good", reasoning="high", current=True),
+            ],
+        ),
+    ]
+    with create_pipe_input() as pipe:
+        # 初始在 ok；上移到 broken 按 Enter（被拦截不退出）；下移回 ok，左移一次 high -> medium，回车确认
+        pipe.send_text("\x1b[A\r\x1b[B\x1b[D\r")
+        picked = select_grouped_model(groups, app_input=pipe, app_output=_Output())
+    assert picked == ("ok", "medium")
+
+
+def test_select_grouped_model_escape_cancels():
+    from mimir.select import ModelChoiceGroup, ModelChoiceItem, select_grouped_model
+
+    groups = [
+        ModelChoiceGroup(
+            title="未分组",
+            items=[ModelChoiceItem(name="m1", model_id="m1", reasoning="off", current=True)],
+        ),
+    ]
+    with create_pipe_input() as pipe:
+        pipe.send_text("\x1b")
+        with pytest.raises(Cancelled):
+            select_grouped_model(groups, app_input=pipe, app_output=_Output())
+
+
+def test_format_model_label_deduplicates_sanitized_names():
+    from mimir.select import format_model_label
+
+    assert format_model_label("gpt-6-1-sol", "gpt-6.1-sol") == ("gpt-6.1-sol", "")
+    assert format_model_label("gpt-6-1-sol-2", "gpt-6.1-sol") == ("gpt-6.1-sol", "")
+    assert format_model_label("custom", "gpt-6.1-sol") == ("gpt-6.1-sol", "（custom）")
+    assert format_model_label("gpt-6-1-sol-2", "gpt-6.1-sol", duplicate_model_id=True) == (
+        "gpt-6.1-sol", "（gpt-6-1-sol-2）",
+    )

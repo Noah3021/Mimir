@@ -65,7 +65,11 @@ def send(ui, pipe, keys, step):
     wait_for(lambda: ui.step == step)
 
 
-def connect(ui, pipe, protocol=0):
+PROVIDER = "阿里云百炼"
+
+
+def connect(ui, pipe, protocol=0, name=PROVIDER):
+    send(ui, pipe, name + "\r", "url")
     send(ui, pipe, URL + "\r", "key")
     send(ui, pipe, KEY + "\r", "protocol")
     pipe.send_text(DOWN * protocol + "\r")
@@ -101,8 +105,17 @@ def drive(script, *, output=None, **kwargs):
 
 @pytest.fixture(autouse=True)
 def fake_service(monkeypatch):
+    from mimir.providers import provider_env_key
+
     monkeypatch.setattr(onboarding_ui, "list_models", lambda *a, **kw: ["deepseek-chat", "gpt-5"])
-    for name in ("MIMIR_DEEPSEEK_CHAT_API_KEY", "MIMIR_GPT_5_API_KEY", "MIMIR_DEEPSEEK_CHAT_2_API_KEY"):
+    for name in (
+        "MIMIR_DEEPSEEK_CHAT_API_KEY",
+        "MIMIR_GPT_5_API_KEY",
+        "MIMIR_DEEPSEEK_CHAT_2_API_KEY",
+        provider_env_key(PROVIDER),
+        provider_env_key("中转站B"),
+        provider_env_key("OpenAI官方"),
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -111,10 +124,10 @@ def test_first_frame_has_brand_workspace_and_input(mimir_home, workspace, rows, 
     def script(ui, pipe):
         wait_for(lambda: ui.app.renderer.last_rendered_screen is not None)
         frame = screen_text(ui)
-        assert "输入服务地址" in frame, frame
+        assert "输入提供商名称" in frame, frame
         assert "Mimir" in frame
         assert short_path(workspace) in "".join(line.strip() for line in frame.splitlines()), frame
-        assert "欢迎使用 Mimir" in frame and "请输入模型服务地址" in frame
+        assert "欢迎使用 Mimir" in frame and "请输入提供商名称" in frame
         assert "› " in frame and "连接服务 1/3" in frame
         assert "Ctrl+C 取消" in frame
         assert ui.app.renderer.last_rendered_screen.height <= rows
@@ -145,16 +158,19 @@ def test_multi_model_configuration_and_default(mimir_home, workspace, protocol):
     _ui, result, text = drive(script, workspace=workspace, start_chat=True)
     assert result == 0 and KEY not in text
     raw = yaml.safe_load((mimir_home / "config.yaml").read_text(encoding="utf-8"))
+    assert PROVIDER in raw["providers"]
     assert raw["agent"]["default_model"] == "gpt-5"
+    assert raw["models"]["deepseek-chat"]["provider_name"] == PROVIDER
     assert raw["models"]["deepseek-chat"]["reasoning"] == "low"
     assert KEY not in (mimir_home / "config.yaml").read_text(encoding="utf-8")
     settings = load_settings(workspace=workspace)
     assert settings.models["gpt-5"].api_key == KEY
+    assert settings.models["gpt-5"].provider_name == PROVIDER
     if protocol == 1:
-        assert raw["models"]["gpt-5"]["use_responses_api"] is True
+        assert settings.models["gpt-5"].extra["use_responses_api"] is True
     if protocol == 2:
-        assert raw["models"]["gpt-5"]["provider"] == "anthropic"
-        assert raw["models"]["gpt-5"]["max_tokens"] == 8192
+        assert settings.models["gpt-5"].provider == "anthropic"
+        assert settings.models["gpt-5"].max_tokens == 8192
     assert "保存并开始对话" in text
 
 
@@ -185,7 +201,7 @@ def test_init_keeps_existing_configuration(mimir_home):
     assert (mimir_home / ".env").read_text(encoding="utf-8").startswith("# existing\nOTHER=preserve\n")
 
 
-@pytest.mark.parametrize("cancel_step", ["url", "key", "protocol", "models", "default", "confirm"])
+@pytest.mark.parametrize("cancel_step", ["name", "url", "key", "protocol", "models", "default", "confirm"])
 def test_cancel_leaves_existing_files_untouched(mimir_home, cancel_step):
     mimir_home.mkdir()
     cfg, env = mimir_home / "config.yaml", mimir_home / ".env"
@@ -193,9 +209,11 @@ def test_cancel_leaves_existing_files_untouched(mimir_home, cancel_step):
     env.write_text("KEEP=original\n", encoding="utf-8")
 
     def script(ui, pipe):
-        if cancel_step != "url":
+        if cancel_step != "name":
+            send(ui, pipe, PROVIDER + "\r", "url")
+        if cancel_step not in {"name", "url"}:
             send(ui, pipe, URL + "\r", "key")
-        if cancel_step not in {"url", "key"}:
+        if cancel_step not in {"name", "url", "key"}:
             send(ui, pipe, KEY + "\r", "protocol")
         if cancel_step in {"models", "default", "confirm"}:
             send(ui, pipe, "\r", "models")
@@ -214,6 +232,7 @@ def test_cancel_leaves_existing_files_untouched(mimir_home, cancel_step):
 
 def test_back_preserves_inputs_and_selection_without_key_history(mimir_home):
     def script(ui, pipe):
+        send(ui, pipe, PROVIDER + "\r", "url")
         send(ui, pipe, URL + "\r", "key")
         pipe.send_text(KEY)
         wait_for(lambda: ui.buffer.text == KEY)
@@ -222,6 +241,9 @@ def test_back_preserves_inputs_and_selection_without_key_history(mimir_home):
         send(ui, pipe, ESC, "url")
         assert ui.buffer.text == URL
         assert not ui.buffer._undo_stack
+        send(ui, pipe, ESC, "name")
+        assert ui.buffer.text == PROVIDER
+        send(ui, pipe, "\r", "url")
         send(ui, pipe, "\r", "key")
         assert ui.buffer.text == KEY
         assert not ui.buffer.history.get_strings()
@@ -302,6 +324,7 @@ def test_fetch_wait_is_responsive_and_late_result_is_ignored(monkeypatch, action
     monkeypatch.setattr(onboarding_ui, "list_models", slow)
 
     def script(ui, pipe):
+        send(ui, pipe, PROVIDER + "\r", "url")
         send(ui, pipe, URL + "\r", "key")
         send(ui, pipe, KEY + "\r", "protocol")
         send(ui, pipe, "\r", "fetch")
@@ -528,3 +551,77 @@ def test_version_doctor_and_import_bypass_ui(monkeypatch, tmp_path):
                                      encoding="utf-8")
     monkeypatch.delenv("MIMIR_OLD_API_KEY", raising=False)
     assert cli_module.main(["init", "--import", str(src)]) == 0
+
+
+@pytest.mark.parametrize("pick_new", [False, True])
+def test_in_chat_mode_keeps_default_and_supports_switch_choice(mimir_home, pick_new):
+    mimir_home.mkdir()
+    original = {
+        "providers": {
+            "已有服务": {
+                "protocol": "openai_compat",
+                "base_url": "https://old.example.com/v1",
+                "api_key": "sk-old",
+            },
+        },
+        "agent": {"default_model": "old-model"},
+        "models": {"old-model": {"provider_name": "已有服务", "model": "old-model"}},
+    }
+    (mimir_home / "config.yaml").write_text(yaml.safe_dump(original, allow_unicode=True), encoding="utf-8")
+
+    def script(ui, pipe):
+        wait_for(lambda: ui.app.renderer.last_rendered_screen is not None)
+        frame = screen_text(ui)
+        assert "添加模型提供商" in frame
+        assert "███╗" not in frame  # 对话内模式隐藏重复的大号 Banner
+        # 重复提供商名称被原地拦截
+        pipe.send_text("已有服务\r")
+        wait_for(lambda: "已存在" in ui.error)
+        assert ui.step == "name"
+        # 改填新名称继续
+        pipe.send_text("\x15中转站B\r")
+        wait_for(lambda: ui.step == "url")
+        send(ui, pipe, URL + "\r", "key")
+        send(ui, pipe, KEY + "\r", "protocol")
+        pipe.send_text("\r")
+        wait_for(lambda: ui.step == "models")
+        send(ui, pipe, " \t", "switch")
+        wait_for(lambda: "保持当前模型（old-model）" in screen_text(ui))
+        if pick_new:
+            send(ui, pipe, DOWN + "\r", "confirm")
+        else:
+            send(ui, pipe, "\r", "confirm")
+        wait_for(lambda: "保存提供商" in screen_text(ui))
+        pipe.send_text("\r")
+        wait_for(lambda: ui.saved)
+
+    out = RecordingOutput()
+    console = Console(file=io.StringIO(), width=out.columns, color_system=None)
+    errors = []
+    with create_pipe_input() as pipe:
+        ui = OnboardingUI(console, mode="in_chat", current_model="old-model", input=pipe, output=out)
+
+        def run_script():
+            try:
+                assert ui._started.wait(5)
+                script(ui, pipe)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                if not ui.exiting:
+                    ui._loop.call_soon_threadsafe(ui._cancel)
+
+        worker = threading.Thread(target=run_script, daemon=True)
+        worker.start()
+        res = ui.run_result()
+        worker.join(6)
+    if errors:
+        raise errors[0]
+    assert res.saved is True
+    assert res.provider_name == "中转站B"
+    assert res.model_names == ["deepseek-chat"]
+    assert res.selected_model == ("deepseek-chat" if pick_new else None)
+    raw = yaml.safe_load((mimir_home / "config.yaml").read_text(encoding="utf-8"))
+    assert raw["agent"]["default_model"] == "old-model"  # 对话内添加不改启动默认模型
+    assert set(raw["providers"]) == {"已有服务", "中转站B"}
+    assert "deepseek-chat" in raw["models"]

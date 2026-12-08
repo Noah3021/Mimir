@@ -12,6 +12,8 @@ from typing import Any
 import yaml
 from dotenv import load_dotenv
 
+from .providers import PROTOCOL_MAP
+
 logger = logging.getLogger(__name__)
 
 # 默认配置随包发布，发行包可预置搜索 Key；用户配置在 MIMIR_HOME（默认 ~/.mimir）下，启动时覆盖默认配置
@@ -24,8 +26,9 @@ _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-?([^}]*))?\}")
 _SCALAR_PATTERN = re.compile(r"^(?:-?\d+(?:\.\d+)?|true|false|True|False)$")
 _WEB_DOMAIN_PATTERN = re.compile(r"(?:\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*")
 
+_PROVIDER_KNOWN_KEYS = {"protocol", "base_url", "api_key"}
 _MODEL_KNOWN_KEYS = {"base_url", "api_key", "model", "temperature", "timeout", "max_retries", "description",
-                     "provider", "reasoning", "reasoning_content", "max_tokens", "context_window"}
+                     "provider", "provider_name", "reasoning", "reasoning_content", "max_tokens", "context_window"}
 
 PROVIDERS = ("openai", "deepseek", "anthropic")
 REASONING_LEVELS = ("off", "low", "medium", "high", "xhigh")
@@ -73,6 +76,27 @@ def normalize_reasoning(value: Any, field_name: str = "reasoning") -> str:
 
 
 @dataclass
+class ProviderConfig:
+    name: str
+    protocol: str = "openai_compat"  # openai_compat | responses | anthropic
+    base_url: str | None = None
+    api_key: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def missing_fields(self) -> list[str]:
+        missing = []
+        if not self.base_url:
+            missing.append("base_url")
+        if not self.api_key:
+            missing.append("api_key")
+        return missing
+
+    @property
+    def available(self) -> bool:
+        return not self.missing_fields()
+
+
+@dataclass
 class ModelConfig:
     name: str
     model: str
@@ -83,6 +107,7 @@ class ModelConfig:
     max_retries: int = 2
     description: str = ""
     provider: str = "openai"         # openai | deepseek | anthropic
+    provider_name: str | None = None  # 关联顶层 providers 的名称；旧扁平配置为 None
     reasoning: str = "off"           # off | low | medium | high | xhigh
     reasoning_content: bool = False  # provider=openai 时，是否回传 reasoning_content 思考过程
                                       # （百炼/硅基流动等中转的 DeepSeek、Qwen、Kimi、GLM 等常见）；
@@ -188,6 +213,7 @@ class Settings:
     memory: MemoryConfig
     cli: CLIConfig
     logging: LoggingConfig
+    providers: dict[str, ProviderConfig] = field(default_factory=dict)
 
 
 def load_env_files() -> list[Path]:
@@ -202,6 +228,18 @@ def load_env_files() -> list[Path]:
         load_dotenv(rp, override=False)
         loaded.append(rp)
     return loaded
+
+
+_DEFAULT_LOAD_ENV_FILES = load_env_files
+
+
+def _load_env_for_config(config_file: Path) -> None:
+    load_env_files()
+    if load_env_files is not _DEFAULT_LOAD_ENV_FILES:
+        return
+    extra_env = config_file.resolve().parent / ".env"
+    if extra_env.is_file() and extra_env.resolve() not in {(Path.cwd() / ".env").resolve(), user_env_path().resolve()}:
+        load_dotenv(extra_env, override=False)
 
 
 def _interpolate(value: Any, lookup: Callable[[str], str | None] = os.getenv) -> Any:
@@ -295,27 +333,69 @@ def _parse_web(raw: Any) -> dict[str, Any]:
     }
 
 
-def _parse_model(name: str, raw: Any) -> ModelConfig:
+def _parse_provider(name: str, raw: Any) -> ProviderConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"提供商 '{name}' 的配置必须是键值对")
+    protocol = str(raw.get("protocol") or "openai_compat").strip().lower()
+    if protocol not in PROTOCOL_MAP:
+        raise ConfigError(f"提供商 '{name}' 的 protocol 无效：{protocol}（可选：{', '.join(PROTOCOL_MAP)}）")
+    return ProviderConfig(
+        name=name,
+        protocol=protocol,
+        base_url=(str(raw.get("base_url")).strip() or None) if raw.get("base_url") else None,
+        api_key=(str(raw.get("api_key")).strip() or None) if raw.get("api_key") else None,
+        extra={k: v for k, v in raw.items() if k not in _PROVIDER_KNOWN_KEYS},
+    )
+
+
+def _parse_providers(raw: Any) -> dict[str, ProviderConfig]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("providers 必须是键值对")
+    return {str(name): _parse_provider(str(name), item) for name, item in raw.items()}
+
+
+def _parse_model(name: str, raw: Any, providers: dict[str, ProviderConfig] | None = None) -> ModelConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"模型 '{name}' 的配置必须是键值对")
-    provider = str(raw.get("provider") or "openai").strip().lower()
+    provider_name = (str(raw.get("provider_name")).strip() or None) if raw.get("provider_name") else None
+    merged: dict[str, Any] = dict(raw)
+    if provider_name is not None:
+        if not providers or provider_name not in providers:
+            raise ConfigError(f"模型 '{name}' 引用的提供商 '{provider_name}' 不在 providers 中")
+        pc = providers[provider_name]
+        proto = PROTOCOL_MAP[pc.protocol]
+        merged = {"provider": proto.provider, **proto.extra, **pc.extra}
+        if pc.base_url:
+            merged["base_url"] = pc.base_url
+        if pc.api_key:
+            merged["api_key"] = pc.api_key
+        for k, v in raw.items():
+            if k == "provider_name":
+                continue
+            if v is not None and v != "":
+                merged[k] = v
+
+    provider = str(merged.get("provider") or "openai").strip().lower()
     if provider not in PROVIDERS:
         raise ConfigError(f"模型 '{name}' 的 provider 无效：{provider}（可选：{', '.join(PROVIDERS)}）")
     return ModelConfig(
         name=name,
         provider=provider,
-        reasoning=normalize_reasoning(raw.get("reasoning"), f"models.{name}.reasoning"),
-        reasoning_content=bool(raw.get("reasoning_content", False)),
-        max_tokens=_to_number(raw.get("max_tokens"), int, None, f"models.{name}.max_tokens"),
-        context_window=_to_number(raw.get("context_window"), int, None, f"models.{name}.context_window"),
-        model=str(raw.get("model") or "").strip(),
-        base_url=(str(raw.get("base_url")).strip() or None) if raw.get("base_url") else None,
-        api_key=(str(raw.get("api_key")).strip() or None) if raw.get("api_key") else None,
-        temperature=_to_number(raw.get("temperature"), float, None, f"models.{name}.temperature"),
-        timeout=_to_number(raw.get("timeout"), float, 120.0, f"models.{name}.timeout"),
-        max_retries=_to_number(raw.get("max_retries"), int, 2, f"models.{name}.max_retries"),
-        description=str(raw.get("description") or ""),
-        extra={k: v for k, v in raw.items() if k not in _MODEL_KNOWN_KEYS},
+        provider_name=provider_name,
+        reasoning=normalize_reasoning(merged.get("reasoning"), f"models.{name}.reasoning"),
+        reasoning_content=bool(merged.get("reasoning_content", False)),
+        max_tokens=_to_number(merged.get("max_tokens"), int, None, f"models.{name}.max_tokens"),
+        context_window=_to_number(merged.get("context_window"), int, None, f"models.{name}.context_window"),
+        model=str(merged.get("model") or "").strip(),
+        base_url=(str(merged.get("base_url")).strip() or None) if merged.get("base_url") else None,
+        api_key=(str(merged.get("api_key")).strip() or None) if merged.get("api_key") else None,
+        temperature=_to_number(merged.get("temperature"), float, None, f"models.{name}.temperature"),
+        timeout=_to_number(merged.get("timeout"), float, 120.0, f"models.{name}.timeout"),
+        max_retries=_to_number(merged.get("max_retries"), int, 2, f"models.{name}.max_retries"),
+        description=str(merged.get("description") or ""),
+        extra={k: v for k, v in merged.items() if k not in _MODEL_KNOWN_KEYS},
     )
 
 
@@ -379,14 +459,29 @@ def deep_merge(base: Any, override: Any) -> Any:
     return override
 
 
+def load_providers_and_models(
+    config_path: str | Path,
+) -> tuple[dict[str, ProviderConfig], dict[str, ModelConfig]]:
+    """从指定配置文件重新加载 providers 和 models（用于对话内添加提供商后的热重载）。"""
+    path = Path(config_path).expanduser().resolve()
+    if not path.is_file():
+        raise ConfigError(f"找不到配置文件：{path}")
+    _load_env_for_config(path)
+    data = _interpolate(deep_merge(read_yaml(DEFAULT_CONFIG_PATH), read_yaml(path)))
+    providers = _parse_providers(data.get("providers"))
+    models_raw = data.get("models") or {}
+    if not models_raw:
+        raise ConfigError(f"{path} 中还没有配置模型（models），请运行 mimir init 或 /provider add 添加")
+    models = {str(name): _parse_model(str(name), m, providers=providers) for name, m in models_raw.items()}
+    return providers, models
+
+
 def load_settings(config_path: str | Path | None = None, *, workspace: str | Path | None = None) -> Settings:
     """读取默认配置，再用用户配置覆盖。
 
     用户配置：-c 指定的文件；未指定时为 MIMIR_HOME/config.yaml，不存在则抛出 SetupRequired。
     相对路径（数据库、对话记录、日志等）相对用户配置所在目录。
     """
-    load_env_files()
-
     if config_path:
         path = Path(config_path).expanduser()
         if not path.is_file():
@@ -395,6 +490,7 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
         path = user_config_path()
         if not path.is_file():
             raise SetupRequired(f"还没有配置模型（{path} 不存在），请先运行 mimir init")
+    _load_env_for_config(path)
     data = _interpolate(deep_merge(read_yaml(DEFAULT_CONFIG_PATH), read_yaml(path)))
     base_dir = path.resolve().parent
 
@@ -402,11 +498,12 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
         p = Path(str(value or default)).expanduser()
         return p if p.is_absolute() else (base_dir / p).resolve()
 
-    # ---- models ----
+    # ---- providers & models ----
+    providers = _parse_providers(data.get("providers"))
     models_raw = data.get("models") or {}
     if not models_raw:
         raise ConfigError(f"{path} 中还没有配置模型（models），请运行 mimir init 添加")
-    models = {str(name): _parse_model(str(name), m) for name, m in models_raw.items()}
+    models = {str(name): _parse_model(str(name), m, providers=providers) for name, m in models_raw.items()}
 
     # ---- agent ----
     a = data.get("agent") or {}
@@ -486,6 +583,7 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
         config_path=path.resolve(),
         agent=agent,
         models=models,
+        providers=providers,
         tools=tools,
         memory=MemoryConfig(
             db_path=resolve_path(m.get("db_path"), "data/sessions.db"),

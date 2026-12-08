@@ -284,16 +284,127 @@ def test_tasks_unknown_id(app):
 
 
 def test_model_switch(app):
-    app.handle_command("/model m2")
+    # /model 通过交互式分组选择器切换模型并同时调整推理强度
+    app.model_selector = lambda groups: ("m2", "high")
+    app.handle_command("/model")
     assert app.rt.model_name == "m2"
+    assert app.rt.reasoning_level == "high"
     assert "已切换到" in out(app)
+
+    # 再次打开保持同一模型但只调推理强度
+    app.model_selector = lambda groups: ("m2", "low")
+    app.handle_command("/model")
+    assert app.rt.model_name == "m2"
+    assert app.rt.reasoning_level == "low"
+    assert "推理强度已设为" in out(app)
+
+    # 模型与推理强度都未变
+    app.model_selector = lambda groups: ("m2", "low")
+    app.handle_command("/model")
+    assert "当前已是" in out(app) and "m2" in out(app)
+
+    # 取消选择（返回 None）不改变当前模型
+    app.model_selector = lambda groups: None
+    app.handle_command("/model")
+    assert app.rt.model_name == "m2" and app.rt.reasoning_level == "low"
+
+
+def test_model_arg_deprecated_and_noninteractive_fallback(app, monkeypatch):
+    # 放弃 /model <名称> 参数切换
     app.handle_command("/model m2")
-    assert "当前已是 m2" in out(app)
-
-
-def test_model_unknown(app):
-    app.handle_command("/model nope")
     assert app.rt.model_name == "m1"
+    assert "已取消 /model <名称>" in out(app)
+
+    # 非 TTY 环境下退回按提供商分组的只读列表
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: False)
+    app.handle_command("/model")
+    text = out(app)
+    assert "模型列表" in text and "未分组" in text and "m1" in text and "m2" in text
+    assert "/model m1" not in app.completion_words()
+    assert "/provider add" in app.completion_words()
+
+
+def test_provider_list_and_add_hot_reload(app, monkeypatch):
+    from mimir.onboarding import provider_and_model_specs, save_provider_models
+    from mimir.onboarding_ui import WizardResult
+    from mimir.providers import PROTOCOLS, provider_env_key
+    from mimir.select import ModelRow
+    import yaml
+
+    monkeypatch.delenv(provider_env_key("阿里云百炼"), raising=False)
+    app.handle_command("/provider")
+    assert "暂无已命名的提供商" in out(app)
+
+    app.handle_command("/provider bad")
+    assert "用法：/provider 或 /provider add" in out(app)
+
+    # 取消添加
+    app.provider_adder = lambda: WizardResult(saved=False)
+    app.handle_command("/provider add")
+    assert "已取消" in out(app)
+
+    # 模拟向导写入新提供商并选择不切换当前模型
+    def fake_add_keep():
+        raw = yaml.safe_load(app.settings.config_path.read_text(encoding="utf-8"))
+        pspec, mspecs = provider_and_model_specs(
+            raw, "阿里云百炼", "https://dashscope.example.com/v1", "sk-dash",
+            PROTOCOLS[0], [ModelRow("deepseek-chat", checked=True, reasoning="high")],
+            env_path=app.settings.config_path.parent / ".env",
+        )
+        save_provider_models(
+            raw, pspec, mspecs, default_name=None,
+            config_path=app.settings.config_path,
+            env_path=app.settings.config_path.parent / ".env",
+        )
+        return WizardResult(saved=True, provider_name="阿里云百炼", model_names=["deepseek-chat"], selected_model=None)
+
+    app.provider_adder = fake_add_keep
+    app.handle_command("/provider add")
+    assert "阿里云百炼" in app.settings.providers
+    assert "deepseek-chat" in app.settings.models
+    assert app.rt.model_name == "m1"  # 保持当前模型
+    assert "已添加提供商" in out(app)
+
+    # /provider 列表展示新提供商与未分组提示
+    app.handle_command("/provider")
+    text = out(app)
+    assert "阿里云百炼" in text and "OpenAI 兼容" in text and "未分组模型" in text
+
+    # model_choice_groups 按提供商分组（新提供商在前，旧模型在末尾未分组）
+    groups = app.model_choice_groups()
+    assert [g.title for g in groups] == ["阿里云百炼", "未分组"]
+    assert [item.name for item in groups[0].items] == ["deepseek-chat"]
+    assert [item.name for item in groups[1].items] == ["m1", "m2"]
+
+    # 再添加一个提供商并选择立即切换当前模型
+    monkeypatch.delenv(provider_env_key("OpenAI官方"), raising=False)
+    monkeypatch.setattr(
+        "mimir.agent.create_llm",
+        lambda mc, **kw: ScriptedChatModel(responder=lambda m, n=mc.name: f"来自 {n}"),
+    )
+
+    def fake_add_switch():
+        raw = yaml.safe_load(app.settings.config_path.read_text(encoding="utf-8"))
+        pspec, mspecs = provider_and_model_specs(
+            raw, "OpenAI官方", "https://api.openai.com/v1", "sk-openai",
+            PROTOCOLS[1], [ModelRow("gpt-5", checked=True, reasoning="medium")],
+            env_path=app.settings.config_path.parent / ".env",
+        )
+        save_provider_models(
+            raw, pspec, mspecs, default_name=None,
+            config_path=app.settings.config_path,
+            env_path=app.settings.config_path.parent / ".env",
+        )
+        return WizardResult(saved=True, provider_name="OpenAI官方", model_names=["gpt-5"], selected_model="gpt-5")
+
+    app.provider_adder = fake_add_switch
+    app.handle_command("/provider add")
+    assert app.rt.model_name == "gpt-5"
+    assert app.rt.reasoning_level == "medium"
+    assert "已切换当前模型为 gpt-5" in out(app)
+    app.handle_command("/config")
+    assert "OpenAI官方" in out(app)
 
 
 def test_think(app):

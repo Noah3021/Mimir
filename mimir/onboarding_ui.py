@@ -6,6 +6,7 @@ import io
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,16 @@ from rich.text import Text
 from . import __version__
 from .branding import banner_renderable, short_path
 from .config import REASONING_LEVELS, read_yaml, user_config_path, user_env_path
-from .onboarding import ModelSpec, Tester, _short_error, model_specs, ping_model, save_models, test_connection
+from .onboarding import (
+    ModelSpec,
+    ProviderSpec,
+    Tester,
+    _short_error,
+    ping_model,
+    provider_and_model_specs,
+    save_provider_models,
+    test_connection,
+)
 from .providers import PROTOCOLS, list_models
 from .select import DEFAULT_REASONING_CONTENT_KEYWORDS, ModelRow, _test_label, _visible_lines
 
@@ -41,8 +51,9 @@ STYLE = Style.from_dict({
     "success": "ansigreen",
     "error": "ansired",
 })
-TEXT_STEPS = {"url", "key", "manual"}
+TEXT_STEPS = {"name", "url", "key", "manual"}
 QUESTIONS = {
+    "name": ("请输入提供商名称", "自定义名称，例如 阿里云百炼、OpenAI官方、中转站A"),
     "url": ("请输入模型服务地址", "例如 https://api.example.com/v1"),
     "key": ("请输入 API Key", "输入时显示掩码"),
     "protocol": ("请选择接口协议", ""),
@@ -51,9 +62,11 @@ QUESTIONS = {
     "manual": ("请输入模型名", "多个模型用逗号分隔"),
     "models": ("请选择要添加的模型", ""),
     "default": ("请选择默认模型", "从本次选择的模型中确定"),
+    "switch": ("是否切换当前对话模型", "不修改启动默认模型"),
     "confirm": ("确认配置", ""),
 }
 PLACEHOLDERS = {
+    "name": "输入提供商名称…",
     "url": "输入服务地址…",
     "key": "输入 API Key…",
     "protocol": "↑↓ 选择接口协议，Enter 继续",
@@ -62,27 +75,61 @@ PLACEHOLDERS = {
     "manual": "输入模型名，多个用逗号分隔…",
     "models": "空格勾选模型，Tab 完成选择",
     "default": "↑↓ 选择默认模型，Enter 继续",
+    "switch": "↑↓ 选择当前对话模型，Enter 继续",
     "confirm": "Enter 保存配置",
 }
 
 
+@dataclass
+class WizardResult:
+    """配置向导结果：供首次配置与对话内 /provider add 共用。"""
+
+    saved: bool
+    provider_name: str = ""
+    model_names: list[str] = field(default_factory=list)
+    selected_model: str | None = None   # in_chat 模式下选择切换的模型；None = 保持当前模型
+    default_model: str | None = None    # init 模式下选定的启动默认模型
+
+
 class OnboardingUI:
-    def __init__(self, console: Console, *, tester: Tester = ping_model, start_chat: bool = False,
-                 workspace: str | Path | None = None, input: Any = None, output: Any = None):  # noqa: A002
+    def __init__(
+        self,
+        console: Console,
+        *,
+        tester: Tester = ping_model,
+        start_chat: bool = False,
+        workspace: str | Path | None = None,
+        mode: str = "init",
+        current_model: str | None = None,
+        config_path: str | Path | None = None,
+        env_path: str | Path | None = None,
+        input: Any = None,  # noqa: A002
+        output: Any = None,
+    ):
         self.console, self.tester, self.start_chat = console, tester, start_chat
+        self.mode = mode
+        self.current_model = current_model
         self.workspace = Path(workspace or Path.cwd()).expanduser().resolve()
-        cfg = user_config_path()
-        self.raw = read_yaml(cfg) if cfg.is_file() else {}
+        self.config_path = Path(config_path).expanduser().resolve() if config_path else user_config_path()
+        self.env_path = (
+            Path(env_path).expanduser().resolve() if env_path
+            else (self.config_path.parent / ".env" if config_path else user_env_path())
+        )
+        self.raw = read_yaml(self.config_path) if self.config_path.is_file() else {}
+        self.existing_providers = dict(self.raw.get("providers") or {})
         self.existing = dict(self.raw.get("models") or {})
-        self.step = "url"
-        self.drafts = {"url": "", "key": "", "manual": ""}
+        self.step = "name"
+        self.drafts = {"name": "", "url": "", "key": "", "manual": ""}
+        self.provider_name = ""
         self.base_url, self.api_key = "", ""
         self.protocol_idx = 0
         self.rows: list[ModelRow] = []
+        self.provider_spec: ProviderSpec | None = None
         self.specs: list[ModelSpec] = []
         self.cursor = 0
         self.model_cursor = 0
         self.default_idx = 0
+        self.switch_idx = 0
         self.manual_models = False
         self.error = ""
         self.fetch_error = ""
@@ -106,7 +153,7 @@ class OnboardingUI:
         )
         self.list_control = FormattedTextControl(
             self._list_fragments,
-            get_cursor_position=lambda: Point(x=0, y=len(self.specs) + 2 if self.step == "confirm" else self.cursor),
+            get_cursor_position=lambda: Point(x=0, y=len(self.specs) + 3 if self.step == "confirm" else self.cursor),
         )
         self.list_window = Window(self.list_control, wrap_lines=True)
         self.app: Application = Application(
@@ -118,7 +165,7 @@ class OnboardingUI:
         self.app.timeoutlen = 0.3
         self.app.ttimeoutlen = 0.05
 
-    def run(self) -> int:
+    def run_result(self) -> WizardResult:
         try:
             self.app.run(pre_run=self._pre_run)
         except (KeyboardInterrupt, EOFError):
@@ -129,18 +176,41 @@ class OnboardingUI:
             self._loop = None
             self.buffer.reset()
             self.drafts["key"] = self.api_key = ""
+        if self.mode == "in_chat":
+            if not self.saved:
+                return WizardResult(saved=False)
+            selected = self.specs[self.switch_idx - 1].name if self.switch_idx > 0 else None
+            return WizardResult(
+                saved=True,
+                provider_name=self.provider_name,
+                model_names=[s.name for s in self.specs],
+                selected_model=selected,
+            )
+
         self.console.print(banner_renderable(
             "Mimir", __version__, "", "", short_path(self.workspace), width=self.console.width,
         ))
         if self.saved:
             names = ", ".join(s.name for s in self.specs)
-            self.console.print(Text(f"● 已保存：模型 {names}（共 {len(self.specs)} 个），"
-                                    f"默认模型 {self.specs[self.default_idx].name}", style="green"))
+            default_name = self.specs[self.default_idx].name
+            self.console.print(Text(
+                f"● 已保存：提供商 {self.provider_name} · 模型 {names}（共 {len(self.specs)} 个），"
+                f"默认模型 {default_name}",
+                style="green",
+            ))
             if not self.start_chat:
-                self.console.print(Text(f"  配置 {user_config_path()}；API Key {user_env_path()}。", style="dim"))
-        else:
-            self.console.print("已取消，没有保存任何内容。")
-        return 0 if self.saved else 1
+                self.console.print(Text(f"  配置 {self.config_path}；API Key {self.env_path}。", style="dim"))
+            return WizardResult(
+                saved=True,
+                provider_name=self.provider_name,
+                model_names=[s.name for s in self.specs],
+                default_model=default_name,
+            )
+        self.console.print("已取消，没有保存任何内容。")
+        return WizardResult(saved=False)
+
+    def run(self) -> int:
+        return 0 if self.run_result().saved else 1
 
     def _pre_run(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -157,12 +227,21 @@ class OnboardingUI:
         return self._header_cache[1]
 
     def _conversation(self) -> StyleAndTextTuples:
-        out = [("class:accent", "● "), ("", "配置 Mimir" if self.existing else "欢迎使用 Mimir"),
-               ("class:dim", f"\n  已有 {len(self.existing)} 个模型，可继续添加。\n\n" if self.existing
-                else "\n  连接模型服务后，即可开始对话。\n\n")]
-        if self.step != "url":
-            out += [("class:accent", "● "), ("", f"服务地址 {self.base_url}\n")]
-        if self.step not in {"url", "key"}:
+        if self.mode == "in_chat":
+            out: StyleAndTextTuples = [
+                ("class:accent", "● "), ("", "添加模型提供商"),
+                ("class:dim", "\n  配置完成后立即生效，无需重启 Mimir。\n\n"),
+            ]
+        else:
+            out = [("class:accent", "● "), ("", "配置 Mimir" if self.existing else "欢迎使用 Mimir"),
+                   ("class:dim", f"\n  已有 {len(self.existing)} 个模型，可继续添加。\n\n" if self.existing
+                    else "\n  连接模型服务后，即可开始对话。\n\n")]
+        if self.step != "name":
+            if self.step == "url":
+                out += [("class:accent", "● "), ("", f"提供商 {self.provider_name}\n\n")]
+            else:
+                out += [("class:accent", "● "), ("", f"提供商 {self.provider_name} · {self.base_url}\n")]
+        if self.step not in {"name", "url", "key"}:
             out += [("class:accent", "● "), ("", "API Key ********")]
             if self.step != "protocol":
                 out += [("class:dim", f" · {PROTOCOLS[self.protocol_idx].label}")]
@@ -193,7 +272,12 @@ class OnboardingUI:
             return ["重试获取模型列表", "修改连接信息", "手动输入模型名"]
         if self.step == "default":
             return [s.name for s in self.specs]
+        if self.step == "switch":
+            keep = f"保持当前模型（{self.current_model}）" if self.current_model else "保持当前模型"
+            return [keep, *[f"切换到 {s.name}" for s in self.specs]]
         if self.step == "confirm":
+            if self.mode == "in_chat":
+                return ["保存提供商"]
             return ["保存并开始对话" if self.start_chat else "保存配置"]
         return []
 
@@ -215,9 +299,18 @@ class OnboardingUI:
                     style = "class:success" if row.tested.startswith("ok:") else "class:error"
                 out += [(style, ("❯ " if pos == self.cursor else "  ") + label), ("", "\n")]
         elif self.step == "confirm":
+            out += [("class:dim", f"  提供商 {self.provider_name} · {PROTOCOLS[self.protocol_idx].label}\n")]
             for spec in self.specs:
                 out += [("", f"  {spec.name} · 推理 {spec.entry['reasoning']}"), ("", "\n")]
-            out += [("class:dim", f"  默认模型 {self.specs[self.default_idx].name}\n\n"),
+            if self.mode == "in_chat":
+                if self.switch_idx > 0:
+                    note = f"保存后切换当前模型为 {self.specs[self.switch_idx - 1].name}（启动默认模型不变）"
+                else:
+                    cur = f"（{self.current_model}）" if self.current_model else ""
+                    note = f"保存后保持当前模型{cur}（启动默认模型不变）"
+            else:
+                note = f"默认模型 {self.specs[self.default_idx].name}"
+            out += [("class:dim", f"  {note}\n\n"),
                     ("class:accent", "❯ " + self._options()[0])]
         else:
             for i, label in enumerate(self._options()):
@@ -231,9 +324,9 @@ class OnboardingUI:
         return [("class:dim", PLACEHOLDERS[self.step])]
 
     def _footer(self) -> StyleAndTextTuples:
-        if self.step in {"url", "key", "protocol"}:
+        if self.step in {"name", "url", "key", "protocol"}:
             stage = "连接服务 1/3"
-        elif self.step in {"default", "confirm"}:
+        elif self.step in {"default", "switch", "confirm"}:
             stage = "完成配置 3/3"
         else:
             stage = "选择模型 2/3"
@@ -254,8 +347,6 @@ class OnboardingUI:
         return out
 
     def _layout(self) -> HSplit:
-        header = Window(FormattedTextControl(lambda: ANSI(self._header())),
-                        height=lambda: self._header().count("\n") + 1, dont_extend_height=True)
         conversation = Window(FormattedTextControl(self._conversation), height=self._conversation_height,
                               dont_extend_height=True, wrap_lines=True)
         rule = lambda: Window(char="─", height=1, style="class:rule")  # noqa: E731
@@ -265,11 +356,17 @@ class OnboardingUI:
                 filter=Condition(lambda: not self.buffer.text or self.step not in TEXT_STEPS),
             ),
         )])
-        return HSplit([
-            header, Window(height=1), conversation, self.list_window,
+        children: list[Any] = []
+        if self.mode != "in_chat":
+            header = Window(FormattedTextControl(lambda: ANSI(self._header())),
+                            height=lambda: self._header().count("\n") + 1, dont_extend_height=True)
+            children.extend([header, Window(height=1)])
+        children.extend([
+            conversation, self.list_window,
             rule(), input_area, rule(),
             Window(FormattedTextControl(self._footer), height=2, wrap_lines=False),
         ])
+        return HSplit(children)
 
     def _set_step(self, step: str, *, cursor: int = 0) -> None:
         if self.step in TEXT_STEPS:
@@ -360,7 +457,16 @@ class OnboardingUI:
 
     def _submit(self) -> None:
         value = self.buffer.text.strip()
-        if self.step == "url":
+        if self.step == "name":
+            if not value:
+                self.error = "请输入提供商名称"
+                return
+            if value in self.existing_providers:
+                self.error = f"提供商「{value}」已存在，请换一个名称"
+                return
+            self.provider_name = value
+            self._set_step("url")
+        elif self.step == "url":
             parsed = urlsplit(value)
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 self.error = "请输入 http:// 或 https:// 开头的服务地址"
@@ -405,9 +511,21 @@ class OnboardingUI:
         elif self.step == "default":
             self.default_idx = self.cursor
             self._set_step("confirm")
+        elif self.step == "switch":
+            self.switch_idx = self.cursor
+            self._set_step("confirm")
         elif self.step == "confirm":
+            assert self.provider_spec is not None
+            default_name = None if self.mode == "in_chat" else self.specs[self.default_idx].name
             try:
-                save_models(self.raw, self.specs, self.specs[self.default_idx].name)
+                save_provider_models(
+                    self.raw,
+                    self.provider_spec,
+                    self.specs,
+                    default_name=default_name,
+                    config_path=self.config_path,
+                    env_path=self.env_path,
+                )
             except OSError as error:
                 self.error = "保存失败：" + self._error_text(error)
                 return
@@ -417,8 +535,10 @@ class OnboardingUI:
 
     def _back(self) -> None:
         self._cancel_request()
-        if self.step == "url":
+        if self.step == "name":
             self._cancel()
+        elif self.step == "url":
+            self._set_step("name")
         elif self.step == "key":
             self._set_step("url")
         elif self.step == "protocol":
@@ -430,10 +550,13 @@ class OnboardingUI:
         elif self.step == "models":
             self.model_cursor = self.cursor
             self._set_step("manual" if self.manual_models else "protocol", cursor=self.protocol_idx)
-        elif self.step == "default":
+        elif self.step in {"default", "switch"}:
             self._set_step("models", cursor=self.model_cursor)
         elif self.step == "confirm":
-            self._set_step("default", cursor=self.default_idx)
+            if self.mode == "in_chat":
+                self._set_step("switch", cursor=self.switch_idx)
+            else:
+                self._set_step("default", cursor=self.default_idx)
 
     def _cancel(self) -> None:
         self.exiting = True
@@ -450,11 +573,24 @@ class OnboardingUI:
         if not rows:
             self.error = "没有勾选任何模型，请至少选择一个"
             return
-        default = self.specs[self.default_idx].name if self.specs else None
-        self.specs = model_specs(self.existing, self.base_url, self.api_key, PROTOCOLS[self.protocol_idx], rows)
-        self.default_idx = next((i for i, s in enumerate(self.specs) if s.name == default), 0)
+        prev_default = self.specs[self.default_idx].name if self.specs else None
+        prev_switch = self.specs[self.switch_idx - 1].name if self.switch_idx > 0 and self.specs else None
+        self.provider_spec, self.specs = provider_and_model_specs(
+            self.raw,
+            self.provider_name,
+            self.base_url,
+            self.api_key,
+            PROTOCOLS[self.protocol_idx],
+            rows,
+            env_path=self.env_path,
+        )
         self.model_cursor = self.cursor
-        self._set_step("default", cursor=self.default_idx)
+        if self.mode == "in_chat":
+            self.switch_idx = next((i + 1 for i, s in enumerate(self.specs) if s.name == prev_switch), 0)
+            self._set_step("switch", cursor=self.switch_idx)
+        else:
+            self.default_idx = next((i for i, s in enumerate(self.specs) if s.name == prev_default), 0)
+            self._set_step("default", cursor=self.default_idx)
 
     def _move(self, offset: int) -> None:
         if self.step in TEXT_STEPS:
