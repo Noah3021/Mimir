@@ -23,6 +23,8 @@ from mimir.cli import (
     tool_call_text,
     tool_result_text,
 )
+from mimir.subagents import subagent_result_text
+from mimir.turn import SubagentProgress
 
 
 def make_console(**kw) -> Console:
@@ -79,6 +81,34 @@ def test_tool_call_text_shows_shell_description():
     t = tool_call_text({"name": "run_shell", "args": {"command": "pytest -q", "description": "运行单元测试"}})
     assert t.plain == "● run_shell(pytest -q)  运行单元测试"
     assert "dim" in str(t.spans[-1].style)
+
+
+@pytest.mark.parametrize("resume", [None, "a1b2c3d4"])
+def test_subagent_call_shows_role_description_and_resume_without_prompt(resume):
+    args = {"agent": "explore", "description": "梳理鉴权流程", "prompt": "只发给子智能体的详细任务"}
+    if resume:
+        args["resume"] = resume
+    text = tool_call_text({"name": "subagent", "args": args}).plain
+    assert text == "● subagent(explore: 梳理鉴权流程" + (" · resume=#a1b2c3d4" if resume else "") + ")"
+    assert "详细任务" not in text
+
+
+@pytest.mark.parametrize("activity,error,style", [("已完成", False, "green"),
+                                               ("已达步数上限（25）", False, "yellow"),
+                                               ("已中断", True, "red")])
+def test_subagent_receipt_shows_metrics_and_three_line_preview(activity, error, style):
+    progress = SubagentProgress(
+        "call-1", "a1b2c3d4", "explore", "梳理鉴权流程", 3, activity, done=True, error=error,
+        input_tokens=1500, output_tokens=100, elapsed_ms=2300,
+    )
+    message = ToolMessage("[subagent: explore | agent_id: a1b2c3d4]\n\n结论一\n证据二\n补充三\n更多四",
+                          name="subagent", tool_call_id="call-1", status="error" if error else "success")
+    receipt = subagent_result_text(message, progress)
+    assert "[explore #a1b2c3d4] 梳理鉴权流程" in receipt.plain
+    assert f"{activity} · 3 步 · ↑ 1.5k ↓ 100 · 2.3s" in receipt.plain
+    assert receipt.style == style
+    assert receipt.plain.splitlines()[1:] == ["    结论一", "    证据二", "    补充三"]
+    assert "agent_id:" not in receipt.plain and "更多四" not in receipt.plain
 
 
 def test_web_tool_call_keeps_full_url_and_wraps_long_lines():

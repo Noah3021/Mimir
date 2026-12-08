@@ -290,6 +290,24 @@ def test_select_grouped_model_real_keys_skip_group_header_and_adjust_reasoning()
     assert picked == ("gpt5", "high")
 
 
+def test_select_grouped_model_delete_key_returns_selected_model():
+    from mimir.select import ModelChoiceGroup, ModelChoiceItem, ModelDeletion, select_grouped_model
+
+    groups = [
+        ModelChoiceGroup(
+            title="未分组",
+            items=[
+                ModelChoiceItem(name="m1", model_id="m1", current=True),
+                ModelChoiceItem(name="m2", model_id="m2"),
+            ],
+        ),
+    ]
+    with create_pipe_input() as pipe:
+        pipe.send_text("\x1b[B\x1b[3~")  # 选中第二个模型，按 Delete
+        picked = select_grouped_model(groups, app_input=pipe, app_output=_Output())
+    assert picked == ModelDeletion("m2")
+
+
 def test_select_grouped_model_starts_on_current_and_blocks_unavailable():
     from mimir.select import ModelChoiceGroup, ModelChoiceItem, select_grouped_model
 

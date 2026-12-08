@@ -111,7 +111,7 @@ def test_unknown_command(app):
 def test_help_lists_commands(app, cmd):
     app.handle_command(cmd)
     text = out(app)
-    for c in ("/new", "/resume", "/usage", "/tasks", "/todos", "/exit"):
+    for c in ("/new", "/resume", "/usage", "/tasks", "/todos", "/agents", "/exit"):
         assert c in text
 
 
@@ -180,7 +180,7 @@ def test_config_command_and_runtime_logs_do_not_expose_search_key(config_file, w
 
 
 @pytest.mark.parametrize("cmd", [
-    "/tools", "/config", "/usage", "/model", "/think", "/sessions", "/history", "/tasks", "/todos",
+    "/tools", "/config", "/usage", "/model", "/think", "/sessions", "/history", "/tasks", "/todos", "/agents",
 ])
 def test_info_commands_do_not_fail(app, cmd):
     app.handle_command(cmd)
@@ -203,6 +203,86 @@ def test_todos_command_shows_empty_and_full_ordered_list(app):
     assert text.index("第一步完整描述") < text.index("第二步完整描述") < text.index("第三步已完成")
     assert "待做" in text and "进行中" in text and "已完成" in text
     assert "/todos" in app.completion_words()
+
+
+def test_agents_catalog_shows_role_sources_effective_models_and_loading_warnings(app):
+    from dataclasses import replace
+
+    app.console.width = 180
+    specs = app.rt.subagents.specs
+    specs["review"] = replace(specs["explore"], name="review", source="project", model="missing-profile")
+    specs["plan"] = replace(specs["plan"], source="user", model="m2", reasoning="medium")
+    app.rt.settings.agent.subagents.models["explore"] = "m2"
+    app.rt.subagents.warnings.append("加载子智能体角色 bad.md 失败：description 必须非空")
+    app.handle_command("/agents")
+    text = out(app)
+    for word in ("可用子智能体角色", "explore", "plan", "general", "review", "内置", "用户", "项目", "只读", "可写",
+                 "m2", "medium", "25", "30", "40", "回退", "角色加载警告", "bad.md", "当前会话暂无子智能体运行记录"):
+        assert word in text
+    assert "/agents" in app.completion_words()
+
+
+@pytest.mark.parametrize("outcome", ["success", "error"])
+def test_subagent_cli_receipt_and_agents_history_are_scoped_to_current_session(app, models, workspace,
+                                                                            monkeypatch, outcome):
+    from langchain_core.messages import AIMessage
+
+    (workspace / "module.py").write_text("def useful(): pass\n", encoding="utf-8")
+    child = ScriptedChatModel(script=[
+        tool_call("read_file", {"path": "module.py"}, "child-read"),
+        AIMessage("结论：module.py:1 定义 useful。", usage_metadata={
+            "input_tokens": 300, "output_tokens": 50, "total_tokens": 350,
+        }) if outcome == "success" else RuntimeError("子模型测试失败"),
+    ])
+    monkeypatch.setattr(app.rt, "create_subagent_llm", lambda *args, **kwargs: child)
+    models["m1"].script = [tool_call("subagent", {
+        "agent": "explore", "prompt": "详细任务内容，不应出现在调用摘要中", "description": "调研模块",
+    }, "dispatch"), "主汇总"]
+    app.run_turn("调研模块")
+    text = out(app)
+    run = app.rt.store.list_subagent_runs(app.rt.thread_id)[0]
+    assert text.count("● subagent(explore: 调研模块)") == 1
+    assert text.count(f"[explore #{run.agent_id}]") == 1
+    assert "详细任务内容" not in text and "启动中" not in text and "整理结论" not in text
+    assert "1 步" in text and "主汇总" in text
+    if outcome == "success":
+        assert "↑ 300 ↓ 50" in text and "module.py:1" in text and "✓" in text
+    else:
+        assert "✗" in text and "子模型测试失败" in text
+
+    previous_messages = app.rt.messages()
+    app.handle_command("/agents")
+    app.handle_command(f"/agents #{run.agent_id}")
+    text = out(app)
+    assert "当前会话子智能体运行记录" in text and run.agent_id in text
+    assert "最近对话摘要" in text and "read_file" in text
+    jsonl = app.rt.transcript.path(f"sub:{app.rt.thread_id}:{run.agent_id}")
+    assert jsonl.as_posix() in "".join(text.split()) and jsonl.exists()
+    assert app.rt.messages() == previous_messages
+    app.handle_command("/new")
+    app.console.file.seek(0)
+    app.console.file.truncate()
+    app.handle_command(f"/agents {run.agent_id}")
+    assert "当前会话中找不到子智能体" in out(app)
+    assert "module.py:1" not in out(app)
+
+
+def test_agents_metadata_without_checkpoint_shows_empty_history(app):
+    app.rt.store.save_subagent_run(app.rt.thread_id, "a1b2c3d4", agent_name="explore",
+                                  description="尚未开始", model="m1")
+    app.rt.transcript.enabled = False
+    app.handle_command("/agents a1b2c3d4")
+    assert "暂无对话记录" in out(app) and "明文记录已关闭" in out(app)
+
+
+def test_subagent_receipt_handles_a_call_without_final_progress(app):
+    from langchain_core.messages import ToolMessage
+    from mimir.turn import SubagentProgress, ToolResult
+
+    app.on_event(SubagentProgress("call", "a1b2c3d4", "explore", "调研", 0, "启动中…"))
+    app.on_event(ToolResult(ToolMessage("调用失败", name="subagent", tool_call_id="call", status="error")))
+    assert "执行失败" in out(app) and "调用失败" in out(app)
+    assert app._subagent_progress == {}
 
 
 def test_todos_follow_new_resume_and_model_switch(app, models):
@@ -309,11 +389,111 @@ def test_model_switch(app):
     assert app.rt.model_name == "m2" and app.rt.reasoning_level == "low"
 
 
+def test_model_and_reasoning_selection_survive_restart(app, workspace):
+    app.model_selector = lambda groups: ("m2", "high")
+    app.handle_command("/model")
+    settings = load_settings(app.settings.config_path, workspace=workspace)
+    assert settings.agent.default_model == "m2"
+    assert settings.models["m2"].reasoning == "high"
+    reopened = AgentRuntime(settings)
+    try:
+        assert reopened.model_name == "m2" and reopened.reasoning_level == "high"
+    finally:
+        reopened.close()
+    app.handle_command("/think low")
+    assert load_settings(app.settings.config_path, workspace=workspace).models["m2"].reasoning == "low"
+
+
+def test_model_selection_cancel_and_failed_save_preserve_config(app, monkeypatch):
+    original = app.settings.config_path.read_text(encoding="utf-8")
+    graph = app.rt.graph
+    app.model_selector = lambda groups: None
+    app.handle_command("/model")
+    assert app.settings.config_path.read_text(encoding="utf-8") == original
+
+    def fail(*args, **kwargs):
+        raise OSError("无法写入配置")
+
+    monkeypatch.setattr("mimir.model_management.save_user_config", fail)
+    app.model_selector = lambda groups: ("m2", "high")
+    app.handle_command("/model")
+    assert app.rt.model_name == "m1" and app.rt.graph is graph
+    assert app.rt.reasoning_level == "off"
+    assert app.settings.config_path.read_text(encoding="utf-8") == original
+    assert "切换并保存模型失败" in out(app)
+
+
+@pytest.mark.parametrize("kind", ["model", "provider"])
+def test_delete_model_or_provider_updates_config_runtime_and_restart(app, workspace, monkeypatch, kind):
+    import yaml
+    from mimir.config import load_providers_and_models
+
+    raw = yaml.safe_load(app.settings.config_path.read_text(encoding="utf-8"))
+    raw["providers"] = {"Keep": {"protocol": "openai_compat"}, "Ariva": {"protocol": "responses"}}
+    raw["models"]["m1"]["provider_name"] = "Keep"
+    raw["models"]["m2"]["provider_name"] = "Ariva"
+    app.settings.config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    providers, models = load_providers_and_models(app.settings.config_path)
+    app.rt.reload_models(providers, models)
+    app.model_selector = lambda groups: ("m2", "high")
+    app.handle_command("/model")
+    app.run_turn("保留的历史")
+    history = app.rt.messages()
+    if kind == "model":
+        from mimir.select import ModelDeletion
+
+        app.model_selector = lambda groups: ModelDeletion("m2")
+        app.handle_command("/model")
+    else:
+        answers(monkeypatch, app, "n", "y")
+        app.handle_command("/provider delete Ariva")
+        assert "m2" in app.settings.models
+        app.handle_command("/provider delete Ariva")
+    assert list(app.settings.models) == ["m1"] and app.rt.model_name == "m1"
+    assert app.rt.messages() == history
+    reloaded = load_settings(app.settings.config_path, workspace=workspace)
+    assert reloaded.agent.default_model == "m1" and list(reloaded.models) == ["m1"]
+    assert ("Ariva" in reloaded.providers) is (kind == "model")
+    assert "Keep" in reloaded.providers
+    assert "已删除" in out(app)
+
+
+def test_delete_model_from_selector_prevents_removing_last_model(app):
+    from mimir.select import ModelDeletion
+
+    app.model_selector = lambda groups: ModelDeletion("m2")
+    app.handle_command("/model")
+    assert list(app.settings.models) == ["m1"]
+    app.model_selector = lambda groups: ModelDeletion("m1")
+    app.handle_command("/model")
+    assert list(app.settings.models) == ["m1"]
+    assert "至少保留一个模型" in out(app)
+
+
+def test_delete_failure_preserves_runtime_and_config(app, monkeypatch):
+    from mimir.model_management import delete_models
+
+    graph = app.rt.graph
+    original = app.settings.config_path.read_text(encoding="utf-8")
+
+    def fail(*args, **kwargs):
+        raise OSError("无法写入配置")
+
+    monkeypatch.setattr("mimir.model_management.save_user_config", fail)
+    with pytest.raises(OSError):
+        delete_models(app.rt, ["m1"])
+    assert app.rt.graph is graph and app.rt.model_name == "m1" and set(app.settings.models) == {"m1", "m2"}
+    assert app.settings.config_path.read_text(encoding="utf-8") == original
+
+
 def test_model_arg_deprecated_and_noninteractive_fallback(app, monkeypatch):
     # 放弃 /model <名称> 参数切换
     app.handle_command("/model m2")
     assert app.rt.model_name == "m1"
-    assert "已取消 /model <名称>" in out(app)
+    assert "使用 Delete 删除选中模型" in out(app)
+    app.handle_command("/model delete")
+    assert list(app.settings.models) == ["m1", "m2"]
+    assert "/model delete" not in app.completion_words()
 
     # 非 TTY 环境下退回按提供商分组的只读列表
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
@@ -459,6 +639,62 @@ def test_sessions_resume_and_delete(app, monkeypatch):
     app.handle_command(f"/delete {first}")
     assert first not in [s.thread_id for s in app.rt.store.list(10)]
     assert app.rt.thread_id != first  # 删的是当前会话，自动开新会话
+
+
+@pytest.mark.parametrize("delete_current", [False, True])
+def test_delete_cascades_subagents_and_preserves_other_sessions_and_usage(app, monkeypatch, delete_current):
+    from langchain_core.messages import AIMessage, HumanMessage
+    from mimir.tools._common import sanitize_filename_part
+
+    app.run_turn("待删除的会话")
+    parent = app.rt.thread_id
+    app.handle_command("/new")
+    app.run_turn("保留的会话")
+    other = app.rt.thread_id
+    threads = {}
+    for thread_id in (parent, other):
+        children = []
+        for agent_id in ("a1b2c3d4", "b1c2d3e4"):
+            child = f"sub:{thread_id}:{agent_id}"
+            children.append(child)
+            app.rt.store.save_subagent_run(thread_id, agent_id, agent_name="explore", description="调研", model="fast")
+            config = {"configurable": {"thread_id": child}}
+            result = app.rt.graph.invoke({"messages": [HumanMessage("子任务")]}, config)
+            app.rt.transcript.sync(child, result["messages"], profile="explore", model_id="fast")
+            app.rt.usage.record(thread_id, [AIMessage("子回复", id=child, usage_metadata={
+                "input_tokens": 10, "output_tokens": 2, "total_tokens": 12,
+            })], profile="explore", model_id="fast")
+        threads[thread_id] = [thread_id, *children]
+        for tid in threads[thread_id]:
+            path = app.settings.tools.shell_output_dir / sanitize_filename_part(tid) / "call.log"
+            path.parent.mkdir(parents=True)
+            path.write_text("完整工具输出", encoding="utf-8")
+
+    app.handle_command("/sessions")
+    assert {session.thread_id for session in app.listing} == {parent, other}
+    if delete_current:
+        app.handle_command(f"/resume {parent}")
+    answers(monkeypatch, app, "n", "y")
+    app.handle_command(f"/delete {parent}")
+    assert len(app.rt.store.list_subagent_runs(parent)) == 2
+    assert all(app.rt.transcript.path(tid).exists() for tid in threads[parent])
+    app.handle_command(f"/delete {parent}")
+    assert app.rt.store.find(parent) == []
+    assert app.rt.store.list_subagent_runs(parent) == []
+    assert len(app.rt.store.list_subagent_runs(other)) == 2
+    assert not (app.rt.transcript.dir / f"{parent}.subagents").exists()
+    for tid in threads[parent]:
+        assert app.rt.store.checkpointer.get_tuple({"configurable": {"thread_id": tid}}) is None
+        assert not app.rt.transcript.path(tid).exists()
+        assert not (app.settings.tools.shell_output_dir / sanitize_filename_part(tid)).exists()
+    for tid in threads[other]:
+        assert app.rt.store.checkpointer.get_tuple({"configurable": {"thread_id": tid}}) is not None
+        assert app.rt.transcript.path(tid).exists()
+        assert (app.settings.tools.shell_output_dir / sanitize_filename_part(tid) / "call.log").exists()
+    assert app.rt.usage.by_model(thread_id=parent)[0].usage.calls == 2
+    assert app.rt.thread_id != parent
+    if not delete_current:
+        assert app.rt.thread_id == other
 
 
 def test_delete_session_with_running_background_preserves_records_and_logs(app, monkeypatch):
@@ -783,6 +1019,17 @@ def test_approval_panel_new_file_content_not_colored_as_diff(app):
 def test_approval_panel_run_shell_unchanged(app):
     text = _render(app, app.approval_panel({"tool": "run_shell", "args": {"command": "echo hi"}}))
     assert "命令：" in text and "echo hi" in text
+
+
+@pytest.mark.parametrize("description", ["跑单元测试", "检查 [bold] 标记"])
+def test_subagent_approval_panel_displays_source_as_literal_text(app, description):
+    app.console.width = 160
+    text = _render(app, app.approval_panel({
+        "tool": "run_shell", "args": {"command": "python -m pytest", "description": "执行测试"},
+        "subagent": {"agent": "general", "agent_id": "a1b2c3d4", "description": description},
+    }))
+    assert f"[子智能体: general · {description}]" in text
+    assert "run_shell" in text and "python -m pytest" in text
 
 
 @pytest.mark.parametrize("kind,required,warning", [

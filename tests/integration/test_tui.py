@@ -6,8 +6,11 @@ import json
 import re
 import threading
 import time
+from dataclasses import replace
 
 import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -16,6 +19,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.utils import get_cwidth
 
 from mimir import cli as cli_mod
+from mimir import turn
 from mimir.agent import AgentRuntime
 from mimir.cli import AgentCLI, banner_renderable
 from mimir.config import load_settings
@@ -116,6 +120,112 @@ def send(text, n):
         pipe.send_text(text + "\r")
         assert ui.wait_idle(n), f"第 {n} 条输入没有处理完"
     return step
+
+
+def seed_child_view(cli, agent_id, description, *, parent_id=None):
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    parent = parent_id or cli.rt.thread_id
+    cli.rt.store.save_subagent_run(parent, agent_id, agent_name="explore", description=description,
+                                  model="m1", status="completed", input_tokens=100, output_tokens=20)
+    messages = [HumanMessage("独立子任务说明"), tool_call("read_file", {"path": "module.py"}),
+                ToolMessage("完整工具结果" * 100, tool_call_id="call_1", name="read_file"),
+                AIMessage(f"{description} 最终结论 END_OF_CHILD")]
+    cli.rt.graph.update_state({"configurable": {"thread_id": f"sub:{parent}:{agent_id}"}},
+                              {"messages": messages}, as_node="agent")
+
+
+def test_left_selects_child_enter_opens_view_and_escape_restores_main_draft(cli):
+    seed_child_view(cli, "a1b2c3d4", "第一个子任务")
+    seed_child_view(cli, "b1c2d3e4", "第二个子任务")
+    seed_child_view(cli, "deadbeef", "其他会话内容", parent_id="other-parent")
+
+    def browse(ui, pipe):
+        pipe.send_text("草稿\x1b[D")
+        assert wait_for(lambda: ui.buffer.cursor_position == 1)
+        assert ui.agent_browser is None
+        pipe.send_text("\x01\x1b[D")
+        assert wait_for(lambda: ui.agent_browser is not None and ui.agent_browser.loaded)
+        assert len(ui.agent_browser.runs) == 2
+        assert "其他会话" not in ui.agent_browser.body_text()
+        assert ui.app.layout.current_control is ui.browser_control
+        pipe.send_text("\x1b[B\r")
+        assert wait_for(lambda: ui.agent_browser.agent_id == "b1c2d3e4" and ui.agent_browser.messages)
+        assert "第二个子任务" in plain(ui.agent_browser.title())
+        assert "完整工具结果" * 100 in ui.agent_browser.body_text()
+        assert "END_OF_CHILD" in ui.agent_browser.body_text()
+        pipe.send_text("\x1b[F")
+        assert wait_for(lambda: ui.agent_browser.cursor > 0)
+        pipe.send_text("\x1b[H")
+        assert wait_for(lambda: ui.agent_browser.cursor == 0)
+        pipe.send_text("\x1b")
+        assert wait_for(lambda: ui.agent_browser is None)
+        assert ui.buffer.text == "草稿" and ui.buffer.cursor_position == 0
+        assert ui.app.layout.current_control is ui.input_window.content
+        pipe.send_text("\x05\x15")
+        assert wait_for(lambda: ui.buffer.text == "")
+        pipe.send_text("返回主会话\r")
+        assert ui.wait_idle(1)
+
+    text = drive(cli, browse)
+    assert "来自 m1" in text
+    assert "END_OF_CHILD" not in text
+    assert cli.rt.model_name == "m1" and all("END_OF_CHILD" not in str(m.content) for m in cli.rt.messages())
+
+
+def test_child_view_refreshes_while_running_and_yields_to_approval(cli, model, monkeypatch, workspace):
+    gate = threading.Event()
+
+    def write_after_wait(messages):
+        assert gate.wait(10)
+        return tool_call("write_file", {"path": "child-view.txt", "content": "完成"})
+
+    child = ScriptedChatModel(script=[write_after_wait, "子任务已完成"])
+    monkeypatch.setattr(cli.rt, "create_subagent_llm", lambda *args, **kwargs: child)
+    model.script = [tool_call("subagent", {"agent": "general", "description": "实时子任务", "prompt": "写入结果"}),
+                    "主任务已完成"]
+
+    def interact(ui, pipe):
+        pipe.send_text("执行子任务\r")
+        assert wait_for(lambda: len(ui.subagents) == 1)
+        pipe.send_text("\x1b[D")
+        assert wait_for(lambda: ui.agent_browser is not None and ui.agent_browser.loaded)
+        pipe.send_text("\r")
+        assert wait_for(lambda: ui.agent_browser.agent_id is not None and ui.agent_browser.messages)
+        assert "运行中" in plain(ui.agent_browser.title())
+        assert not cli._runner.cancelled
+        gate.set()
+        assert wait_for(lambda: ui.approval is not None)
+        assert ui.agent_browser is None and ui.approval.subagent["agent"] == "general"
+        pipe.send_text("1")
+        assert ui.wait_idle(1)
+        assert wait_for(lambda: not ui.running)
+        pipe.send_text("\x1b[D")
+        assert wait_for(lambda: ui.agent_browser is not None and ui.agent_browser.loaded)
+        pipe.send_text("\r")
+        assert wait_for(lambda: "子任务已完成" in ui.agent_browser.body_text())
+        assert "已完成" in plain(ui.agent_browser.title())
+        pipe.send_text("\x1b[C")
+        assert wait_for(lambda: ui.agent_browser is None)
+
+    try:
+        text = drive(cli, interact)
+    finally:
+        gate.set()
+    assert (workspace / "child-view.txt").exists()
+    assert "主任务已完成" in text
+
+
+def test_empty_child_selector_returns_without_changing_input(cli):
+    def browse(ui, pipe):
+        pipe.send_text("\x1b[D")
+        assert wait_for(lambda: ui.agent_browser is not None and ui.agent_browser.loaded)
+        assert "暂无子智能体" in ui.agent_browser.body_text()
+        pipe.send_text("\r\x1b")
+        assert wait_for(lambda: ui.agent_browser is None)
+        assert ui.buffer.text == ""
+
+    drive(cli, browse)
 
 
 # ---------------- 纯函数 ----------------
@@ -411,6 +521,299 @@ def test_approval_keeps_draft(cli, model):
     text = drive(cli, step)
     assert seen["draft"] == "草稿"
     assert "└ 已允许" in text
+
+
+@pytest.mark.parametrize("action", ["allow", "always", "feedback", "escape", "exit"])
+def test_child_approval_uses_bottom_panel_and_keeps_input_during_worker_events(cli, model, workspace, action):
+    gate = threading.Event()
+    decisions = []
+    source = {"agent": "general", "agent_id": "a1b2c3d4", "description": "写入子任务结果"}
+
+    @tool
+    def child_step() -> str:
+        """通过本轮审批通道写入测试文件。"""
+        bridge = cli.rt.tool_ctx.turn_bridge
+        decision, always = bridge.request_approval({
+            "tool": "write_file", "args": {"path": "child.txt", "content": "完成"}, "subagent": source,
+        })
+        decisions.append((decision, always))
+        if decision["approved"]:
+            (workspace / "child.txt").write_text("完成", encoding="utf-8")
+        return "已处理子任务"
+
+    cli.rt.tools.append(child_step)
+    cli.rt.switch_model(cli.rt.model_name)
+
+    def dispatch(messages):
+        assert gate.wait(10)
+        return tool_call("child_step", {})
+
+    model.script = [dispatch, "子任务结束"]
+    seen = {}
+
+    def interact(ui, pipe):
+        pipe.send_text("执行子任务\r")
+        pipe.send_text("保留的草稿")
+        assert wait_for(lambda: ui.buffer.text == "保留的草稿")
+        gate.set()
+        assert wait_for(lambda: ui.approval is not None)
+        assert ui.approval.subagent == source
+        assert "[子智能体: general · 写入子任务结果]" in plain(ui._approval_lines()[0])
+        assert ui.buffer.text == ""
+        pipe.send_text("\x1b[B")
+        assert wait_for(lambda: ui.approval.selected == 1)
+        pipe.send_text("请缩小修改范围")
+        assert wait_for(lambda: ui.buffer.text == "请缩小修改范围")
+        focus = ui.app.layout.current_control
+        cli.rt.tool_ctx.turn_bridge.emit_event(turn.Status("子任务状态刷新"))
+        assert wait_for(lambda: ui.status == "子任务状态刷新")
+        progress = turn.SubagentProgress("running-child", "b1c2d3e4", "explore", "并行调研", 2, 'grep "token"')
+        bridge = cli.rt.tool_ctx.turn_bridge
+        thread = threading.Thread(target=lambda: bridge.emit_event(progress), daemon=True)
+        thread.start()
+        thread.join(5)
+        assert wait_for(lambda: len(ui.subagents) == 1)
+        assert "并行调研" in plain(ui._subagent_lines()[0])
+        assert "[子智能体: general · 写入子任务结果]" in plain(ui._approval_lines()[0])
+        assert ui.approval.selected == 1 and ui.app.layout.current_control is focus
+        assert ui.buffer.text == "请缩小修改范围"
+        if action == "exit":
+            ui.exit_threadsafe()
+            return
+        if action in {"allow", "always"}:
+            pipe.send_text("\x15")  # Ctrl+U 清空反馈，再按数字选择
+            assert wait_for(lambda: ui.buffer.text == "")
+            pipe.send_text("1" if action == "allow" else "2")
+        else:
+            pipe.send_text("\r" if action == "feedback" else "\x1b")
+        assert ui.wait_idle(1)
+        seen["draft"] = ui.buffer.text
+
+    text = drive(cli, interact)
+    assert "[子智能体: general · 写入子任务结果]" in text
+    assert (workspace / "child.txt").exists() is (action in {"allow", "always"})
+    assert ("write_file" in cli.rt.approval.session_allowed) is (action == "always")
+    assert len(decisions) == 1
+    if action == "feedback":
+        assert decisions[0] == ({"approved": False, "feedback": "请缩小修改范围"}, False)
+    elif action in {"escape", "exit"}:
+        assert decisions[0] == ({"approved": False}, False)
+    if action != "exit":
+        assert seen["draft"] == "保留的草稿"
+    assert cli.rt.tool_ctx.turn_bridge is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_parallel_subagent_progress_receipts_and_agents_command(cli, model, workspace, monkeypatch, streaming):
+    cli.settings.cli.stream = streaming
+    barrier = threading.Barrier(3)
+    gate = threading.Event()
+    child_lock = threading.Lock()
+    children = []
+    for index in range(3):
+        (workspace / f"module-{index}.py").write_text(f"value = {index}\n", encoding="utf-8")
+    calls = tool_calls(*(("subagent", {"agent": "explore", "prompt": f"读取模块 {index}",
+                                      "description": f"调研模块{index}"}, f"dispatch-{index}") for index in range(3)))
+    calls.usage_metadata = {"input_tokens": 40, "output_tokens": 20, "total_tokens": 60}
+    final = AIMessage("主智能体已汇总三个模块", usage_metadata={
+        "input_tokens": 50, "output_tokens": 10, "total_tokens": 60,
+    })
+    model.script = [calls, final]
+
+    def create_child(*args, **kwargs):
+        with child_lock:
+            index = len(children)
+            children.append(index)
+
+        def finish(messages):
+            barrier.wait(5)
+            assert gate.wait(10)
+            return AIMessage(f"子结论 {index}", usage_metadata={
+                "input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100,
+            })
+
+        return ScriptedChatModel(script=[tool_call("read_file", {"path": f"module-{index}.py"}), finish])
+
+    monkeypatch.setattr(cli.rt, "create_subagent_llm", create_child)
+    seen = {}
+
+    def inspect_progress(ui, pipe):
+        pipe.send_text("并行调研三个模块\r")
+        try:
+            assert wait_for(lambda: len(ui.subagents) == 3
+                            and all(event.step == 1 for event, _ in ui.subagents.values()))
+            lines = ui._subagent_lines()
+            assert len(lines) == 3 and ui._region_heights()["subagents"] == 3
+            text = "\n".join(plain(line) for line in lines)
+            for index in range(3):
+                assert f"调研模块{index}" in text
+            assert "第 1 步" in text and "s）" in text
+            assert sum(ui._region_heights().values()) + ui._input_height() + 3 <= 30
+        finally:
+            gate.set()
+        assert ui.wait_idle(1)
+        assert wait_for(lambda: not ui.subagents and not ui.running)
+        assert ui._subagent_lines() == []
+        seen["context"] = ui.footer_state.context
+        assert [message.content for message in cli.rt.messages() if message.type == "ai"][-1] == final.content
+        runs = cli.rt.store.list_subagent_runs(cli.rt.thread_id)
+        seen["ids"] = [run.agent_id for run in runs]
+        pipe.send_text("/agents\r")
+        assert ui.wait_idle(2)
+        pipe.send_text(f"/agents {runs[0].agent_id}\r")
+        assert ui.wait_idle(3)
+
+    text = drive(cli, inspect_progress)
+    assert seen["context"] == (60, 128000)
+    assert text.count("● subagent(explore:") == 3
+    for agent_id in seen["ids"]:
+        assert text.count(f"[explore #{agent_id}]") == 1
+    assert "↑ 1.0k ↓ 100" in text and "主智能体已汇总三个模块" in text
+    assert sum(text.count(f"子结论 {index}") for index in range(3)) == 4
+    assert "可用子智能体角色" in text and "当前会话子智能体运行记录" in text
+    assert "最近对话摘要" in text and "明文记录已关闭" in text
+    assert "调用失败" not in text and "命令执行失败" not in text
+
+
+@pytest.mark.parametrize("keys,status", [("1", "completed"), ("\x1b", "interrupted")])
+def test_general_subagent_approval_and_progress_finish_together(cli, model, workspace, monkeypatch, keys, status):
+    child = ScriptedChatModel(script=[
+        tool_call("write_file", {"path": "child-result.txt", "content": "子任务结果"}), "文件已写入",
+    ])
+    monkeypatch.setattr(cli.rt, "create_subagent_llm", lambda *args, **kwargs: child)
+    model.script = [tool_call("subagent", {
+        "agent": "general", "prompt": "写入结果文件", "description": "写入结果",
+    }), "主汇总"]
+    seen = {}
+
+    def approve(ui, pipe):
+        pipe.send_text("执行可写子任务\r")
+        assert wait_for(lambda: ui.approval is not None)
+        assert ui.approval.subagent["agent"] == "general"
+        assert wait_for(lambda: len(ui.subagents) == 1
+                        and "等待审批" in next(iter(ui.subagents.values()))[0].activity)
+        seen["id"] = ui.approval.subagent["agent_id"]
+        pipe.send_text(keys)
+        assert ui.wait_idle(1)
+        assert wait_for(lambda: not ui.subagents and not ui.running and ui.approval is None)
+        assert ui._subagent_lines() == []
+
+    text = drive(cli, approve)
+    assert (workspace / "child-result.txt").exists() is (status == "completed")
+    assert cli.rt.store.get_subagent_run(cli.rt.thread_id, seen["id"]).status == status
+    assert f"[general #{seen['id']}]" in text
+    assert ("已中断本轮回答" in text) is (status == "interrupted")
+
+
+@pytest.mark.parametrize("count", [1, 3, 4, 6])
+def test_subagent_progress_reserves_four_lines_and_collapses(cli, count):
+    ui = FixedInputUI(cli, output=RecordingOutput(rows=30, columns=140))
+    progress = [turn.SubagentProgress(f"call-{i}", f"{i:08x}", "explore", f"调研模块{i}", 2, 'grep "token"')
+                for i in range(count)]
+    for event in progress:
+        ui.update_subagent(event)
+    assert len(ui._subagent_lines()) == min(count, 4)
+    assert ui._region_heights()["subagents"] == min(count, 4)
+    if count > 4:
+        assert "另有 3 个子智能体运行中" in plain(ui._subagent_lines()[-1])
+    ui.update_subagent(replace(progress[0], step=3, activity='read_file "module.py"'))
+    assert "第 3 步" in plain(ui._subagent_lines()[0])
+    for event in progress:
+        ui.update_subagent(replace(event, done=True))
+    assert ui._subagent_lines() == [] and ui._region_heights()["subagents"] == 0
+
+
+def test_subagent_narrow_line_preserves_step_and_elapsed_and_partial_done(cli):
+    ui = FixedInputUI(cli, output=RecordingOutput(rows=24, columns=60))
+    p1 = turn.SubagentProgress("c1", "ed6fa37f", "explore", "审阅Windows打包需求文档细节", 3,
+                               '思考中 · 刚完成 read_file "prs/2026-11-30_win-binary-packaging.md"')
+    p2 = turn.SubagentProgress("c2", "9e8f6921", "explore", "审阅工具实施计划", 2, 'grep "token"')
+    ui.update_subagent(p1)
+    ui.update_subagent(p2)
+    lines = ui._subagent_lines()
+    assert len(lines) == 2
+    first_plain = plain(lines[0])
+    assert get_cwidth(first_plain) <= 60
+    assert "第 3 步" in first_plain and "s）" in first_plain
+
+    # 并发批次里先完成的项保留为 ✓，直到整批全部完成才一起收起
+    ui.update_subagent(replace(p1, done=True, activity="已完成", elapsed_ms=12_000))
+    lines = ui._subagent_lines()
+    assert len(lines) == 2
+    assert "✓" in plain(lines[0]) and "12s）" in plain(lines[0])
+    assert "◐" in plain(lines[1])
+    ui.update_subagent(replace(p2, done=True, activity="已完成", elapsed_ms=18_000))
+    assert ui._subagent_lines() == []
+
+
+def test_agents_command_runs_immediately_during_active_turn(cli, model, workspace, monkeypatch):
+    """回答期间输入 /agents 与 /agents <序号|前缀> 立即输出实时状态，不排队等本轮结束。"""
+    (workspace / "doc.md").write_text("重要内容\n", encoding="utf-8")
+    entered = threading.Event()
+    release = threading.Event()
+
+    def after_read(msgs):
+        entered.set()
+        assert release.wait(10)
+        return "子调研完成"
+
+    child = ScriptedChatModel(script=[tool_call("read_file", {"path": "doc.md"}), after_read])
+    monkeypatch.setattr(cli.rt, "create_subagent_llm", lambda *args, **kwargs: child)
+    model.script = [tool_call("subagent", {
+        "agent": "explore", "prompt": "查看 doc.md", "description": "实时查看测试",
+    }), "主总结完成"]
+
+    def interact(ui, pipe):
+        pipe.send_text("启动一个子智能体\r")
+        try:
+            assert entered.wait(10)
+            assert wait_for(lambda: len(ui.subagents) == 1
+                            and "刚完成 read_file" in next(iter(ui.subagents.values()))[0].activity)
+            pipe.send_text("/agents\r")
+            assert wait_for(lambda: ui._submitted == 2 and ui._outstanding == 1)
+            pipe.send_text("/agents 1\r")
+            assert wait_for(lambda: ui._submitted == 3 and ui._outstanding == 1)
+        finally:
+            release.set()
+        assert ui.wait_idle(3)
+
+    text = drive(cli, interact)
+    assert "实时查看测试" in text
+    assert "运行中 · 思考中" in text
+    assert "工具(read_file)" in text
+    assert "主总结完成" in text
+
+
+@pytest.mark.parametrize("rows,columns", [(30, 100), (12, 32), (7, 20)])
+@pytest.mark.parametrize("interaction", ["approval", "question"])
+def test_subagent_progress_with_interaction_fits_terminal_and_preserves_input(cli, rows, columns, interaction):
+    import concurrent.futures
+
+    ui = FixedInputUI(cli, output=RecordingOutput(rows=rows, columns=columns))
+    ui.update_todos([{"content": "待做任务", "status": "pending"}] * 8)
+    ui.feed("text", "流式输出\n" * 20)
+    ui.append_tool_output("shell", "实时输出\n" * 8)
+    ui.pending.extend(["排队消息"] * 3)
+    ui.buffer.document = Document("原草稿")
+    future = concurrent.futures.Future()
+    if interaction == "approval":
+        ui._open_approval({"tool": "write_file", "subagent": {"agent": "general", "description": "修改"}}, future)
+        ui.move_choice(1)
+    else:
+        ui._open_question(QUESTION, future)
+    ui.buffer.document = Document("用户反馈")
+    focus = ui.app.layout.current_control
+    for index in range(6):
+        ui.update_subagent(turn.SubagentProgress(f"c{index}", f"{index:08x}", "explore", "很长的描述" * 6, 3, "思考中"))
+    assert sum(ui._region_heights().values()) + ui._input_height() + 3 <= rows
+    assert ui._interaction_lines() and ui.app.layout.current_control is focus
+    assert ui.buffer.text == "用户反馈" and ui._stash.text == "原草稿"
+    if interaction == "approval":
+        assert ui.approval.selected == 1
+    for line in [*ui._subagent_lines(), *ui._interaction_lines()]:
+        assert get_cwidth(plain(line)) <= columns
+    if rows == 30:
+        assert len(ui._subagent_lines()) == 4
 
 
 def test_approval_letters_go_to_feedback(cli, model, workspace):
@@ -973,7 +1376,18 @@ def test_tui_in_chat_provider_add_and_grouped_model_selector(cli, monkeypatch):
         assert cli.rt.reasoning_level == "medium"
         assert wait_for(lambda: "deepseek-chat · 推理 medium" in plain(ui._footer_fragments()))
 
+        # 3. 在分组模型选择器中按 Delete 删除当前模型并回退到 m1
+        selector_entered.clear()
+        pipe.send_text("/model\r")
+        assert selector_entered.wait(5)
+        time.sleep(0.1)
+        pipe.send_text("\x1b[3~")
+        assert ui.wait_idle(2)
+        assert cli.rt.model_name == "m1"
+        assert "deepseek-chat" not in cli.settings.models
+
     text = drive(cli, add_and_switch)
     assert "已添加提供商 中转站A" in text
     assert "已切换到 deepseek-chat" in text
+    assert "已删除模型 deepseek-chat，当前模型：m1" in text
     assert "sk-tui-secret" not in text
