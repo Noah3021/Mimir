@@ -95,12 +95,13 @@ Esc 返回 · Ctrl+C 取消
 | `/resume <序号或ID>` | 恢复会话 |
 | `/delete <序号或ID>` | 删除会话 |
 | `/history [条数]` | 当前会话记录（如 `/history 20` 只看最近 20 条，省略则显示全部） |
-| `/provider [add]` | 查看提供商列表，或添加新的模型提供商（热重载生效） |
-| `/model` | 按提供商分组选择模型并调整推理强度（`↑↓` 选模型、`←→` 调推理、`Enter` 切换，保留上下文） |
+| `/provider [add\|delete 名称]` | 查看、添加或删除模型提供商（添加/删除后热重载生效） |
+| `/model` | 按提供商分组选择模型并调整推理强度（`↑↓` 选模型、`←→` 调推理、`Enter` 切换、`Delete` 立即删除选中模型） |
 | `/think [级别]` | 查看/设置推理强度（按模型分别记忆） |
 | `/usage` | Token 用量与缓存命中率 |
 | `/tools` | 可用工具 |
 | `/todos` | 查看当前会话的任务清单 |
+| `/agents [ID\|前缀\|序号] [all]` | 查看可用角色、当前会话的子任务记录，或指定子任务的对话摘要与 JSONL 路径（回答期间即时生效） |
 | `/tasks` | 查看后台任务、运行状态和启动目录 |
 | `/tasks kill <ID>` | 结束指定后台任务及其子进程 |
 | `/approve on\|off` | 开关危险操作确认 |
@@ -108,7 +109,9 @@ Esc 返回 · Ctrl+C 取消
 | `/clear` | 清屏 |
 | `/exit` 或 `退出` | 退出 |
 
-输入时 `Esc+Enter` 换行，`Esc` 中断当前回答，`Shift+Tab` 开关危险操作确认（和 `/approve` 等价，仅在空闲时可切换），连按两次 `Ctrl+C` 退出。
+在 `/model` 选择器中按 `Delete` 会立即删除当前选中的模型；若删除当前运行模型，会切换到可用的替代模型。至少保留一个模型，因此最后一个模型不能删除。
+
+输入时 `Esc+Enter` 换行，`Esc` 中断当前回答，`←`（行首）切换查看子智能体列表与独立对话（`→` 或 `Esc` 返回主对话），`Shift+Tab` 开关危险操作确认（和 `/approve` 等价，仅在空闲时可切换），连按两次 `Ctrl+C` 退出。
 
 ## 配置说明
 
@@ -130,6 +133,7 @@ models:
 - `agent`：名称、默认模型、系统提示词（支持 `{date}` `{workspace}` 等占位符；每个会话只渲染一次，以便命中提示词缓存）、单轮最大步数、连接中断自动重试次数（`stream_retries`，默认 5）。
   - `agent.context`：上下文窗口管理，见下文“上下文管理”。
   - `agent.project`：项目说明文件和 git 状态，见下文“项目说明（MIMIR.md）”。
+  - `agent.subagents`：子智能体配置，`max_steps` 默认 25，必须为 1..100 的正整数；`models` 默认 `{}`，保存角色名到模型 profile 名的映射。自定义角色格式见下文“子智能体”与“扩展”。
 - `models`：任意多个模型，`provider` 可选 `openai`（含 Gemini 及其他 OpenAI 兼容接口）/ `deepseek` / `anthropic`；值可用 `${ENV}` / `${ENV:默认值}` 引用环境变量；`context_window` 可单独设置窗口大小；额外字段（如 `use_responses_api`、`extra_body`）原样传给对应的模型类。
 - `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、`search.ripgrep`（`glob` / `grep` 使用的 ripgrep：`auto` 默认，优先用程序自带的 rg，找不到再用 PATH 里的；也可填路径或 PATH 命令名；`off` 只用内置实现，找不到时会打警告并自动退回内置实现）、`shell`（`executable` 默认 `auto`，Windows 优先 Git Bash、其次 PowerShell / cmd，`null` 同 `auto`，想用 cmd 请显式填 `cmd.exe`；`timeout` 仅用于前台；`max_background` 为后台运行数量上限，默认 4，必须为正整数；`env_passthrough` 允许透传给子进程的敏感变量名；`output_dir` 保存前台超长输出与后台完整日志；`blocked_patterns` 危险片段黑名单）。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
 - `tools.web`：联网工具开关 `enabled`、是否允许读取内网地址 `allow_private_network`、网页域名黑名单 `blocked_domains`，以及搜索后端 `search.provider` 和 Key 引用 `search.api_key`，用法见下文。
@@ -189,6 +193,8 @@ tools:
 
 记录类型：`user`（输入）、`assistant`（回复正文、推理、工具调用、token 用量 `usage`、模型）、`tool`（工具结果）。每条都带 `timestamp`、`session_id`、`message_id`、`cwd`。恢复旧会话时，启用记录前的历史消息会在下一轮补写，并标记 `"backfilled": true`。
 
+子智能体会话使用 `sub:<父会话ID>:<agent_id>` 作为 checkpoint 会话 ID，元数据保存在独立的 `subagent_runs` 表，明文记录写入 `transcripts/<工作目录名>/<父会话ID>.subagents/<agent_id>.jsonl`。`/delete` 删除父会话时一并清理子 checkpoint、元数据、明文记录和工具落盘输出，历史用量统计保留。
+
 ## 工具
 
 | 工具 | 说明 | 默认需确认 |
@@ -207,6 +213,7 @@ tools:
 | `kill_shell` | 结束本次 Mimir 启动的后台任务进程树，返回最后输出 | |
 | `todo_write` | 多步任务的任务清单（整体替换），终端里显示进度 | |
 | `ask_user` | 需要你做决定时给出选项让你选择，也可自己输入 | |
+| `subagent` | 派发独立子任务或传入 `resume` 继续追问；只读角色可并行，可写角色按顺序执行 | 子工具按原规则确认 |
 | `web_fetch` | 读取网页，HTML 转 Markdown；完整显示 URL，超长 URL 或查询参数触发确认 | 按参数 |
 | `web_search` | Tavily 搜索，返回标题、链接和摘要；配置后启用 | |
 
@@ -220,6 +227,18 @@ tools:
 - 清单有未完成项、连续多次工具调用没有更新时，会提醒助手一次；间隔由 `agent.todo_nudge_calls` 设置（默认 10）。
 - 助手需要你做决定时用 `ask_user` 提问：方向键或数字键选择，多选用空格勾选、回车提交，也可选“其他”自己输入；`Esc` 表示不回答并结束本轮。逐行模式输入序号（多选用逗号分隔）。`-p` 单次模式和管道输入不会等待回答，助手会自行假设并说明。
 - 助手一次发出多个读文件、本地搜索、网页抓取或联网搜索调用时会并行执行（最多 8 个），写文件和命令仍按顺序执行。
+
+### 子智能体
+
+可以要求助手“同时调研三个模块并汇总结论”，或“派一个独立子任务修改文件并运行测试”。内置 `explore` 用于只读搜索，`plan` 用于只读方案设计，`general` 用于修改和前台命令执行。互不依赖的只读子任务会在同一次回复中并行派发与多线程执行，可写子任务按顺序串行执行；每个子任务有独立上下文，主对话只接收最终结论。返回的 `agent_id` 可用于后续续聊，主会话的模型配置热更新后，新派发的子任务会使用最新配置。
+
+TUI 在动态区展示角色、ID、任务简述、当前活动、步数与耗时，最多占四行（超出的任务以数量提示，窄终端优先保留步数与耗时）；同一并行批次的任务会在全部结束后自动收起，并在消息区显示状态、ID、步数、Token、耗时与结论预览；逐行模式显示派发和完成回执。审批时，底部标题标注子智能体来源，进度刷新保留当前选择和输入草稿。
+
+在 TUI 输入框行首按 `←` 可打开子智能体选择列表（`↑↓` 选择、`Enter` 进入独立对话视图并支持 `↑↓`/`PgUp`/`PgDn`/`Home`/`End` 滚动，按 `→` 或 `Esc` 返回主对话）；浏览期间主任务继续运行，子智能体状态和对话内容自动刷新。
+
+输入 `/agents` 查看角色来源、权限、绑定模型、推理强度、步数上限、加载警告及当前会话的子任务记录（含运行中实时活动）；`/agents <ID|前缀|序号> [all]` 查看最近 20 条或全部对话摘要及 JSONL 路径，在 TUI 回答期间输入 `/agents` 会立即执行而不排队。自定义角色从用户级 `~/.mimir/agents/*.md` 与项目级 `.mimir/agents/*.md` 加载，项目级定义优先。用量计入 `/usage` 和本轮合计，底部上下文进度条继续反映主会话最近一次模型调用。
+
+可在 `agent.subagents.models` 中按角色指定模型 profile；未指定时跟随当前会话模型。角色 Frontmatter 中的 `model` 设置优先级更高。子智能体的 `max_steps` 可在 `agent.subagents.max_steps` 设置默认值，也可在角色 Frontmatter 中单独覆盖，范围为 1..100。
 
 ### 后台命令
 
@@ -265,8 +284,12 @@ Mimir/
     ├── __main__.py          # 支持 python -m mimir
     ├── default_config.yaml  # 默认配置（含联网工具设置）
     ├── config.py            # 配置加载：默认配置 + 用户配置合并、环境变量插值
+    ├── frontmatter.py       # Markdown YAML Frontmatter 解析
+    ├── subagents.py         # 子智能体角色加载、执行器、subagent 工具与 /agents 展示
+    ├── subagent_ui.py       # TUI 子智能体选择列表与独立对话浏览视图（← / → 切换）
     ├── providers.py         # 接口协议（OpenAI 兼容 / Responses / Anthropic）、获取模型列表
-    ├── select.py            # 方向键单选/多选组件，mimir init 的模型勾选+配置一体化界面
+    ├── model_management.py  # 模型选择持久化与模型、提供商配置删除
+    ├── select.py            # 方向键选择组件：配置向导、分组模型切换与删除
     ├── onboarding.py        # mimir init / --import / doctor
     ├── llm.py               # 模型创建
     ├── usage.py             # token 用量统计
@@ -290,6 +313,32 @@ Mimir/
 
 - **新增工具**：在 `mimir/tools/` 下用 `@tool` 编写，用 `set_meta` 标注是否只读（写文件的工具还可以提供审批预览函数），并在 `tools/__init__.py` 的 `build_tools` 中注册。可预期的失败用 `fail("…")` 返回，不要抛异常。
 - **新增提供商 / 模型**：在对话内运行 `/provider add`（热重载生效），或在终端运行 `mimir init`，也可手动编辑 `~/.mimir/config.yaml`。
+
+### 子智能体角色加载 API
+
+`mimir.subagents.load_subagent_specs(workspace, home)` 返回角色字典与加载警告列表，`home` 为 `MIMIR_HOME`（默认 `~/.mimir`）。角色按“内置 → `<home>/agents/*.md` → `<workspace>/.mimir/agents/*.md`”加载，同名时后者覆盖前者。格式错误的文件跳过并记录警告，保留原有同名角色。
+
+内置 `explore` 和 `plan` 使用 `readonly` 工具预设，默认步数分别为 25、30；`general` 使用 `all` 预设，默认步数 40。自定义角色的 Markdown 正文作为系统提示词，Frontmatter 示例：
+
+```markdown
+---
+name: reviewer
+description: 只读审查代码变更并给出文件位置与证据
+tools: [read_file, glob, grep]
+model: inherit
+reasoning: medium
+max_steps: 25
+---
+阅读相关代码，给出结论与准确的路径:行号；信息不足时说明缺少什么。
+```
+
+`name` 缺省取文件名，仅允许字母、数字、`_`、`-`；`description` 与正文必须非空。`tools` 支持 `readonly`（默认）、`all` 或工具名列表；`model` 默认为 `inherit`；`reasoning` 可选 `off/low/medium/high/xhigh`；自定义角色的 `max_steps` 缺省为 25，范围 1..100。
+
+### 子智能体运行期钩子
+
+`TurnRunner` 每轮将 `TurnBridge` 挂载到 `ToolContext.turn_bridge`，结束时卸载。工具执行期间可调用 `request_approval(value)` 复用主界面的审批回调；`value.subagent` 携带 `agent`、`agent_id`、`description` 时，CLI 详情和 TUI 底部审批标题显示 `[子智能体: 角色 · 任务简述]`。
+
+审批请求串行处理。“本次运行始终允许”对本轮后续子请求即时生效，主审批策略在本轮结束后统一更新。`emit_event(event)` 串行派发工作线程事件，TUI 沿用界面线程刷新入口，保留当前审批选择、输入和草稿。`ToolContext.is_subagent=True` 时，`run_shell` 只允许前台执行，后台请求返回明确错误。
 
 ## 发布配置
 
