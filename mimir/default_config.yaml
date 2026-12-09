@@ -112,6 +112,12 @@ tools:
       provider: none           # 搜索后端：none / tavily；none = 不启用搜索
       api_key: ${MIMIR_SEARCH_API_KEY:}  # 搜索 API Key，从环境变量读取；未设置时为空
 
+skills:
+  enabled: true                # 是否启用 Skills 技能包与自定义斜杠命令
+  compat_agents_dir: true      # 是否自动兼容扫描 ~/.agents/skills 与 .agents/skills
+  extra_dirs: []               # 额外扫描的技能根目录列表
+  disabled: []                 # 按技能名禁用的技能列表
+
 memory:
   db_path: data/sessions.db    # 会话（LangGraph checkpointer）与 token 用量统计
   transcripts:                 # 明文对话记录（JSONL，每个会话一个文件，可直接打开查看）

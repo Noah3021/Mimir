@@ -37,6 +37,7 @@ except ImportError:  # 旧版 langgraph
     get_stream_writer = None
 
 from .approval import ApprovalPolicy
+from .commands import strip_command_metadata
 from .config import ContextConfig
 from .context import ContextPlan, estimate_message_tokens, estimate_text_tokens, history_budget, plan_context
 from .project_context import ProjectContext, inject_context, inject_updates, latest_update
@@ -306,7 +307,7 @@ def build_agent_graph(
                 time.sleep(delay)
 
     def message_cost(message: BaseMessage) -> int:
-        return estimate_message_tokens(inject_todo_reminders(inject_updates([message]))[0])
+        return estimate_message_tokens(strip_command_metadata(inject_todo_reminders(inject_updates([message])))[0])
 
     def cleared_message_cost(message: BaseMessage) -> int:
         return message_cost(clear_old_tool_outputs([message], 1, min_chars=ctx.clear_min_chars)[0])
@@ -410,6 +411,7 @@ def build_agent_graph(
         # 两者都只影响发送内容，不改动状态里的消息
         history = inject_updates(history)
         history = inject_todo_reminders(history)
+        history = strip_command_metadata(history)
         history = inject_context(history, project_text(state["messages"], cut))
         messages = [SystemMessage(system_prompt() + summary_block(summary)), *history]
         response = invoke_with_retry(model, messages, config)

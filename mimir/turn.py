@@ -207,7 +207,13 @@ class TurnRunner:
         if self._cancel.is_set():
             raise TurnCancelled
 
-    def run(self, user_input: str) -> TurnEnd:
+    def run(
+        self,
+        user_input: str,
+        *,
+        display_input: str | None = None,
+        command_origin: dict[str, Any] | None = None,
+    ) -> TurnEnd:
         rt = self.rt
         ctx = getattr(rt, "tool_ctx", None)
         if ctx is not None and not self._cancel.is_set():
@@ -232,7 +238,7 @@ class TurnRunner:
             while True:
                 self._check_cancel()
                 if payload is None:
-                    payload = {"messages": [self._user_message(user_input)]}
+                    payload = {"messages": [self._user_message(user_input, command_origin=command_origin)]}
                 self._stream(payload, config)
                 self._check_cancel()
                 interrupts = rt.pending_interrupts()
@@ -291,7 +297,7 @@ class TurnRunner:
             for name in always_allow:  # 一轮结束后再更新策略，避免中断恢复时重放不一致
                 rt.approval.allow(name)
             try:
-                rt.record_turn(user_input)
+                rt.record_turn(display_input or user_input)
             except Exception:
                 logger.exception("保存会话信息失败")
             rt.sync_transcript()  # 兜底：中断/出错时也把已产生的消息写入明文记录
@@ -305,8 +311,103 @@ class TurnRunner:
         self.emit(end)
         return end
 
-    def _user_message(self, user_input: str) -> HumanMessage:
+    def run_subagent(
+        self,
+        *,
+        agent: str,
+        prompt: str,
+        description: str,
+        display_input: str,
+        command_origin: dict[str, Any] | None = None,
+        model_override: str | None = None,
+    ) -> TurnEnd:
+        """直接驱动子智能体执行指定了 agent 的自定义命令，并把结论记入主会话以便后续追问。"""
+        from .tools._common import ToolResult as ToolCallResult
+
+        rt = self.rt
+        ctx = getattr(rt, "tool_ctx", None)
+        if ctx is not None and not self._cancel.is_set():
+            ctx.cancel_event.clear()
+        started = time.perf_counter()
+        always_allow: set[str] = set()
+        bridge = TurnBridge(self, always_allow)
+        if ctx is not None:
+            ctx.turn_bridge = bridge
+        interrupted, error = False, None
+        recorded = False
+        try:
+            rt.begin_turn()
+            try:
+                rt.repair_dangling_tool_calls()
+            except Exception:
+                logger.exception("修复中断的工具调用失败")
+            self._check_cancel()
+            self.emit(Status(f"子智能体 {agent} 执行中…"))
+            result = rt.subagents.run(
+                agent=agent,
+                prompt=prompt,
+                description=description,
+                model_override=model_override,
+            )
+            is_error = isinstance(result, ToolCallResult) and result.is_error
+            full_text = result.text if isinstance(result, ToolCallResult) else str(result)
+            if self._cancel.is_set() or (ctx is not None and ctx.cancel_event.is_set()):
+                interrupted = True
+            elif is_error:
+                error = RuntimeError(full_text)
+            else:
+                if full_text.startswith("[subagent:") and "\n\n" in full_text:
+                    header, _, body = full_text.partition("\n\n")
+                    display_body = f"{header}\n\n{body}" if "已达步数上限" in header else body
+                else:
+                    display_body = full_text
+                if display_body.strip():
+                    self.emit(TextDelta(display_body))
+                human_msg = self._user_message(display_input.strip(), command_origin=command_origin)
+                ai_msg = AIMessage(
+                    content=full_text,
+                    response_metadata={
+                        "agent_profile": rt.model_name,
+                        "model_name": rt.model_config.model,
+                    },
+                )
+                rt.graph.update_state(rt.run_config(), {"messages": [human_msg, ai_msg]}, as_node="agent")
+                recorded = True
+        except (KeyboardInterrupt, TurnCancelled):
+            self.cancel()
+            interrupted = True
+        except Exception as e:
+            logger.exception("子智能体命令执行出错")
+            error = e
+        finally:
+            if ctx is not None:
+                ctx.turn_bridge = None
+            for name in always_allow:
+                rt.approval.allow(name)
+            if recorded:
+                try:
+                    rt.record_turn(display_input)
+                except Exception:
+                    logger.exception("保存会话信息失败")
+                rt.sync_transcript()
+
+        usage = None
+        try:
+            usage = rt.finish_turn()
+        except Exception:
+            logger.exception("统计用量失败")
+        end = TurnEnd(usage=usage, elapsed=time.perf_counter() - started, interrupted=interrupted, error=error)
+        self.emit(end)
+        return end
+
+    def _user_message(
+        self,
+        user_input: str,
+        *,
+        command_origin: dict[str, Any] | None = None,
+    ) -> HumanMessage:
         # 项目说明（MIMIR.md）在会话中途变化时，把最新内容记在本轮用户消息上，发送时附带提醒
+        from .commands import COMMAND_ORIGIN_KEY
         from .project_context import PROJECT_UPDATE_KEY
         from .todo import with_todo_reminder
         update = None
@@ -314,10 +415,12 @@ class TurnRunner:
             update = self.rt.check_project_update()
         except Exception:
             logger.exception("检查项目说明更新失败")
-        kwargs = {}
+        kwargs: dict[str, Any] = {}
         if update:
             self.emit(ProjectUpdated(file=update["file"], deleted=not update["text"]))
             kwargs[PROJECT_UPDATE_KEY] = update
+        if command_origin is not None:
+            kwargs[COMMAND_ORIGIN_KEY] = dict(command_origin)
         message = HumanMessage(user_input, additional_kwargs=kwargs)
         snapshot = self.rt.take_todo_snapshot()
         return with_todo_reminder(message, "snapshot", snapshot) if snapshot else message

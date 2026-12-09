@@ -26,6 +26,7 @@ from .config import REASONING_LEVELS, ModelConfig
 from .frontmatter import parse_frontmatter
 from .graph import build_agent_graph, message_text
 from .prompts import render_system_prompt
+from .skills import build_skill_tools
 from .tools import build_tools
 from .tools._common import ToolResult, current_tool_call_id, fail, sanitize_filename_part, set_meta, truncate_output
 from .tools.context import ToolContext
@@ -309,9 +310,26 @@ class SubagentRunner:
                 return False
         return self.is_read_only(spec.name)
 
-    def resolve_model(self, spec: SubagentSpec, *, warn: bool = True) -> tuple[str, ModelConfig, str]:
+    def resolve_model(
+        self,
+        spec: SubagentSpec,
+        *,
+        warn: bool = True,
+        model_override: str | None = None,
+    ) -> tuple[str, ModelConfig, str]:
         """动态读取当前运行时配置解析模型与推理强度（兼容 v1.3.0 会话内 /provider 热更新）。"""
         models = self.rt.settings.models
+        override = model_override.strip() if isinstance(model_override, str) and model_override.strip() else None
+        if override and override != "inherit":
+            if override in models:
+                mc = models[override]
+                reasoning = spec.reasoning if spec.reasoning is not None else self.rt.reasoning_for(override)
+                return override, mc, reasoning
+            if warn:
+                logger.warning(
+                    "命令为子智能体 %s 指定的模型 %r 不在当前配置中，自动回退为默认解析模型",
+                    spec.name, override,
+                )
         configured = (
             spec.model if spec.model != "inherit"
             else self.rt.settings.agent.subagents.models.get(spec.name, "inherit")
@@ -427,6 +445,7 @@ class SubagentRunner:
         prompt: str,
         description: str,
         resume: str | None = None,
+        model_override: str | None = None,
     ) -> str | ToolResult:
         agent_name = agent.strip()
         spec = self.specs.get(agent_name)
@@ -462,6 +481,7 @@ class SubagentRunner:
                 call_id=call_id,
                 sub_ctx=sub_ctx,
                 existing=existing,
+                model_override=model_override,
             )
 
     def _execute(
@@ -475,13 +495,21 @@ class SubagentRunner:
         call_id: str,
         sub_ctx: ToolContext,
         existing: Any,
+        model_override: str | None = None,
     ) -> str | ToolResult:
         started = time.perf_counter()
         started_iso = now_iso()
         sub_thread_id = f"sub:{parent_thread_id}:{agent_id}"
-        model_name, mc, reasoning = self.resolve_model(spec)
+        model_name, mc, reasoning = self.resolve_model(spec, model_override=model_override)
         llm = self.rt.create_subagent_llm(mc, reasoning=reasoning)
-        role_tools = select_role_tools(spec, build_tools(self.rt.settings.tools, sub_ctx, reuse_probes=True))
+        skills = getattr(self.rt, "skills", None)
+        skill_dirs = skills.read_dirs if skills is not None else ()
+        candidate_tools = build_tools(
+            self.rt.settings.tools, sub_ctx, reuse_probes=True, extra_read_dirs=skill_dirs,
+        )
+        if skills is not None and "load_skill" not in self.rt.settings.tools.disabled:
+            candidate_tools.extend(build_skill_tools(skills))
+        role_tools = select_role_tools(spec, candidate_tools)
         sub_approval = ApprovalPolicy(
             self.rt.approval.required,
             enabled=self.rt.approval.enabled,

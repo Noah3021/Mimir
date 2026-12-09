@@ -19,6 +19,7 @@ from collections.abc import Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
+from .commands import command_origin_of
 from .graph import extract_chunk, message_text
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,11 @@ class TranscriptWriter:
         if isinstance(m, HumanMessage):
             rec["type"] = "user"
             rec["content"] = message_text(m) or _plain(m.content)
+            cmd_meta = command_origin_of(m)
+            if cmd_meta is not None:
+                rec["command"] = cmd_meta.get("command")
+                rec["command_input"] = cmd_meta.get("input")
+                rec["command_kind"] = cmd_meta.get("kind")
         elif isinstance(m, AIMessage):
             reasoning, text = extract_chunk(m)
             meta = m.response_metadata or {}

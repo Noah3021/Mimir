@@ -206,6 +206,14 @@ class CLIConfig:
 
 
 @dataclass
+class SkillsConfig:
+    enabled: bool = True
+    compat_agents_dir: bool = True
+    extra_dirs: list[Path] = field(default_factory=list)
+    disabled: list[str] = field(default_factory=list)
+
+
+@dataclass
 class LoggingConfig:
     level: str = "INFO"
     file: Path | None = None
@@ -220,6 +228,7 @@ class Settings:
     memory: MemoryConfig
     cli: CLIConfig
     logging: LoggingConfig
+    skills: SkillsConfig = field(default_factory=SkillsConfig)
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
 
 
@@ -458,6 +467,41 @@ def _parse_subagents(raw: Any) -> SubagentsConfig:
     return SubagentsConfig(max_steps=max_steps, models={name.strip(): model.strip() for name, model in models.items()})
 
 
+def _parse_skills(raw: Any, base_dir: Path) -> SkillsConfig:
+    if raw is None:
+        return SkillsConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("skills 必须是键值对")
+    enabled = raw.get("enabled", True)
+    compat_agents_dir = raw.get("compat_agents_dir", True)
+    for key, value in (("enabled", enabled), ("compat_agents_dir", compat_agents_dir)):
+        if not isinstance(value, bool):
+            raise ConfigError(f"skills.{key} 必须为布尔值（true / false）")
+    raw_dirs = raw.get("extra_dirs", [])
+    if raw_dirs is None:
+        raw_dirs = []
+    if not isinstance(raw_dirs, list) or any(not isinstance(item, str) or not item.strip() for item in raw_dirs):
+        raise ConfigError("skills.extra_dirs 必须是非空目录路径列表")
+    extra_dirs: list[Path] = []
+    for item in raw_dirs:
+        p = Path(item.strip()).expanduser()
+        extra_dirs.append(p.resolve() if p.is_absolute() else (base_dir / p).resolve())
+    raw_disabled = raw.get("disabled", [])
+    if raw_disabled is None:
+        raw_disabled = []
+    if not isinstance(raw_disabled, list) or any(
+        not isinstance(item, str) or not item.strip() for item in raw_disabled
+    ):
+        raise ConfigError("skills.disabled 必须是非空技能名列表")
+    disabled = list(dict.fromkeys(item.strip().lower() for item in raw_disabled))
+    return SkillsConfig(
+        enabled=enabled,
+        compat_agents_dir=compat_agents_dir,
+        extra_dirs=extra_dirs,
+        disabled=disabled,
+    )
+
+
 def read_yaml(path: Path) -> dict[str, Any]:
     """读取 YAML 配置文件；空文件返回 {}。"""
     try:
@@ -608,6 +652,7 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
         models=models,
         providers=providers,
         tools=tools,
+        skills=_parse_skills(data.get("skills"), base_dir),
         memory=MemoryConfig(
             db_path=resolve_path(m.get("db_path"), "data/sessions.db"),
             transcripts_enabled=bool(tr.get("enabled", True)),

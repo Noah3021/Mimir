@@ -29,6 +29,13 @@ from rich.text import Text
 from . import __version__
 from .agent import AgentRuntime
 from .branding import banner_renderable, short_path
+from .commands import (
+    CommandSpec,
+    build_command_origin,
+    command_origin_of,
+    render_command_prompt,
+    render_skills_overview,
+)
 from .config import (
     REASONING_LEVELS,
     ConfigError,
@@ -73,6 +80,7 @@ COMMANDS = [
     ("/tasks [kill <ID>]", "查看后台任务，或结束指定任务"),
     ("/todos", "查看当前会话的完整任务清单"),
     ("/agents [agent_id]", "查看子智能体角色、运行记录或指定子任务的对话摘要"),
+    ("/skills", "查看已加载的技能（Skills）与自定义斜杠命令"),
     ("/approve on|off", "开启/关闭危险操作确认"),
     ("/config", "查看当前配置"),
     ("/clear", "清屏"),
@@ -132,6 +140,8 @@ def tool_call_text(tc: dict) -> Text:
         brief = short(brief)
     elif tc.get("name") == "web_fetch" and isinstance(args, dict):
         brief = str(args.get("url") or "")
+    elif tc.get("name") == "load_skill" and isinstance(args, dict):
+        brief = short(str(args.get("name") or ""))
     else:
         brief = short(brief if brief is not None else (args or ""))
     out = Text.assemble(("● ", "magenta"), (tc.get("name", "?"), "bold"), ("(", "dim"), brief, (")", "dim"))
@@ -325,7 +335,10 @@ class AgentCLI:
         ]
         words += [f"/provider delete {name}" for name in self.settings.providers]
         words += [f"/think {lv}" for lv in REASONING_LEVELS]
-        return words
+        commands = getattr(self.rt, "commands", None)
+        if commands is not None:
+            words += commands.slash_names()
+        return list(dict.fromkeys(words))
 
     @staticmethod
     def _pt_width() -> int:
@@ -463,7 +476,13 @@ class AgentCLI:
         self.console.print("[dim]再见！[/]")
 
     # ---------- 一轮对话 ----------
-    def run_turn(self, user_input: str) -> None:
+    def run_turn(
+        self,
+        user_input: str,
+        *,
+        display_input: str | None = None,
+        command_origin: dict[str, Any] | None = None,
+    ) -> None:
         """执行一轮对话。执行逻辑在 TurnRunner 里，这里只负责显示它发出的事件。"""
         self.console.print()
         self._subagent_progress.clear()
@@ -473,7 +492,44 @@ class AgentCLI:
             streaming=self.settings.cli.stream,
         )
         try:
-            self._runner.run(user_input)
+            self._runner.run(user_input, display_input=display_input, command_origin=command_origin)
+        finally:
+            self._runner = None
+            self._subagent_progress.clear()
+            self.printer.end()
+        self.console.print()
+
+    def run_subagent_command(
+        self,
+        spec: CommandSpec,
+        raw_line: str,
+        raw_args: str,
+        expanded: str,
+        origin: dict[str, Any],
+    ) -> None:
+        assert spec.agent is not None
+        if spec.agent not in self.rt.subagents.specs:
+            self.console.print(
+                f"[red]命令 {escape(spec.slash_name)} 指定的子智能体角色不存在：{escape(spec.agent)}[/]"
+            )
+            return
+        self.console.print()
+        self._subagent_progress.clear()
+        self._runner = TurnRunner(
+            self.rt, self.on_event, self.approver,
+            ask_question=self.questioner, allow_questions=self.allow_questions,
+            streaming=self.settings.cli.stream,
+        )
+        try:
+            desc = short(f"{spec.slash_name} {raw_args}".strip(), 80) if raw_args else spec.slash_name
+            self._runner.run_subagent(
+                agent=spec.agent,
+                prompt=expanded,
+                description=desc,
+                display_input=raw_line,
+                command_origin=origin,
+                model_override=spec.model,
+            )
         finally:
             self._runner = None
             self._subagent_progress.clear()
@@ -670,10 +726,8 @@ class AgentCLI:
             return {"selected": selected, "text": text}
 
     # ---------- 斜杠命令 ----------
-    def handle_command(self, line: str) -> None:
-        parts = line.split(maxsplit=1)
-        cmd, arg = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
-        handlers = {
+    def _builtin_handlers(self) -> dict[str, Any]:
+        return {
             "/help": self.cmd_help, "/h": self.cmd_help, "/?": self.cmd_help,
             "/new": self.cmd_new,
             "/sessions": self.cmd_sessions, "/ls": self.cmd_sessions,
@@ -688,12 +742,34 @@ class AgentCLI:
             "/tasks": self.cmd_tasks,
             "/todos": self.cmd_todos,
             "/agents": self.cmd_agents,
+            "/skills": self.cmd_skills,
             "/approve": self.cmd_approve,
             "/config": self.cmd_config,
             "/clear": self.cmd_clear,
         }
-        handler = handlers.get(cmd)
+
+    def _match_custom_command(self, cmd: str) -> CommandSpec | None:
+        if cmd in self._builtin_handlers():
+            return None
+        commands = getattr(self.rt, "commands", None)
+        return commands.get(cmd) if commands is not None else None
+
+    def is_turn_command(self, line: str) -> bool:
+        """判断斜杠输入是否会触发自定义命令或技能执行（供 TUI 决定是否回显与进入运行态）。"""
+        if not line.startswith("/"):
+            return False
+        cmd = line.split(maxsplit=1)[0].lower()
+        return self._match_custom_command(cmd) is not None
+
+    def handle_command(self, line: str) -> None:
+        parts = line.split(maxsplit=1)
+        cmd, arg = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+        handler = self._builtin_handlers().get(cmd)
         if handler is None:
+            custom = self._match_custom_command(cmd)
+            if custom is not None:
+                self._run_custom_command(custom, line, arg)
+                return
             self.console.print(f"[red]未知命令 {escape(cmd)}[/]，输入 /help 查看可用命令")
             return
         try:
@@ -702,11 +778,20 @@ class AgentCLI:
             logger.exception("命令执行失败：%s", line)
             self.console.print(f"[red]命令执行失败：{escape(str(e))}[/]")
 
+    def _run_custom_command(self, spec: CommandSpec, raw_line: str, raw_args: str) -> None:
+        expanded = render_command_prompt(spec, raw_args)
+        origin = build_command_origin(spec, raw_line)
+        if spec.agent:
+            self.run_subagent_command(spec, raw_line, raw_args, expanded, origin)
+        else:
+            self.run_turn(expanded, display_input=raw_line, command_origin=origin)
+
     def cmd_help(self, _: str) -> None:
         table = Table(show_header=False, box=None, padding=(0, 2))
         for c, desc in COMMANDS:
             table.add_row(Text(c, style="cyan"), desc)
         self.console.print(Panel(table, title="命令", border_style="cyan", expand=False))
+        self.console.print("[dim]输入 /skills 查看已加载的技能与自定义命令[/]")
 
     def cmd_todos(self, _: str) -> None:
         todos = self.rt.todos()
@@ -725,6 +810,9 @@ class AgentCLI:
 
     def cmd_agents(self, arg: str) -> None:
         self.console.print(render_agents(self.rt, arg))
+
+    def cmd_skills(self, _: str) -> None:
+        self.console.print(render_skills_overview(self.rt.skills, self.rt.commands))
 
     def cmd_new(self, _: str) -> None:
         sid = self.rt.new_session()
@@ -831,7 +919,16 @@ class AgentCLI:
             if isinstance(m, HumanMessage):
                 if i:
                     self.console.print()
-                self.console.print(Text.assemble(("› ", "bold cyan"), message_text(m)))
+                cmd_meta = command_origin_of(m)
+                if cmd_meta is not None:
+                    label = "技能命令" if cmd_meta.get("kind") == "skill" else "自定义命令"
+                    raw_cmd = str(cmd_meta.get("input") or cmd_meta.get("command") or "")
+                    self.console.print(Text.assemble(("› ", "bold cyan"), (raw_cmd, "cyan"), (f"  [{label}]", "dim")))
+                    body = message_text(m)
+                    if body and body != raw_cmd:
+                        self.console.print(Padding(Text(short(body, 200), style="dim"), (0, 0, 0, 2)))
+                else:
+                    self.console.print(Text.assemble(("› ", "bold cyan"), message_text(m)))
             elif isinstance(m, AIMessage):
                 _, text = extract_chunk(m)
                 if text.strip():

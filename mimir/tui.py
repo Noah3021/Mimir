@@ -1365,6 +1365,8 @@ class FixedInputUI:
             self.call(lambda item=item: self._begin(item))
             try:
                 if item.startswith("/"):
+                    if self.cli.is_turn_command(item):
+                        self._echo(item)
                     self.cli.handle_command(item)
                 else:
                     self._echo(item)
@@ -1381,7 +1383,7 @@ class FixedInputUI:
     def _begin(self, item: str) -> None:
         if self.pending:
             self.pending.popleft()
-        if not item.startswith("/"):
+        if not item.startswith("/") or self.cli.is_turn_command(item):
             self.subagents.clear()
             if self.todos and all(item["status"] == "completed" for item in self.todos):
                 self._todos_hidden = True

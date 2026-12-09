@@ -8,12 +8,14 @@ import threading
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from .approval import ApprovalPolicy
+from .commands import load_commands
 from .config import ConfigError, ModelConfig, ProviderConfig, Settings, mimir_home, normalize_reasoning
 from .graph import build_agent_graph
 from .llm import create_llm
 from .memory import SessionStore
 from .project_context import ProjectContext, collect_project_context, latest_update, read_project_file
 from .prompts import render_system_prompt
+from .skills import build_skill_tools, load_skills, render_skills_catalog
 from .subagents import SubagentRunner, build_subagent_tool, load_subagent_specs
 from .tools import build_tools
 from .tools.context import ToolContext
@@ -40,7 +42,14 @@ class AgentRuntime:
             cleanup_expired_tool_outputs(settings.tools.shell_output_dir)
         except Exception:
             logger.exception("清理过期工具输出文件失败")
-        self.tools = build_tools(settings.tools, self.tool_ctx)
+        home = mimir_home()
+        self.skills = load_skills(settings.tools.workspace, home, settings.skills)
+        self.commands = load_commands(
+            settings.tools.workspace, home, self.skills, enabled=settings.skills.enabled,
+        )
+        self.tools = build_tools(settings.tools, self.tool_ctx, extra_read_dirs=self.skills.read_dirs)
+        if "load_skill" not in settings.tools.disabled:
+            self.tools.extend(build_skill_tools(self.skills))
         self.approval = ApprovalPolicy(settings.tools.require_approval, enabled=approval_enabled,
                                        arg_rules={"web_fetch": web_fetch_needs_approval})
         self.store = SessionStore(settings.memory.db_path)
@@ -64,7 +73,7 @@ class AgentRuntime:
         self.thread_id = SessionStore.new_session_id()
         self.tool_ctx.session_id = self.thread_id
         specs, subagent_warnings = load_subagent_specs(
-            settings.tools.workspace, mimir_home(),
+            settings.tools.workspace, home,
             default_max_steps=settings.agent.subagents.max_steps,
         )
         self.subagents = SubagentRunner(self, specs, subagent_warnings)
@@ -166,16 +175,26 @@ class AgentRuntime:
         return text
 
     def project_info(self) -> ProjectContext:
-        """当前会话的项目上下文快照（项目说明文件 + git 状态）。新建 / 恢复会话时才重新收集，会话内不变。"""
+        """当前会话的项目上下文快照（项目说明文件 + git 状态 + 技能目录）。新建 / 恢复会话时才重新收集，会话内不变。"""
         with self._project_cache_lock:
             if self._project_cache and self._project_cache[0] == self.thread_id:
                 return self._project_cache[1]
             p = self.settings.agent.project
-            ctx = collect_project_context(self.settings.tools.workspace, file=p.file, git=p.git_status,
-                                          max_chars=p.max_chars)
+            skills_catalog = render_skills_catalog(list(self.skills.skills.values())) if self.skills.enabled else ""
+            ctx = collect_project_context(
+                self.settings.tools.workspace,
+                file=p.file,
+                git=p.git_status,
+                max_chars=p.max_chars,
+                skills_catalog=skills_catalog,
+            )
             self._project_cache = (self.thread_id, ctx)
-            logger.info("项目上下文：项目说明 %s，git 状态%s", ctx.project_file or "无",
-                        "已收集" if ctx.git else "无")
+            logger.info(
+                "项目上下文：项目说明 %s，git 状态%s，技能目录%s",
+                ctx.project_file or "无",
+                "已收集" if ctx.git else "无",
+                "已收集" if ctx.skills_catalog else "无",
+            )
             return ctx
 
     def check_project_update(self) -> dict | None:
