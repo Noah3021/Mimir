@@ -25,6 +25,14 @@ def mimir_home(tmp_path, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def user_home(tmp_path, monkeypatch):
+    """隔离 ~/.agents/skills 扫描目录，测试不会读取本机真实的 ~/.agents/skills。"""
+    home = tmp_path / "user_home"
+    monkeypatch.setattr("mimir.skills.user_home", lambda: home.resolve())
+    return home
+
+
 @pytest.fixture
 def workspace(tmp_path):
     ws = tmp_path / "ws"

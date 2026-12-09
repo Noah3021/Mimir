@@ -504,3 +504,49 @@ def test_load_providers_and_models_reloads_latest(cfg_dir, workspace):
     assert list(providers) == ["P1"]
     assert models["m1"].provider_name == "P1"
     assert models["m1"].api_key == "sk-1"
+
+
+def test_skills_config_defaults_and_overrides(cfg_dir, workspace):
+    s_default = load(cfg_dir, BASE, workspace)
+    assert s_default.skills.enabled is True
+    assert s_default.skills.compat_agents_dir is True
+    assert s_default.skills.extra_dirs == []
+    assert s_default.skills.disabled == []
+
+    text = BASE + """
+skills:
+  enabled: false
+  compat_agents_dir: false
+  extra_dirs:
+    - ./shared_skills
+    - extra_two
+  disabled:
+    - Foo-Skill
+    - foo-skill
+    - bar
+"""
+    s = load(cfg_dir, text, workspace)
+    assert s.skills.enabled is False
+    assert s.skills.compat_agents_dir is False
+    assert s.skills.extra_dirs == [
+        (cfg_dir / "shared_skills").resolve(),
+        (cfg_dir / "extra_two").resolve(),
+    ]
+    assert s.skills.disabled == ["foo-skill", "bar"]
+
+
+@pytest.mark.parametrize(
+    ("snippet", "match"),
+    [
+        ("skills: invalid\n", "skills 必须是键值对"),
+        ("skills:\n  enabled: 'yes'\n", "skills.enabled 必须为布尔值"),
+        ("skills:\n  compat_agents_dir: 1\n", "skills.compat_agents_dir 必须为布尔值"),
+        ("skills:\n  extra_dirs: /tmp/a\n", "skills.extra_dirs 必须是非空目录路径列表"),
+        ("skills:\n  extra_dirs: ['']\n", "skills.extra_dirs 必须是非空目录路径列表"),
+        ("skills:\n  disabled: foo\n", "skills.disabled 必须是非空技能名列表"),
+        ("skills:\n  disabled: ['   ']\n", "skills.disabled 必须是非空技能名列表"),
+    ],
+)
+def test_skills_config_invalid_values_rejected(cfg_dir, workspace, snippet, match):
+    with pytest.raises(ConfigError, match=match):
+        load(cfg_dir, BASE + snippet, workspace)

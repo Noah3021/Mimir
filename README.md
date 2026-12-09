@@ -102,6 +102,7 @@ Esc 返回 · Ctrl+C 取消
 | `/tools` | 可用工具 |
 | `/todos` | 查看当前会话的任务清单 |
 | `/agents [ID\|前缀\|序号] [all]` | 查看可用角色、当前会话的子任务记录，或指定子任务的对话摘要与 JSONL 路径（回答期间即时生效） |
+| `/skills` | 查看已加载的技能（Skills）、自定义斜杠命令以及覆盖/禁用/跳过项 |
 | `/tasks` | 查看后台任务、运行状态和启动目录 |
 | `/tasks kill <ID>` | 结束指定后台任务及其子进程 |
 | `/approve on\|off` | 开关危险操作确认 |
@@ -137,6 +138,7 @@ models:
 - `models`：任意多个模型，`provider` 可选 `openai`（含 Gemini 及其他 OpenAI 兼容接口）/ `deepseek` / `anthropic`；值可用 `${ENV}` / `${ENV:默认值}` 引用环境变量；`context_window` 可单独设置窗口大小；额外字段（如 `use_responses_api`、`extra_body`）原样传给对应的模型类。
 - `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、`search.ripgrep`（`glob` / `grep` 使用的 ripgrep：`auto` 默认，优先用程序自带的 rg，找不到再用 PATH 里的；也可填路径或 PATH 命令名；`off` 只用内置实现，找不到时会打警告并自动退回内置实现）、`shell`（`executable` 默认 `auto`，Windows 优先 Git Bash、其次 PowerShell / cmd，`null` 同 `auto`，想用 cmd 请显式填 `cmd.exe`；`timeout` 仅用于前台；`max_background` 为后台运行数量上限，默认 4，必须为正整数；`env_passthrough` 允许透传给子进程的敏感变量名；`output_dir` 保存前台超长输出与后台完整日志；`blocked_patterns` 危险片段黑名单）。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
 - `tools.web`：联网工具开关 `enabled`、是否允许读取内网地址 `allow_private_network`、网页域名黑名单 `blocked_domains`，以及搜索后端 `search.provider` 和 Key 引用 `search.api_key`，用法见下文。
+- `skills`：Skills 与自定义斜杠命令配置，包含开关 `enabled`（默认 `true`）、兼容扫描 `.agents/skills` 目录 `compat_agents_dir`（默认 `true`）、额外技能根目录列表 `extra_dirs` 和按技能名禁用的 `disabled`。
 - `memory`：SQLite 数据库路径；`transcripts` 明文对话记录的开关与目录。
 - `cli` / `logging`：流式输出、显示工具调用/推理过程、输入历史、日志文件。
 
@@ -214,10 +216,11 @@ tools:
 | `todo_write` | 多步任务的任务清单（整体替换），终端里显示进度 | |
 | `ask_user` | 需要你做决定时给出选项让你选择，也可自己输入 | |
 | `subagent` | 派发独立子任务或传入 `resume` 继续追问；只读角色可并行，可写角色按顺序执行 | 子工具按原规则确认 |
+| `load_skill` | 按名称读取已安装技能的完整 `SKILL.md` 指引、技能目录与附属文件清单 | |
 | `web_fetch` | 读取网页，HTML 转 Markdown；完整显示 URL，超长 URL 或查询参数触发确认 | 按参数 |
 | `web_search` | Tavily 搜索，返回标题、链接和摘要；配置后启用 | |
 
-文件与本地搜索工具可读取工作目录及配置的工具输出目录，写入仍限于工作目录。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
+文件与本地搜索工具可读取工作目录、已启用技能目录及配置的工具输出目录，写入仍限于工作目录。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
 
 确认写文件时，确认框里显示的是改动的 diff（新建文件显示前 40 行）；如果预计会失败（比如原文对不上），会直接提示原因。确认时可输入 `y` 允许、`n` 拒绝、`a` 本次运行始终允许，或直接输入意见（拒绝并反馈给助手）。`/tools` 列出所有工具、是否只读、是否需要确认。
 
@@ -239,6 +242,13 @@ TUI 在动态区展示角色、ID、任务简述、当前活动、步数与耗�
 输入 `/agents` 查看角色来源、权限、绑定模型、推理强度、步数上限、加载警告及当前会话的子任务记录（含运行中实时活动）；`/agents <ID|前缀|序号> [all]` 查看最近 20 条或全部对话摘要及 JSONL 路径，在 TUI 回答期间输入 `/agents` 会立即执行而不排队。自定义角色从用户级 `~/.mimir/agents/*.md` 与项目级 `.mimir/agents/*.md` 加载，项目级定义优先。用量计入 `/usage` 和本轮合计，底部上下文进度条继续反映主会话最近一次模型调用。
 
 可在 `agent.subagents.models` 中按角色指定模型 profile；未指定时跟随当前会话模型。角色 Frontmatter 中的 `model` 设置优先级更高。子智能体的 `max_steps` 可在 `agent.subagents.max_steps` 设置默认值，也可在角色 Frontmatter 中单独覆盖，范围为 1..100。
+
+### Skills 与自定义斜杠命令
+
+- **技能发现与按需加载**：按 `~/.agents/skills/` → `~/.mimir/skills/` → `<工作目录>/.agents/skills/` → `<工作目录>/.mimir/skills/` → `skills.extra_dirs` 顺序扫描 `<名称>/SKILL.md`，高优先级同名覆盖低优先级，并在 `skills.disabled` 中按名跳过。可通过 `skills.compat_agents_dir: false` 关闭 `.agents/skills` 自动兼容扫描。
+- **保缓存与只读边界**：会话首轮仅把 `auto_invocable`（兼容 `disable-model-invocation`）技能的名称与简短描述写入 `<project-context>` 快照，会话期间保持不变；模型匹配到任务后调用 `load_skill` 读取完整正文与附属文件清单（最多列前 50 项）。所有已启用技能的根目录自动加入只读放行目录，可用 `read_file` / `list_directory` / `glob` / `grep` 读取其中的 `references/` 等文件，写入仍严格限制在工作目录内。
+- **自定义斜杠命令**：扫描 `~/.mimir/commands/**/*.md` 与 `<工作目录>/.mimir/commands/**/*.md`（项目级优先），子目录映射为冒号命名空间（如 `git/commit.md` → `/git:commit`），并合并 `user_invocable`（兼容 `user-invocable`）技能为 `/<技能名>`；内置命令不可被覆盖。支持 `$ARGUMENTS` 与 `$1`..`$9` 参数展开（无占位符时尾附用户输入），可在 Frontmatter 中指定 `description`、`argument_hint`、`agent` 与 `model`（配置 `agent` 时直接由指定角色子智能体执行并将结论记入当前会话，便于后续追问）。
+- **补全与查看**：自定义命令和可调用技能自动并入输入补全，TUI 执行时仅回显原始短命令，明文 JSONL 与 `/history` 保留命令来源标识；输入 `/skills` 查看所有已加载的技能、自定义命令以及覆盖/禁用/跳过记录。
 
 ### 后台命令
 
@@ -287,6 +297,8 @@ Mimir/
     ├── frontmatter.py       # Markdown YAML Frontmatter 解析
     ├── subagents.py         # 子智能体角色加载、执行器、subagent 工具与 /agents 展示
     ├── subagent_ui.py       # TUI 子智能体选择列表与独立对话浏览视图（← / → 切换）
+    ├── skills.py            # Skills 多目录发现、目录快照与 load_skill 按需加载工具
+    ├── commands.py          # 自定义斜杠命令扫描、参数展开与 /skills 展示
     ├── providers.py         # 接口协议（OpenAI 兼容 / Responses / Anthropic）、获取模型列表
     ├── model_management.py  # 模型选择持久化与模型、提供商配置删除
     ├── select.py            # 方向键选择组件：配置向导、分组模型切换与删除
