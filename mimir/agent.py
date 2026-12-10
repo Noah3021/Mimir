@@ -6,12 +6,15 @@ import logging
 import threading
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from rich.console import Console
 
 from .approval import ApprovalPolicy
 from .commands import load_commands
 from .config import ConfigError, ModelConfig, ProviderConfig, Settings, mimir_home, normalize_reasoning
 from .graph import build_agent_graph
 from .llm import create_llm
+from .mcp.config import TrustPromptFn
+from .mcp.tools import ClientConnector, McpManager
 from .memory import SessionStore
 from .plan import ExecutionMode, build_plan_tools, normalize_mode
 from .project_context import ProjectContext, collect_project_context, latest_update, read_project_file
@@ -36,6 +39,10 @@ class AgentRuntime:
         *,
         approval_enabled: bool = True,
         reasoning: str | None = None,
+        mcp_interactive: bool = False,
+        mcp_prompt_fn: TrustPromptFn | None = None,
+        mcp_console: Console | None = None,
+        mcp_connector: ClientConnector | None = None,
     ):
         self.settings = settings
         self.tool_ctx = ToolContext()
@@ -48,14 +55,33 @@ class AgentRuntime:
         self.commands = load_commands(
             settings.tools.workspace, home, self.skills, enabled=settings.skills.enabled,
         )
-        self.tools = build_tools(settings.tools, self.tool_ctx, extra_read_dirs=self.skills.read_dirs)
+        self._base_tools = build_tools(settings.tools, self.tool_ctx, extra_read_dirs=self.skills.read_dirs)
         if "load_skill" not in settings.tools.disabled:
-            self.tools.extend(build_skill_tools(self.skills))
+            self._base_tools.extend(build_skill_tools(self.skills))
         if "submit_plan" not in settings.tools.disabled:
-            self.tools.extend(build_plan_tools())
+            self._base_tools.extend(build_plan_tools())
+        self.mcp = McpManager(
+            workspace=settings.tools.workspace,
+            home=home,
+            tool_ctx=self.tool_ctx,
+            direct_tool_limit=settings.mcp.direct_tool_limit,
+            max_output_chars=settings.tools.max_output_chars,
+            output_dir=settings.tools.shell_output_dir,
+            config_servers=settings.mcp.servers,
+            config_path=settings.config_path,
+            enabled=settings.mcp.enabled,
+            connector=mcp_connector,
+        )
+        self.mcp.start(interactive=mcp_interactive, prompt_fn=mcp_prompt_fn, console=mcp_console)
+        self._base_require_approval = set(settings.tools.require_approval)
         self._mode: ExecutionMode = "default" if approval_enabled else "auto"
-        self.approval = ApprovalPolicy(settings.tools.require_approval, enabled=approval_enabled,
-                                       arg_rules={"web_fetch": web_fetch_needs_approval})
+        arg_rules = {"web_fetch": web_fetch_needs_approval}
+        arg_rules.update(self.mcp.build_approval_arg_rules(lambda: self.approval))
+        self.approval = ApprovalPolicy(
+            self._base_require_approval | self.mcp.direct_approval_required(),
+            enabled=approval_enabled,
+            arg_rules=arg_rules,
+        )
         self.store = SessionStore(settings.memory.db_path)
         self.usage = UsageStore(self.store.conn, lock=self.store.lock)
         self.transcript = TranscriptWriter(
@@ -76,22 +102,27 @@ class AgentRuntime:
         self._todo_snapshot_pending = False
         self.thread_id = SessionStore.new_session_id()
         self.tool_ctx.session_id = self.thread_id
+        self.tools = [*self._base_tools, *self.mcp.build_tools(disabled=settings.tools.disabled)]
         specs, subagent_warnings = load_subagent_specs(
             settings.tools.workspace, home,
             default_max_steps=settings.agent.subagents.max_steps,
         )
         self.subagents = SubagentRunner(self, specs, subagent_warnings)
         if "subagent" not in settings.tools.disabled:
-            self.tools.append(build_subagent_tool(self.subagents))
+            subagent_tool = build_subagent_tool(self.subagents)
+            self._base_tools.append(subagent_tool)
+            self.tools.append(subagent_tool)
         self.model_name = ""
         self.graph = None
         try:
             self.switch_model(model_name or settings.agent.default_model)
         except Exception:
+            self.mcp.close()
             self.store.close()
             raise
         if self.tool_ctx.background is not None:
             atexit.register(self._close_background)
+        atexit.register(self._close_mcp)
 
     # ---------- 模型 / 推理 ----------
     @property
@@ -159,6 +190,16 @@ class AgentRuntime:
     def set_reasoning(self, level: str) -> None:
         self.switch_model(self.model_name, reasoning=level)
 
+    def refresh_mcp_tools(self) -> None:
+        """在 /mcp reconnect 后刷新 MCP 工具绑定、审批集合与图（正常运行中途绝不调用以保护缓存）。"""
+        self.tools = [*self._base_tools, *self.mcp.build_tools(disabled=self.settings.tools.disabled)]
+        self.approval.required = set(self._base_require_approval) | self.mcp.direct_approval_required()
+        self._prompt_cache = None
+        with self._project_cache_lock:
+            self._project_cache = None
+        if self.model_name:
+            self.switch_model(self.model_name)
+
     def _system_prompt(self, mc: ModelConfig) -> str:
         """每个会话（及模型）只渲染一次。
 
@@ -185,19 +226,22 @@ class AgentRuntime:
                 return self._project_cache[1]
             p = self.settings.agent.project
             skills_catalog = render_skills_catalog(list(self.skills.skills.values())) if self.skills.enabled else ""
+            mcp_catalog = self.mcp.render_deferred_catalog() if self.mcp.enabled else ""
             ctx = collect_project_context(
                 self.settings.tools.workspace,
                 file=p.file,
                 git=p.git_status,
                 max_chars=p.max_chars,
                 skills_catalog=skills_catalog,
+                mcp_catalog=mcp_catalog,
             )
             self._project_cache = (self.thread_id, ctx)
             logger.info(
-                "项目上下文：项目说明 %s，git 状态%s，技能目录%s",
+                "项目上下文：项目说明 %s，git 状态%s，技能目录%s，延迟 MCP 目录%s",
                 ctx.project_file or "无",
                 "已收集" if ctx.git else "无",
                 "已收集" if ctx.skills_catalog else "无",
+                "已收集" if ctx.mcp_catalog else "无",
             )
             return ctx
 
@@ -405,9 +449,16 @@ class AgentRuntime:
         if self.tool_ctx.background is not None:
             self.tool_ctx.background.close()
 
+    def _close_mcp(self) -> None:
+        self.mcp.close()
+
     def close(self) -> None:
         atexit.unregister(self._close_background)
+        atexit.unregister(self._close_mcp)
         try:
-            self._close_background()
+            self._close_mcp()
         finally:
-            self.store.close()
+            try:
+                self._close_background()
+            finally:
+                self.store.close()

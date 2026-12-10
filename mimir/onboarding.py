@@ -33,6 +33,7 @@ from .config import (
     HOME_ENV,
     ConfigError,
     ModelConfig,
+    Settings,
     ToolsConfig,
     _interpolate,
     _parse_model,
@@ -688,8 +689,114 @@ def check_search(cfg: ToolsConfig, *, offline: bool = False,
     return "✓", f"Tavily · 搜索测试通过，返回 {len(results)} 条结果", 0
 
 
+def _command_exists(command: str) -> bool:
+    cmd = (command or "").strip()
+    if not cmd:
+        return False
+    if "/" in cmd or "\\" in cmd or (sys.platform == "win32" and Path(cmd).drive):
+        return Path(cmd).expanduser().is_file()
+    return shutil.which(cmd) is not None
+
+
+def check_mcp(
+    settings: Settings | None,
+    *,
+    workspace: Path | None = None,
+    home: Path | None = None,
+    offline: bool = False,
+    connector: Any = None,
+) -> tuple[str, str, int]:
+    """doctor 的 MCP 检查项，返回 (状态符号, 说明, 计入的问题数)。
+
+    - 未配置任何服务：· 未配置（可在 ~/.mimir/config.yaml 或 .mimir/mcp.json 中添加）
+    - 配置语法或字段有误：✗，计入问题数
+    - --offline：校验配置语法与本地 stdio 可执行命令是否存在/在 PATH 中
+    - 在线模式：对已获信任的启用服务实际握手 + tools/list，汇总服务数与工具数；失败标 ✗ 并附 stderr 摘要
+    """
+    from .mcp.client import connect_mcp_client
+    from .mcp.config import McpTrustStore, load_mcp_configs
+
+    if settings is not None and not settings.mcp.enabled:
+        return "·", "已关闭（mcp.enabled: false）", 0
+
+    resolved_ws = (
+        Path(workspace).expanduser().resolve()
+        if workspace is not None
+        else (settings.tools.workspace if settings is not None else Path.cwd().resolve())
+    )
+    resolved_home = (Path(home).expanduser() if home is not None else mimir_home()).resolve()
+    loaded = load_mcp_configs(
+        workspace=resolved_ws,
+        home=resolved_home,
+        config_servers=settings.mcp.servers if settings is not None else None,
+        config_path=settings.config_path if settings is not None else None,
+    )
+    if loaded.errors:
+        preview = "；".join(loaded.errors[:2])
+        extra = f"（共 {len(loaded.errors)} 项）" if len(loaded.errors) > 2 else ""
+        return "✗", f"配置错误{extra}：{preview}", len(loaded.errors)
+
+    if not loaded.servers:
+        return "·", "未配置（可在 ~/.mimir/config.yaml 或 .mimir/mcp.json 中添加）", 0
+
+    enabled_specs = [spec for spec in loaded.servers.values() if spec.enabled]
+    if not enabled_specs:
+        return "·", f"已配置 {len(loaded.servers)} 个服务，均已禁用", 0
+
+    if offline:
+        missing_cmds: list[str] = []
+        for spec in enabled_specs:
+            if spec.is_stdio and spec.command and not _command_exists(spec.command):
+                missing_cmds.append(f"{spec.name}({spec.command})")
+        if missing_cmds:
+            return "✗", f"本地 stdio 命令未找到：{', '.join(missing_cmds)}", len(missing_cmds)
+        return "✓", f"已配置 {len(enabled_specs)} 个服务（未测试连接）", 0
+
+    trust_store = McpTrustStore(home=resolved_home)
+    connect_fn = connector or (lambda spec: connect_mcp_client(spec, workspace=resolved_ws))
+    connected = 0
+    total_tools = 0
+    untrusted: list[str] = []
+    failures: list[str] = []
+
+    for spec in enabled_specs:
+        if not trust_store.is_trusted(spec, workspace=resolved_ws):
+            untrusted.append(spec.name)
+            continue
+        client = None
+        try:
+            client, info = connect_fn(spec)
+            tools = client.list_tools(timeout=spec.handshake_timeout) if info.supports_tools else []
+            allowed_tools = [t for t in tools if spec.is_tool_allowed(t.name)]
+            connected += 1
+            total_tools += len(allowed_tools)
+        except Exception as e:  # noqa: BLE001
+            stderr = client.stderr_tail(200) if client is not None else ""
+            err_msg = _short_error(e)
+            if stderr and stderr not in err_msg:
+                err_msg = f"{err_msg}（stderr: {stderr}）"
+            failures.append(f"{spec.name}: {err_msg}")
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    if failures:
+        summary = f"已连接 {connected}/{len(enabled_specs)} 个服务（{total_tools} 个工具）；失败：{'；'.join(failures)}"
+        return "✗", summary, len(failures)
+
+    if untrusted and connected == 0:
+        return "!", f"跳过 {len(untrusted)} 个未信任的项目级 stdio 服务（{', '.join(untrusted)}），请在交互终端确认", 0
+
+    extra = f"（另有 {len(untrusted)} 个项目级 stdio 服务未信任）" if untrusted else ""
+    return "✓", f"已连接 {connected} 个服务 · 共 {total_tools} 个工具{extra}", 0
+
+
 def run_doctor(console: Console, config_path: str | None = None, *, offline: bool = False,
-               tester: Tester = ping_model, searcher: Searcher = search_web) -> int:
+               tester: Tester = ping_model, searcher: Searcher = search_web,
+               mcp_connector: Any = None) -> int:
     """检查运行环境、模型与搜索连接；存在配置或连接问题时返回 1。"""
     problems = 0
 
@@ -769,6 +876,9 @@ def run_doctor(console: Console, config_path: str | None = None, *, offline: boo
     status, detail, is_problem = check_search(tools, offline=offline or bool(web_problems), searcher=searcher)
     line(status, "搜索", detail)
     problems += is_problem
+    status, detail, mcp_problems = check_mcp(settings, offline=offline, connector=mcp_connector)
+    line(status, "MCP", detail)
+    problems += mcp_problems
 
     console.print("[green]没有发现问题[/]" if not problems else f"[red]发现 {problems} 个问题，按上面的提示处理[/]")
     return 0 if not problems else 1

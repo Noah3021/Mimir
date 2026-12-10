@@ -118,6 +118,11 @@ skills:
   extra_dirs: []               # 额外扫描的技能根目录列表
   disabled: []                 # 按技能名禁用的技能列表
 
+mcp:
+  enabled: true                # 是否启用 MCP 客户端
+  direct_tool_limit: 20        # 直接绑定进工具列表的 MCP 工具数上限；超出部分自动转为按需检索调用
+  servers: {}                  # 全局 MCP 服务定义（也可写在 ~/.mimir/mcp.json 或项目 .mimir/mcp.json）
+
 memory:
   db_path: data/sessions.db    # 会话（LangGraph checkpointer）与 token 用量统计
   transcripts:                 # 明文对话记录（JSONL，每个会话一个文件，可直接打开查看）

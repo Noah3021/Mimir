@@ -36,6 +36,18 @@ def strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text)
 
 
+def escape_external_data(text: str) -> str:
+    """转义外部数据中大小写不敏感的 </external-data 闭合标签，防止提示词注入逃逸。"""
+    return re.sub(r"</external-data", r"<\\/external-data", text, flags=re.IGNORECASE)
+
+
+def wrap_external_data(source: str, body: str) -> str:
+    """用 <external-data source="...">...</external-data> 包裹外部不可信数据（网页 / MCP 共享）。"""
+    safe_source = str(source).replace('"', "%22")
+    safe_body = escape_external_data(body)
+    return f'<external-data source="{safe_source}">\n{safe_body}\n</external-data>'
+
+
 @dataclass
 class ToolResult:
     """工具的结构化返回值。

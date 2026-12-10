@@ -214,6 +214,13 @@ class SkillsConfig:
 
 
 @dataclass
+class McpConfig:
+    enabled: bool = True
+    direct_tool_limit: int = 20
+    servers: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass
 class LoggingConfig:
     level: str = "INFO"
     file: Path | None = None
@@ -229,6 +236,7 @@ class Settings:
     cli: CLIConfig
     logging: LoggingConfig
     skills: SkillsConfig = field(default_factory=SkillsConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
 
 
@@ -502,6 +510,33 @@ def _parse_skills(raw: Any, base_dir: Path) -> SkillsConfig:
     )
 
 
+def _parse_mcp(raw: Any) -> McpConfig:
+    if raw is None:
+        return McpConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("mcp 必须是键值对")
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError("mcp.enabled 必须为布尔值（true / false）")
+    raw_limit = raw.get("direct_tool_limit", 20)
+    direct_tool_limit = 20 if raw_limit is None else raw_limit
+    if type(direct_tool_limit) is not int or direct_tool_limit < 0:
+        raise ConfigError("mcp.direct_tool_limit 必须为非负整数")
+    raw_servers = raw.get("servers", {})
+    if raw_servers is None:
+        raw_servers = {}
+    if not isinstance(raw_servers, dict):
+        raise ConfigError("mcp.servers 必须是键值对")
+    servers: dict[str, dict[str, Any]] = {}
+    for name, item in raw_servers.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError("mcp.servers 的服务名必须是非空字符串")
+        if not isinstance(item, dict):
+            raise ConfigError(f"mcp.servers.{name.strip()} 必须是键值对")
+        servers[name.strip()] = dict(item)
+    return McpConfig(enabled=enabled, direct_tool_limit=direct_tool_limit, servers=servers)
+
+
 def read_yaml(path: Path) -> dict[str, Any]:
     """读取 YAML 配置文件；空文件返回 {}。"""
     try:
@@ -653,6 +688,7 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
         providers=providers,
         tools=tools,
         skills=_parse_skills(data.get("skills"), base_dir),
+        mcp=_parse_mcp(data.get("mcp")),
         memory=MemoryConfig(
             db_path=resolve_path(m.get("db_path"), "data/sessions.db"),
             transcripts_enabled=bool(tr.get("enabled", True)),

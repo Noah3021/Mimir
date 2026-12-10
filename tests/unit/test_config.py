@@ -550,3 +550,49 @@ skills:
 def test_skills_config_invalid_values_rejected(cfg_dir, workspace, snippet, match):
     with pytest.raises(ConfigError, match=match):
         load(cfg_dir, BASE + snippet, workspace)
+
+
+def test_mcp_config_defaults_and_overrides(cfg_dir, workspace):
+    s_default = load(cfg_dir, BASE, workspace)
+    assert s_default.mcp.enabled is True
+    assert s_default.mcp.direct_tool_limit == 20
+    assert s_default.mcp.servers == {}
+
+    text = BASE + """
+mcp:
+  enabled: false
+  direct_tool_limit: 0
+  servers:
+    docs:
+      command: python
+      args: ["-m", "docs_mcp"]
+      read_only: true
+"""
+    s = load(cfg_dir, text, workspace)
+    assert s.mcp.enabled is False
+    assert s.mcp.direct_tool_limit == 0
+    assert s.mcp.servers == {
+        "docs": {
+            "command": "python",
+            "args": ["-m", "docs_mcp"],
+            "read_only": True,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("snippet", "match"),
+    [
+        ("mcp: invalid\n", "mcp 必须是键值对"),
+        ("mcp:\n  enabled: 'yes'\n", "mcp.enabled 必须为布尔值"),
+        ("mcp:\n  direct_tool_limit: -1\n", "mcp.direct_tool_limit 必须为非负整数"),
+        ("mcp:\n  direct_tool_limit: true\n", "mcp.direct_tool_limit 必须为非负整数"),
+        ("mcp:\n  direct_tool_limit: 1.5\n", "mcp.direct_tool_limit 必须为非负整数"),
+        ("mcp:\n  servers: [a, b]\n", "mcp.servers 必须是键值对"),
+        ("mcp:\n  servers:\n    '   ': {command: python}\n", "mcp.servers 的服务名必须是非空字符串"),
+        ("mcp:\n  servers:\n    demo: bad\n", "mcp.servers.demo 必须是键值对"),
+    ],
+)
+def test_mcp_config_invalid_values_rejected(cfg_dir, workspace, snippet, match):
+    with pytest.raises(ConfigError, match=match):
+        load(cfg_dir, BASE + snippet, workspace)

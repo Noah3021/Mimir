@@ -140,6 +140,10 @@ jobs:
           if (-not $webLine -or -not $webLine.Contains("HTTPS 证书检查通过")) {
             throw "doctor 的联网或 HTTPS 证书检查失败：$webLine"
           }
+          $mcpLine = ($doc -split "`n" | Where-Object { $_ -match "\bMCP\b" } | Select-Object -First 1)
+          if (-not $mcpLine -or -not $mcpLine.Contains("未配置")) {
+            throw "doctor 的 MCP 检查行缺失或异常：$mcpLine"
+          }
           # 注意：pwsh 的 run 步骤默认用脚本最后一条命令的退出码作为整个 step 的退出码，
           # 所以必须显式 exit 0，否则 doctor 的非零退出码会被当成 step 失败。
           exit 0
