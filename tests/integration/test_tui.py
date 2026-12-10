@@ -354,30 +354,39 @@ SHIFT_TAB = "\x1b[Z"
 
 
 def test_shift_tab_toggles_approval(cli):
-    """空闲时 Shift+Tab 开关审批，底部状态栏和提示同步变化；开启时清掉“始终允许”。"""
+    """空闲时 Shift+Tab 按 默认 → 计划 → 免审批 → 默认 循环切换，回到默认时清掉“始终允许”。"""
     approval = cli.rt.approval
     approval.allow("write_file")
-    seen = []
 
-    def press(ui, pipe):
+    def to_plan(ui, pipe):
         pipe.send_text(SHIFT_TAB)
-        assert wait_for(lambda: ui.cli.rt.approval.enabled is not seen[-1])
-        seen.append(ui.cli.rt.approval.enabled)
+        assert wait_for(lambda: ui.cli.rt.mode == "plan")
+        assert wait_for(lambda: ui.footer_state.mode == "plan")
+        assert "模式：计划（只读）" in plain(ui._footer_fragments())
+        assert "计划模式" in ui.hint
+        assert approval.enabled is True
+        assert "write_file" in approval.session_allowed
 
-    def check_off(ui, pipe):
-        assert wait_for(lambda: ui.footer_state[0] is False)
+    def to_auto(ui, pipe):
+        pipe.send_text(SHIFT_TAB)
+        assert wait_for(lambda: ui.cli.rt.mode == "auto")
+        assert wait_for(lambda: ui.footer_state.approval_enabled is False)
         assert "审批：关闭" in plain(ui._footer_fragments())
-        assert "已关闭危险操作确认" in ui.hint
+        assert "免审批" in ui.hint
+        assert approval.enabled is False
         assert "write_file" in approval.session_allowed  # 关闭时不动“始终允许”
 
-    def check_on(ui, pipe):
-        assert wait_for(lambda: ui.footer_state[0] is True)
+    def to_default(ui, pipe):
+        pipe.send_text(SHIFT_TAB)
+        assert wait_for(lambda: ui.cli.rt.mode == "default")
+        assert wait_for(lambda: ui.footer_state.approval_enabled is True)
         assert "审批：开启" in plain(ui._footer_fragments())
-        assert "已开启危险操作确认" in ui.hint
+        assert "默认模式" in ui.hint
+        assert approval.enabled is True
         assert not approval.session_allowed
 
-    seen.append(True)
-    drive(cli, press, check_off, press, check_on)
+    drive(cli, to_plan, to_auto, to_default)
+    assert cli.rt.mode == "default"
     assert approval.enabled is True
 
 
@@ -396,12 +405,14 @@ def test_shift_tab_refused_while_busy(cli, model):
         pipe.send_text("你好\r")
         assert started.wait(10)
         pipe.send_text(SHIFT_TAB)
-        assert wait_for(lambda: "回答期间不能切换审批" in ui.hint)
+        assert wait_for(lambda: "回答期间不能切换模式" in ui.hint)
+        assert cli.rt.mode == "default"
         assert cli.rt.approval.enabled is True
         gate.set()
         assert ui.wait_idle(1)
 
     drive(cli, step)
+    assert cli.rt.mode == "default"
     assert cli.rt.approval.enabled is True
 
 

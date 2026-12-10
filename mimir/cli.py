@@ -46,6 +46,14 @@ from .config import (
 )
 from .onboarding import run_doctor, run_import, run_init
 from .model_management import delete_models, select_model
+from .plan import (
+    PLAN_CHOICES,
+    ExecutionMode,
+    is_plan_task_arg,
+    mode_label,
+    plan_panel,
+    plan_result_text,
+)
 from .providers import protocol_label
 from .select import (
     Cancelled,
@@ -81,6 +89,7 @@ COMMANDS = [
     ("/todos", "查看当前会话的完整任务清单"),
     ("/agents [agent_id]", "查看子智能体角色、运行记录或指定子任务的对话摘要"),
     ("/skills", "查看已加载的技能（Skills）与自定义斜杠命令"),
+    ("/plan [on|off|<任务>]", "进入/退出计划模式（只读），或直接以计划模式发起任务"),
     ("/approve on|off", "开启/关闭危险操作确认"),
     ("/config", "查看当前配置"),
     ("/clear", "清屏"),
@@ -142,6 +151,8 @@ def tool_call_text(tc: dict) -> Text:
         brief = str(args.get("url") or "")
     elif tc.get("name") == "load_skill" and isinstance(args, dict):
         brief = short(str(args.get("name") or ""))
+    elif tc.get("name") == "submit_plan" and isinstance(args, dict):
+        brief = short(str(args.get("title") or ""))
     else:
         brief = short(brief if brief is not None else (args or ""))
     out = Text.assemble(("● ", "magenta"), (tc.get("name", "?"), "bold"), ("(", "dim"), brief, (")", "dim"))
@@ -231,6 +242,10 @@ class StreamPrinter:
         """逐行模式由工具调用和完成回执展示状态，不打印子任务的中间步骤。"""
         pass
 
+    def mode_changed(self, mode: str) -> None:
+        """运行模式变化通知（逐行模式无需实时重绘底部状态栏，TUI 会覆盖此方法）。"""
+        pass
+
     def _render(self):
         # 思考过程的标题也放在 Live 内，重试丢弃时一并清除
         return stream_renderable(self.mode or "text", self.buf)
@@ -264,6 +279,7 @@ class AgentCLI:
         *,
         ask_question=None,
         allow_questions: bool = False,
+        ask_plan=None,
         provider_adder=None,
         model_selector=None,
     ):
@@ -277,6 +293,7 @@ class AgentCLI:
         self._subagent_progress: dict[str, turn.SubagentProgress] = {}
         self.approver = self._ask_approval  # 危险操作确认；新界面运行时换成底部的选择框
         self.questioner = ask_question or self._ask_question
+        self.plan_approver = ask_plan or self._ask_plan
         self.provider_adder = provider_adder or self._add_provider
         self.model_selector = model_selector or self._select_model
         self.removal_selector = self._select_removal
@@ -330,8 +347,8 @@ class AgentCLI:
 
     def completion_words(self) -> list[str]:
         words = [c.split()[0] for c, _ in COMMANDS] + [
-            "/quit", "/approve on", "/approve off", "/tasks kill", "/provider add",
-            "/provider delete",
+            "/quit", "/plan on", "/plan off", "/approve on", "/approve off", "/tasks kill",
+            "/provider add", "/provider delete",
         ]
         words += [f"/provider delete {name}" for name in self.settings.providers]
         words += [f"/think {lv}" for lv in REASONING_LEVELS]
@@ -381,6 +398,12 @@ class AgentCLI:
         usage = self.context_usage()
         return usage[0] / usage[1] if usage else None
 
+    def _runtime_mode(self) -> ExecutionMode:
+        mode = getattr(self.rt, "mode", None)
+        if mode in ("default", "plan", "auto"):
+            return mode
+        return "default" if self.rt.approval.enabled else "auto"
+
     def status_line(self) -> str:
         parts = [self.rt.model_config.model, f"推理 {self.rt.reasoning_level}",
                  short_path(self.settings.tools.workspace)]
@@ -399,7 +422,10 @@ class AgentCLI:
             ratio = None
         if ratio is not None:
             parts.append(f"上下文 {ratio:.0%}")
-        if not self.rt.approval.enabled:
+        mode = self._runtime_mode()
+        if mode == "plan":
+            parts.append("模式：计划（只读）")
+        elif mode == "auto":
             parts.append("确认已关闭")
         return " · ".join(parts)
 
@@ -489,6 +515,7 @@ class AgentCLI:
         self._runner = TurnRunner(
             self.rt, self.on_event, self.approver,
             ask_question=self.questioner, allow_questions=self.allow_questions,
+            ask_plan=self.plan_approver,
             streaming=self.settings.cli.stream,
         )
         try:
@@ -513,11 +540,18 @@ class AgentCLI:
                 f"[red]命令 {escape(spec.slash_name)} 指定的子智能体角色不存在：{escape(spec.agent)}[/]"
             )
             return
+        if self.rt.mode == "plan" and not self.rt.subagents.is_read_only(spec.agent):
+            self.console.print(
+                f"[#00afff]当前处于计划模式（只读），命令 {escape(spec.slash_name)} 指定的子智能体 "
+                f"{escape(spec.agent)} 具有写权限；请先输入 /plan off 退出计划模式后再执行。[/]"
+            )
+            return
         self.console.print()
         self._subagent_progress.clear()
         self._runner = TurnRunner(
             self.rt, self.on_event, self.approver,
             ask_question=self.questioner, allow_questions=self.allow_questions,
+            ask_plan=self.plan_approver,
             streaming=self.settings.cli.stream,
         )
         try:
@@ -570,6 +604,8 @@ class AgentCLI:
                 self.printer.subagent_progress(ev)
         elif isinstance(ev, turn.TodosUpdated):
             self.printer.todos_updated(ev.todos)
+        elif isinstance(ev, turn.ModeChanged):
+            self.printer.mode_changed(ev.mode)
         elif isinstance(ev, turn.Retry):
             self.printer.discard()  # 清掉半截输出
             self.console.print(Text.assemble(
@@ -725,6 +761,28 @@ class AgentCLI:
                         self.console.print("[yellow]请填写其他内容[/]")
             return {"selected": selected, "text": text}
 
+    def _ask_plan(self, value: dict) -> dict[str, Any] | None:
+        """逐行模式下的实施计划审批：渲染 Markdown 面板，按 1-3 选择或直接输入修改意见。"""
+        self.printer.end()
+        self.console.print(plan_panel(value))
+        for idx, (label, _) in enumerate(PLAN_CHOICES, 1):
+            self.console.print(f"  [cyan]{idx}.[/] {label}")
+        self.console.print("[dim]  直接输入文字回车 = 提出修改意见（保持计划模式） · Ctrl+C 取消并保持计划模式[/]")
+        while True:
+            try:
+                ans = self.console.input("[#00afff]请选择（1-3 或输入修改意见） › [/]").strip()
+            except (KeyboardInterrupt, EOFError):
+                self.console.print(plan_result_text(None, interrupted=True))
+                return None
+            if not ans:
+                continue
+            if ans in ("1", "2", "3"):
+                decision: dict[str, Any] = {"action": PLAN_CHOICES[int(ans) - 1][1]}
+            else:
+                decision = {"action": "revise", "feedback": ans}
+            self.console.print(plan_result_text(decision))
+            return decision
+
     # ---------- 斜杠命令 ----------
     def _builtin_handlers(self) -> dict[str, Any]:
         return {
@@ -743,6 +801,7 @@ class AgentCLI:
             "/todos": self.cmd_todos,
             "/agents": self.cmd_agents,
             "/skills": self.cmd_skills,
+            "/plan": self.cmd_plan,
             "/approve": self.cmd_approve,
             "/config": self.cmd_config,
             "/clear": self.cmd_clear,
@@ -755,10 +814,13 @@ class AgentCLI:
         return commands.get(cmd) if commands is not None else None
 
     def is_turn_command(self, line: str) -> bool:
-        """判断斜杠输入是否会触发自定义命令或技能执行（供 TUI 决定是否回显与进入运行态）。"""
+        """判断斜杠输入是否会触发一轮对话执行（供 TUI 决定是否回显与进入运行态）。"""
         if not line.startswith("/"):
             return False
-        cmd = line.split(maxsplit=1)[0].lower()
+        parts = line.split(maxsplit=1)
+        cmd, arg = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+        if cmd == "/plan":
+            return is_plan_task_arg(arg)
         return self._match_custom_command(cmd) is not None
 
     def handle_command(self, line: str) -> None:
@@ -1240,7 +1302,9 @@ class AgentCLI:
             read_only = "是" if meta.get("read_only") else ("按参数" if callable(meta.get("read_only_when")) else "")
             table.add_row(t.name, read_only, need, (t.description or "").strip().splitlines()[0])
         self.console.print(table)
-        if not self.rt.approval.enabled:
+        if self.rt.mode == "plan":
+            self.console.print("[#00afff]注意：当前处于计划模式（只读），非只读工具将被拦截[/]")
+        elif not self.rt.approval.enabled:
             self.console.print("[yellow]注意：危险操作确认已关闭[/]")
 
     def cmd_tasks(self, arg: str) -> None:
@@ -1281,11 +1345,33 @@ class AgentCLI:
         self.console.print(table)
         self.console.print("[dim]用 /tasks kill <任务ID> 结束任务[/]")
 
+    def set_mode(self, mode: ExecutionMode, *, clear_session_allowed: bool = False) -> ExecutionMode:
+        """切换三态运行模式。只能在两轮之间或计划审批结束时调用：同一轮内审批策略不能随意变化。"""
+        target = self.rt.set_mode(mode, clear_session_allowed=clear_session_allowed)
+        self.printer.mode_changed(target)
+        return target
+
     def set_approval(self, enabled: bool) -> None:
-        """开关危险操作确认。开启时清掉“本次运行始终允许”。只能在两轮之间调用：同一轮内策略不能变（见 approval.py）。"""
-        self.rt.approval.enabled = enabled
-        if enabled:
-            self.rt.approval.session_allowed.clear()
+        """开关危险操作确认。开启时切回默认模式并清掉“本次运行始终允许”。"""
+        self.set_mode("default" if enabled else "auto", clear_session_allowed=enabled)
+
+    def cmd_plan(self, arg: str) -> None:
+        raw = arg.strip()
+        low = raw.lower()
+        if low in ("", "on", "开"):
+            self.set_mode("plan")
+            self.console.print(
+                "[#00afff]已进入计划模式（只读）[/]：禁止修改文件与运行命令，"
+                "调研后调用 submit_plan 审批执行；输入 /plan off 退出"
+            )
+            return
+        if low in ("off", "关"):
+            self.set_mode("default")
+            self.console.print("[green]已退出计划模式，恢复默认模式（需审批）[/]")
+            return
+        self.set_mode("plan")
+        self.console.print("[#00afff]已进入计划模式（只读）[/]")
+        self.run_turn(raw)
 
     def cmd_approve(self, arg: str) -> None:
         a = arg.lower()
@@ -1297,7 +1383,8 @@ class AgentCLI:
             self.console.print("[yellow]已关闭危险操作确认，写文件和执行命令将不再询问，请谨慎！[/]")
         else:
             state = "开启" if self.rt.approval.enabled else "关闭"
-            self.console.print(f"危险操作确认当前为：{state}（用法：/approve on|off）")
+            extra = "（当前处于计划模式）" if self.rt.mode == "plan" else ""
+            self.console.print(f"危险操作确认当前为：{state}{extra}（用法：/approve on|off）")
 
     def cmd_config(self, _: str) -> None:
         s = self.settings
@@ -1311,6 +1398,7 @@ class AgentCLI:
                 f" / {self.rt.model_config.model}）",
             ),
             ("推理强度", self.rt.reasoning_level),
+            ("运行模式", mode_label(self.rt.mode)),
             ("当前会话", self.rt.thread_id),
             ("工作目录", str(s.tools.workspace)),
             ("项目上下文", self._project_desc()),

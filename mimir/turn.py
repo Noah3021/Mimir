@@ -13,7 +13,7 @@ import logging
 import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +21,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Too
 from langgraph.types import Command
 
 from .graph import extract_chunk
+from .plan import PLAN_EDIT_TOOLS, ModeReminderKind, plan_mode_reminder_for_turn, with_mode_reminder
 from .usage import Usage
 
 logger = logging.getLogger("mimir")
@@ -117,6 +118,12 @@ class SubagentProgress:
 
 
 @dataclass
+class ModeChanged:
+    """运行模式发生变化（如计划获批退出计划模式），供界面实时刷新状态栏。"""
+    mode: str
+
+
+@dataclass
 class TurnEnd:
     """本轮结束。interrupted：被用户中断；error：出错时的异常。"""
     usage: Usage | None
@@ -127,12 +134,13 @@ class TurnEnd:
 
 Event = (
     Status | ReasoningDelta | TextDelta | ToolCall | ToolOutput | ToolResult | TodosUpdated
-    | Retry | Compact | ProjectUpdated | SubagentProgress | TurnEnd
+    | Retry | Compact | ProjectUpdated | SubagentProgress | ModeChanged | TurnEnd
 )
 Emit = Callable[[Event], None]
 # 危险操作确认：收到 interrupt 的值（tool / args / id），返回 (决定, 是否本次运行始终允许该工具)
 Approver = Callable[[dict], tuple[Any, bool]]
 Questioner = Callable[[dict], dict | None]
+PlanApprover = Callable[[dict], dict[str, Any] | None]
 
 
 class TurnCancelled(Exception):
@@ -163,6 +171,11 @@ class TurnBridge:
                 self._subagent_allowed.add(tool)
             return decision, always
 
+    def allow_subagent_tools(self, tools: Iterable[str]) -> None:
+        """仅在本轮内为子智能体放行指定工具，不写入跨轮 session_allowed。"""
+        with self._approval_lock:
+            self._subagent_allowed.update(tools)
+
     def emit_event(self, event: Event) -> None:
         self._runner.emit(event)
 
@@ -177,6 +190,7 @@ class TurnRunner:
         *,
         ask_question: Questioner | None = None,
         allow_questions: bool = False,
+        ask_plan: PlanApprover | None = None,
         streaming: bool = True,
     ):
         self.rt = runtime
@@ -185,8 +199,10 @@ class TurnRunner:
         self.ask = ask
         self.ask_question = ask_question
         self.allow_questions = allow_questions and ask_question is not None
+        self.ask_plan = ask_plan
         self.streaming = streaming
         self._cancel = threading.Event()
+        self._active_bridge: TurnBridge | None = None
 
     def emit(self, event: Event) -> None:
         """串行派发主轮次和工具工作线程的事件；TUI 回调再将刷新交给界面线程。"""
@@ -222,14 +238,20 @@ class TurnRunner:
         payload: Any = None
         always_allow: set[str] = set()
         bridge = TurnBridge(self, always_allow)
+        self._active_bridge = bridge
         if ctx is not None:
             ctx.turn_bridge = bridge
         question_answers: dict[str, dict] = {}
         pending_question_id: str | None = None
+        pending_plan_id: str | None = None
         interrupted, error = False, None
         try:
+            current_mode = getattr(rt, "mode", "default")
+            prev_mode = rt.last_session_mode() if hasattr(rt, "last_session_mode") else "default"
+            mode_reminder = plan_mode_reminder_for_turn(current_mode, prev_mode)
             config = rt.run_config()
             config["configurable"]["allow_user_questions"] = self.allow_questions
+            config["configurable"]["execution_mode"] = current_mode
             rt.begin_turn()
             try:
                 rt.repair_dangling_tool_calls()
@@ -238,7 +260,16 @@ class TurnRunner:
             while True:
                 self._check_cancel()
                 if payload is None:
-                    payload = {"messages": [self._user_message(user_input, command_origin=command_origin)]}
+                    payload = {
+                        "messages": [
+                            self._user_message(
+                                user_input, command_origin=command_origin, mode_reminder=mode_reminder,
+                            )
+                        ],
+                        "execution_mode": current_mode,
+                        "plan_auto_approve_edits": False,
+                        "plan_exit_turn": False,
+                    }
                 self._stream(payload, config)
                 self._check_cancel()
                 interrupts = rt.pending_interrupts()
@@ -263,6 +294,17 @@ class TurnRunner:
                     pending_question_id = None
                     self._check_cancel()
                     payload = Command(resume=answer)
+                elif value.get("type") == "plan":
+                    pending_plan_id = str(value.get("id") or "")
+                    decision = self.ask_plan(value) if self.ask_plan is not None else {"action": "exit"}
+                    if decision is None or self.cancelled:
+                        self.cancel()
+                        raise TurnCancelled
+                    pending_plan_id = None
+                    self._check_cancel()
+                    # 重放安全：此时绝不修改 config["configurable"]["execution_mode"] 或 rt.mode，
+                    # 等 tools_node 重放命中同一 interrupt 并返回新状态后再在 _on_update 同步。
+                    payload = Command(resume=decision)
                 else:
                     decision, _ = bridge.request_approval(value)
                     self._check_cancel()  # 确认期间被中断：不再继续执行
@@ -270,28 +312,31 @@ class TurnRunner:
         except (KeyboardInterrupt, TurnCancelled):
             self.cancel()
             interrupted = True
-            if question_answers or pending_question_id:
+            if question_answers or pending_question_id or pending_plan_id:
                 try:
                     rt.repair_dangling_tool_calls(
                         answered_questions=question_answers,
                         unanswered_question_id=pending_question_id,
+                        cancelled_plan_id=pending_plan_id,
                     )
                 except Exception:
-                    logger.exception("修复已回答问题的工具调用失败")
+                    logger.exception("修复中断的工具调用失败")
         except Exception as e:
             from langgraph.errors import GraphRecursionError
             if not isinstance(e, GraphRecursionError):
                 logger.exception("对话出错")
             error = e
-            if pending_question_id:
+            if pending_question_id or pending_plan_id:
                 try:
                     rt.repair_dangling_tool_calls(
                         answered_questions=question_answers,
                         unanswered_question_id=pending_question_id,
+                        cancelled_plan_id=pending_plan_id,
                     )
                 except Exception:
-                    logger.exception("修复未回答问题的工具调用失败")
+                    logger.exception("修复未完成的工具调用失败")
         finally:
+            self._active_bridge = None
             if ctx is not None:
                 ctx.turn_bridge = None
             for name in always_allow:  # 一轮结束后再更新策略，避免中断恢复时重放不一致
@@ -405,6 +450,7 @@ class TurnRunner:
         user_input: str,
         *,
         command_origin: dict[str, Any] | None = None,
+        mode_reminder: ModeReminderKind | None = None,
     ) -> HumanMessage:
         # 项目说明（MIMIR.md）在会话中途变化时，把最新内容记在本轮用户消息上，发送时附带提醒
         from .commands import COMMAND_ORIGIN_KEY
@@ -421,9 +467,11 @@ class TurnRunner:
             kwargs[PROJECT_UPDATE_KEY] = update
         if command_origin is not None:
             kwargs[COMMAND_ORIGIN_KEY] = dict(command_origin)
-        message = HumanMessage(user_input, additional_kwargs=kwargs)
+        message: HumanMessage = HumanMessage(user_input, additional_kwargs=kwargs)
+        if mode_reminder is not None:
+            message = with_mode_reminder(message, mode_reminder)  # type: ignore[assignment]
         snapshot = self.rt.take_todo_snapshot()
-        return with_todo_reminder(message, "snapshot", snapshot) if snapshot else message
+        return with_todo_reminder(message, "snapshot", snapshot) if snapshot else message  # type: ignore[return-value]
 
     def _stream(self, payload: Any, config: dict) -> None:
         modes = ["messages", "updates", "custom"] if self.streaming else ["updates", "custom"]
@@ -522,4 +570,13 @@ class TurnRunner:
                         self.emit(ToolResult(m))
                 if "todos" in value:
                     self.emit(TodosUpdated([dict(item) for item in value["todos"]]))
+                if "execution_mode" in value:
+                    new_mode = value["execution_mode"]
+                    if new_mode in ("default", "plan", "auto"):
+                        set_mode = getattr(self.rt, "set_mode", None)
+                        if callable(set_mode):
+                            set_mode(new_mode)
+                        self.emit(ModeChanged(new_mode))
+                if value.get("plan_auto_approve_edits") and self._active_bridge is not None:
+                    self._active_bridge.allow_subagent_tools(PLAN_EDIT_TOOLS)
                 self.emit(Status(THINKING))

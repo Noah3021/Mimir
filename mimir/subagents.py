@@ -43,6 +43,7 @@ SUBAGENT_FORBIDDEN_TOOLS = frozenset({
     "subagent",
     "ask_user",
     "todo_write",
+    "submit_plan",
     "shell_output",
     "kill_shell",
 })

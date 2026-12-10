@@ -40,6 +40,14 @@ from .approval import ApprovalPolicy
 from .commands import strip_command_metadata
 from .config import ContextConfig
 from .context import ContextPlan, estimate_message_tokens, estimate_text_tokens, history_budget, plan_context
+from .plan import (
+    PLAN_ALLOWED_TOOLS,
+    PLAN_BLOCKED_MESSAGE,
+    PLAN_EDIT_TOOLS,
+    SubmitPlanArgs,
+    inject_mode_reminders,
+    normalize_plan_decision,
+)
 from .project_context import ProjectContext, inject_context, inject_updates, latest_update
 from .summary import build_summary_request, split_chunks, summary_block, todo_summary_block
 from .tool_clearing import clear_boundary, clear_old_tool_outputs
@@ -55,6 +63,9 @@ class AgentState(MessagesState):
     todos: list[dict]   # 当前会话的完整任务清单
     todo_calls_since_update: int  # 上次成功更新清单之后的工具调用数
     todo_nudge_sent: bool         # 当前更新周期是否已经提醒
+    execution_mode: str           # 当前生效的运行模式："default" | "plan" | "auto"
+    plan_auto_approve_edits: bool # 批准计划后仅对本轮后续工具自动放行文件编辑
+    plan_exit_turn: bool          # 计划审批选择“暂不执行”时直接结束本轮
 
 
 def message_text(msg: BaseMessage) -> str:
@@ -307,7 +318,11 @@ def build_agent_graph(
                 time.sleep(delay)
 
     def message_cost(message: BaseMessage) -> int:
-        return estimate_message_tokens(strip_command_metadata(inject_todo_reminders(inject_updates([message])))[0])
+        return estimate_message_tokens(
+            strip_command_metadata(
+                inject_todo_reminders(inject_mode_reminders(inject_updates([message])))
+            )[0]
+        )
 
     def cleared_message_cost(message: BaseMessage) -> int:
         return message_cost(clear_old_tool_outputs([message], 1, min_chars=ctx.clear_min_chars)[0])
@@ -410,6 +425,7 @@ def build_agent_graph(
         # 项目说明更新提醒拼在记录它的那条用户消息前面；项目上下文拼在（压缩后剩余的）第一条用户消息前面。
         # 两者都只影响发送内容，不改动状态里的消息
         history = inject_updates(history)
+        history = inject_mode_reminders(history)
         history = inject_todo_reminders(history)
         history = strip_command_metadata(history)
         history = inject_context(history, project_text(state["messages"], cut))
@@ -422,11 +438,15 @@ def build_agent_graph(
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
 
-        # 阶段 1：先校验，再按调用顺序处理审批和提问；不执行任何副作用。
+        # 阶段 1：先校验，再按调用顺序处理计划门禁、审批和提问；不执行任何副作用。
         decisions: dict[str, tuple[bool, str]] = {}
         prepared_results: dict[str, ToolMessage] = {}
         configurable = (config or {}).get("configurable", {})
         allow_questions = configurable.get("allow_user_questions", questions_enabled)
+        # 重放安全：整次 tools_node 期间只读取入口状态，绝不在恢复 submit_plan 前改变分支条件
+        current_mode = state.get("execution_mode") or configurable.get("execution_mode") or "default"
+        auto_approve_edits = bool(state.get("plan_auto_approve_edits", False))
+        plan_state_updates: dict[str, Any] = {"plan_exit_turn": False}
         for tc in calls:
             name, call_id = tc["name"], tc["id"]
             tool = tools_by_name.get(name)
@@ -440,6 +460,8 @@ def build_agent_graph(
             try:
                 if name == "ask_user":
                     question_args = AskUserArgs.model_validate(tc.get("args") or {})
+                elif name == "submit_plan":
+                    plan_args = SubmitPlanArgs.model_validate(tc.get("args") or {})
                 else:
                     tool.get_input_schema().model_validate(tc.get("args") or {})
             except ValidationError as exc:
@@ -448,6 +470,60 @@ def build_agent_graph(
                 prepared_results[call_id] = ToolMessage(
                     f"错误：参数不合法（{location}）：{error['msg']}",
                     tool_call_id=call_id, name=name, status="error",
+                )
+                continue
+
+            if name == "submit_plan" and current_mode == "plan":
+                decision = interrupt({
+                    "type": "plan",
+                    "title": plan_args.title,
+                    "plan": plan_args.plan,
+                    "id": call_id,
+                })
+                action, feedback = normalize_plan_decision(decision)
+                if action == "approve":
+                    prepared_results[call_id] = ToolMessage(
+                        "用户已批准该计划，已退出计划模式。请立即按计划逐步实施。",
+                        tool_call_id=call_id, name=name,
+                    )
+                    plan_state_updates["execution_mode"] = "default"
+                    plan_state_updates["plan_auto_approve_edits"] = False
+                    plan_state_updates["plan_exit_turn"] = False
+                elif action == "approve_edits":
+                    prepared_results[call_id] = ToolMessage(
+                        "用户已批准该计划并授权本轮自动放行文件编辑（write_file / edit_file / multi_edit），"
+                        "已退出计划模式。请立即按计划逐步实施。",
+                        tool_call_id=call_id, name=name,
+                    )
+                    plan_state_updates["execution_mode"] = "default"
+                    plan_state_updates["plan_auto_approve_edits"] = True
+                    plan_state_updates["plan_exit_turn"] = False
+                elif action == "exit":
+                    prepared_results[call_id] = ToolMessage(
+                        "用户选择暂不执行该计划，已退出计划模式。",
+                        tool_call_id=call_id, name=name,
+                    )
+                    plan_state_updates["execution_mode"] = "default"
+                    plan_state_updates["plan_auto_approve_edits"] = False
+                    plan_state_updates["plan_exit_turn"] = True
+                else:
+                    detail = f"修改意见如下：{feedback}\n" if feedback else ""
+                    prepared_results[call_id] = ToolMessage(
+                        f"用户未批准当前计划，{detail}请调整后重新调用 submit_plan。",
+                        tool_call_id=call_id, name=name,
+                    )
+                    plan_state_updates["execution_mode"] = "plan"
+                    plan_state_updates["plan_auto_approve_edits"] = False
+                    plan_state_updates["plan_exit_turn"] = False
+                continue
+
+            if (
+                current_mode == "plan"
+                and name not in PLAN_ALLOWED_TOOLS
+                and not is_tool_call_read_only(tc, tools_by_name)
+            ):
+                prepared_results[call_id] = ToolMessage(
+                    PLAN_BLOCKED_MESSAGE, tool_call_id=call_id, name=name, status="error",
                 )
                 continue
 
@@ -478,7 +554,10 @@ def build_agent_graph(
                     )
                 continue
 
-            if approval.needs(tc["name"], tc["args"]):
+            needs_approval = approval.needs(tc["name"], tc["args"])
+            if needs_approval and auto_approve_edits and tc["name"] in PLAN_EDIT_TOOLS:
+                needs_approval = False
+            if needs_approval:
                 decision = interrupt({"type": "approval", "tool": tc["name"], "args": tc["args"], "id": tc["id"]})
                 decisions[tc["id"]] = _normalize_decision(decision)
 
@@ -523,8 +602,13 @@ def build_agent_graph(
             if todo_calls >= todo_nudge_calls and not todo_nudge_sent:
                 results[-1] = with_todo_reminder(results[-1], "nudge", todos)
                 todo_nudge_sent = True
-        return {**state_updates, "messages": results,
+        return {**state_updates, **plan_state_updates, "messages": results,
                 "todo_calls_since_update": todo_calls, "todo_nudge_sent": todo_nudge_sent}
+
+    def route_after_tools(state: AgentState) -> str:
+        if state.get("plan_exit_turn"):
+            return END
+        return route_in(state)
 
     def route(state: AgentState) -> str:
         if cancel_event.is_set():
@@ -539,5 +623,5 @@ def build_agent_graph(
     graph.add_conditional_edges(START, route_in, ["compact", "agent", END])
     graph.add_edge("compact", "agent")
     graph.add_conditional_edges("agent", route, ["tools", END])
-    graph.add_conditional_edges("tools", route_in, ["compact", "agent", END])
+    graph.add_conditional_edges("tools", route_after_tools, ["compact", "agent", END])
     return graph.compile(checkpointer=checkpointer)
