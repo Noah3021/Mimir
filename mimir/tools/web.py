@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from .. import __version__
 from ..config import ToolsConfig
-from ._common import ToolResult, fail, set_meta, truncate_output
+from ._common import ToolResult, escape_external_data, fail, set_meta, truncate_output, wrap_external_data
 from .context import ToolContext
 
 _DROP_TAGS = {"script", "style", "nav", "footer", "noscript", "template", "svg", "iframe"}
@@ -342,13 +342,11 @@ def _decode_fetch_body(data: bytes, content_type: str) -> str:
 
 
 def _wrap_external_data(text: str, source: str) -> str:
-    source = source.replace('"', "%22")
-    text = _escape_external_data(text)
-    return f'<external-data source="{source}">\n{text}\n</external-data>'
+    return wrap_external_data(source, text)
 
 
 def _escape_external_data(text: str) -> str:
-    return re.sub(r"</external-data", r"<\\/external-data", text, flags=re.IGNORECASE)
+    return escape_external_data(text)
 
 
 def _request_failure(url: str, error: httpx.RequestError) -> FetchResult:

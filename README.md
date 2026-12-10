@@ -140,6 +140,7 @@ models:
 - `tools`：工作目录、禁用工具、需确认的工具、输出长度上限、`read`（`read_file` 默认读取行数 `max_lines`、单行截断长度 `max_line_chars`）、`search.ripgrep`（`glob` / `grep` 使用的 ripgrep：`auto` 默认，优先用程序自带的 rg，找不到再用 PATH 里的；也可填路径或 PATH 命令名；`off` 只用内置实现，找不到时会打警告并自动退回内置实现）、`shell`（`executable` 默认 `auto`，Windows 优先 Git Bash、其次 PowerShell / cmd，`null` 同 `auto`，想用 cmd 请显式填 `cmd.exe`；`timeout` 仅用于前台；`max_background` 为后台运行数量上限，默认 4，必须为正整数；`env_passthrough` 允许透传给子进程的敏感变量名；`output_dir` 保存前台超长输出与后台完整日志；`blocked_patterns` 危险片段黑名单）。旧配置里自己写过 `require_approval`、其中有 `edit_file` 但没有 `multi_edit` 的，启动时会自动把 `multi_edit` 也算作需要确认。
 - `tools.web`：联网工具开关 `enabled`、是否允许读取内网地址 `allow_private_network`、网页域名黑名单 `blocked_domains`，以及搜索后端 `search.provider` 和 Key 引用 `search.api_key`，用法见下文。
 - `skills`：Skills 与自定义斜杠命令配置，包含开关 `enabled`（默认 `true`）、兼容扫描 `.agents/skills` 目录 `compat_agents_dir`（默认 `true`）、额外技能根目录列表 `extra_dirs` 和按技能名禁用的 `disabled`。
+- `mcp`：MCP 客户端配置，包含开关 `enabled`（默认 `true`）、直绑工具上限 `direct_tool_limit`（默认 `20`，超出自动转为延迟按需调用）与全局服务表 `servers`（也可写入 `~/.mimir/mcp.json` 或 `<工作目录>/.mimir/mcp.json`，兼容 `mcpServers` 格式）。
 - `memory`：SQLite 数据库路径；`transcripts` 明文对话记录的开关与目录。
 - `cli` / `logging`：流式输出、显示工具调用/推理过程、输入历史、日志文件。
 
@@ -221,6 +222,9 @@ tools:
 | `load_skill` | 按名称读取已安装技能的完整 `SKILL.md` 指引、技能目录与附属文件清单 | |
 | `web_fetch` | 读取网页，HTML 转 Markdown；完整显示 URL，超长 URL 或查询参数触发确认 | 按参数 |
 | `web_search` | Tavily 搜索，返回标题、链接和摘要；配置后启用 | |
+| `mcp__<服务>__<工具>` | 直绑 MCP 外部工具（按配置与 `direct_tool_limit` 自动注册，超 64 字符附短哈希） | 非只读需确认 |
+| `mcp_inspect` / `mcp_call` | 延迟加载 MCP 工具的 Schema 查询（只读）与按需调用（按具体目标工具粒度审批） | `mcp_call` 按参数 |
+| `mcp_list_resources` / `mcp_read_resource` | 列出与读取支持 `resources` 能力的 MCP 外部资源 | 读取按服务只读 |
 
 文件与本地搜索工具可读取工作目录、已启用技能目录及配置的工具输出目录，写入仍限于工作目录。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
 
@@ -261,6 +265,13 @@ TUI 在动态区展示角色、ID、任务简述、当前活动、步数与耗�
   2. **批准并本轮免批文件编辑**：切回 `default` 模式，仅在本轮内自动放行 `write_file` / `edit_file` / `multi_edit`（其他危险工具仍照常审批，且不影响下一轮）；
   3. **暂不执行（退出计划模式）**：切回 `default` 模式并结束本轮，将控制权交回输入框；
   4. **直接输入文字回车**：提出修改意见，保持计划模式让模型继续补充调研或修订方案；按 `Esc` 取消提交并保持计划模式。
+
+### MCP 客户端
+
+- **零新增依赖与三层配置**：基于标准库与现有 `httpx` 实现同步 JSON-RPC 2.0 MCP 客户端，支持 `stdio`（本地子进程）、`streamable_http`（默认 HTTP，支持 JSON 与 SSE 响应、`Mcp-Session-Id` 与关闭 `DELETE`）及旧版 `sse`（`/sse` 返回 404/405 自动回退）。按 `~/.mimir/config.yaml`（`mcp.servers`）→ `~/.mimir/mcp.json` → `<工作目录>/.mimir/mcp.json` 合并，同时兼容 `{"mcpServers": {...}}` 与扁平对象写法，支持 `${ENV_VAR}` 环境变量插值。
+- **项目级 `stdio` 首次信任确认**：项目 `.mimir/mcp.json` 中的 `stdio` 命令按 `(workspace, name, command, args, env_keys, cwd)` 计算 SHA-256 指纹并持久化至 `~/.mimir/data/trusted_mcp.json`；交互终端首次启动或 `/mcp reconnect` 明确展示命令、参数与环境变量键名供确认，命令或参数变更后自动重新询问，`-p` 非交互模式自动跳过未信任服务并输出黄色警告。子进程先剥离宿主机敏感环境变量再叠加显式声明的 `env`，退出时经 Windows Job Object / Unix 进程组彻底终结整棵进程树。
+- **自适应上下文控制与权限打通**：未显式 `defer: true` 的工具总数不超过 `mcp.direct_tool_limit`（默认 20）时直接绑定为动态 Pydantic `BaseTool`；超出部分自动转为延迟按需模式（首轮 `<project-context>` 附紧凑目录，通过 `mcp_inspect` + `mcp_call` 调用，审批框与“始终允许”按具体 `mcp__<服务>__<工具>` 粒度控制）。不信任服务端自报的 `readOnlyHint`，仅按用户配置的 `read_only` / `read_only_tools` 判定只读；返回结果统一以 `<external-data>` 包裹并支持超长落盘。只读 MCP 工具自动对 `/plan`、内置 `explore`/`plan` 子智能体放行，自定义子智能体 `tools` 支持 `mcp__<服务>__*` 通配展开。
+- **管理与诊断**：对话内使用 `/mcp [status | tools [服务名] | reconnect [服务名]]` 查看状态、工具清单或重连刷新绑定；运行 `mimir doctor`（或 `mimir doctor --offline`）自动检查 MCP 配置语法、本地命令与在线握手连通性。
 
 ### 后台命令
 
@@ -312,7 +323,7 @@ Mimir/
     ├── skills.py            # Skills 多目录发现、目录快照与 load_skill 按需加载工具
     ├── commands.py          # 自定义斜杠命令扫描、参数展开与 /skills 展示
     ├── plan.py              # /plan 三态运行模式、保缓存模式提醒、submit_plan 工具与计划审批面板
-    ├── commands.py          # 自定义斜杠命令扫描、参数展开与 /skills 展示
+    ├── mcp/                 # 零依赖同步 MCP 客户端（config 合并与信任存储 / transport stdio+HTTP+SSE / client 握手分页 / tools 自适应桥接 / ui /mcp 与审批渲染）
     ├── providers.py         # 接口协议（OpenAI 兼容 / Responses / Anthropic）、获取模型列表
     ├── model_management.py  # 模型选择持久化与模型、提供商配置删除
     ├── select.py            # 方向键选择组件：配置向导、分组模型切换与删除

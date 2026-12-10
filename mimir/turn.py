@@ -160,15 +160,15 @@ class TurnBridge:
         with self._approval_lock:
             if self._runner.cancelled:
                 return {"approved": False}, False
-            tool = str(value.get("tool") or "")
-            if value.get("subagent") and tool in self._subagent_allowed:
+            allow_key = str(value.get("approval_key") or value.get("tool") or "")
+            if value.get("subagent") and allow_key in self._subagent_allowed:
                 return {"approved": True}, False
             decision, always = self._runner.ask(value)
             if self._runner.cancelled:
                 return {"approved": False}, False
-            if always:
-                self._always_allow.add(tool)
-                self._subagent_allowed.add(tool)
+            if always and allow_key:
+                self._always_allow.add(allow_key)
+                self._subagent_allowed.add(allow_key)
             return decision, always
 
     def allow_subagent_tools(self, tools: Iterable[str]) -> None:

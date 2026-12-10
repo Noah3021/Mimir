@@ -44,6 +44,8 @@ from .config import (
     load_providers_and_models,
     load_settings,
 )
+from .mcp.config import TrustPromptFn
+from .mcp.ui import format_mcp_approval_args, handle_mcp_command
 from .onboarding import run_doctor, run_import, run_init
 from .model_management import delete_models, select_model
 from .plan import (
@@ -89,6 +91,7 @@ COMMANDS = [
     ("/todos", "查看当前会话的完整任务清单"),
     ("/agents [agent_id]", "查看子智能体角色、运行记录或指定子任务的对话摘要"),
     ("/skills", "查看已加载的技能（Skills）与自定义斜杠命令"),
+    ("/mcp [status|tools|reconnect]", "查看 MCP 服务与工具，或重新连接 MCP 服务"),
     ("/plan [on|off|<任务>]", "进入/退出计划模式（只读），或直接以计划模式发起任务"),
     ("/approve on|off", "开启/关闭危险操作确认"),
     ("/config", "查看当前配置"),
@@ -153,6 +156,12 @@ def tool_call_text(tc: dict) -> Text:
         brief = short(str(args.get("name") or ""))
     elif tc.get("name") == "submit_plan" and isinstance(args, dict):
         brief = short(str(args.get("title") or ""))
+    elif tc.get("name") in ("mcp_inspect", "mcp_call") and isinstance(args, dict):
+        brief = short(f"{args.get('server', '?')}/{args.get('tool', '?')}")
+    elif tc.get("name") == "mcp_list_resources" and isinstance(args, dict):
+        brief = short(str(args.get("server") or "?"))
+    elif tc.get("name") == "mcp_read_resource" and isinstance(args, dict):
+        brief = short(f"{args.get('server', '?')}: {args.get('uri', '?')}")
     else:
         brief = short(brief if brief is not None else (args or ""))
     out = Text.assemble(("● ", "magenta"), (tc.get("name", "?"), "bold"), ("(", "dim"), brief, (")", "dim"))
@@ -297,6 +306,7 @@ class AgentCLI:
         self.provider_adder = provider_adder or self._add_provider
         self.model_selector = model_selector or self._select_model
         self.removal_selector = self._select_removal
+        self.mcp_prompt_fn: TrustPromptFn | None = None
         self.allow_questions = allow_questions
         self.onboarding_complete = False
         self.session = self._make_prompt_session()
@@ -349,8 +359,14 @@ class AgentCLI:
         words = [c.split()[0] for c, _ in COMMANDS] + [
             "/quit", "/plan on", "/plan off", "/approve on", "/approve off", "/tasks kill",
             "/provider add", "/provider delete",
+            "/mcp status", "/mcp tools", "/mcp reconnect",
         ]
         words += [f"/provider delete {name}" for name in self.settings.providers]
+        mcp = getattr(self.rt, "mcp", None)
+        if mcp is not None:
+            for st in mcp.server_states():
+                words.append(f"/mcp tools {st.name}")
+                words.append(f"/mcp reconnect {st.name}")
         words += [f"/think {lv}" for lv in REASONING_LEVELS]
         commands = getattr(self.rt, "commands", None)
         if commands is not None:
@@ -695,20 +711,28 @@ class AgentCLI:
                 items.append(Text(f"URL 过长（{len(url)} 字符）或查询参数过长（{query_length} 字符），"
                                   "可能在向外发送数据", style="yellow"))
             return Group(*items)
+        mcp_renderable = format_mcp_approval_args(tool, args, tool_meta=meta)
+        if mcp_renderable is not None:
+            return mcp_renderable
         return Text(clip_lines(json.dumps(args, ensure_ascii=False, indent=2, default=str)))
 
     def approval_panel(self, value: dict) -> Panel:
         """需要确认的操作详情：命令、要写入的内容或修改的 diff。"""
         tool = value.get("tool", "?")
+        display_tool = str(value.get("approval_key") or tool)
         subagent = value.get("subagent")
         source = f" [子智能体: {subagent['agent']} · {subagent['description']}]" if subagent else ""
         return Panel(self._format_args(tool, value.get("args") or {}),
-                     title=f"[bold yellow]需要确认{escape(source)}：{escape(tool)}[/]", border_style="yellow")
+                     title=f"[bold yellow]需要确认{escape(source)}：{escape(display_tool)}[/]", border_style="yellow")
 
     def _ask_approval(self, value: dict) -> tuple[dict, bool]:
         self.printer.end()
         self.console.print(self.approval_panel(value))
-        hint = "[yellow]是否允许？[/] y=允许  n=拒绝  a=本次运行始终允许该工具  其他内容=拒绝并反馈给助手 › "
+        allow_key = str(value.get("approval_key") or value.get("tool") or "该工具")
+        hint = (
+            f"[yellow]是否允许？[/] y=允许  n=拒绝  "
+            f"a=本次运行始终允许 {escape(allow_key)}  其他内容=拒绝并反馈给助手 › "
+        )
         while True:
             ans = self.console.input(hint).strip()
             low = ans.lower()
@@ -801,6 +825,7 @@ class AgentCLI:
             "/todos": self.cmd_todos,
             "/agents": self.cmd_agents,
             "/skills": self.cmd_skills,
+            "/mcp": self.cmd_mcp,
             "/plan": self.cmd_plan,
             "/approve": self.cmd_approve,
             "/config": self.cmd_config,
@@ -1355,6 +1380,16 @@ class AgentCLI:
         """开关危险操作确认。开启时切回默认模式并清掉“本次运行始终允许”。"""
         self.set_mode("default" if enabled else "auto", clear_session_allowed=enabled)
 
+    def cmd_mcp(self, arg: str) -> None:
+        interactive = self.mcp_prompt_fn is not None or (sys.stdin.isatty() and sys.stdout.isatty())
+        handle_mcp_command(
+            self.rt,
+            arg,
+            self.console,
+            interactive=interactive,
+            prompt_fn=self.mcp_prompt_fn,
+        )
+
     def cmd_plan(self, arg: str) -> None:
         raw = arg.strip()
         low = raw.lower()
@@ -1528,10 +1563,18 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def _create_runtime(settings: Settings, args: argparse.Namespace, console: Console) -> AgentRuntime:
     default = settings.agent.default_model
     candidates = [args.model] if args.model else [default, *[n for n in settings.models if n != default]]
+    mcp_interactive = args.prompt is None and sys.stdin.isatty() and sys.stdout.isatty()
     errors = []
     for name in candidates:
         try:
-            rt = AgentRuntime(settings, name, approval_enabled=not args.yolo, reasoning=args.think)
+            rt = AgentRuntime(
+                settings,
+                name,
+                approval_enabled=not args.yolo,
+                reasoning=args.think,
+                mcp_interactive=mcp_interactive,
+                mcp_console=console,
+            )
         except ConfigError as e:
             errors.append(str(e))
             continue

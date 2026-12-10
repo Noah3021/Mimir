@@ -140,10 +140,11 @@ SUBAGENT_MAX_LINES = 4
 class _Approval:
     """底部正在等待的一次危险操作确认。future 的结果是 (决定, 是否始终允许)，由后台线程等待。"""
 
-    __slots__ = ("tool", "subagent", "future", "selected")
+    __slots__ = ("tool", "allow_key", "subagent", "future", "selected")
 
     def __init__(self, value: dict, future: concurrent.futures.Future):
         self.tool, self.future, self.selected = str(value.get("tool", "?")), future, 0
+        self.allow_key = str(value.get("approval_key") or self.tool)
         self.subagent = value.get("subagent")
 
 
@@ -386,6 +387,9 @@ class FixedInputUI:
         old_removal_selector = self.cli.removal_selector
         if self.cli.removal_selector == self.cli._select_removal:
             self.cli.removal_selector = self.run_removal_selector
+        old_mcp_prompt = self.cli.mcp_prompt_fn
+        if self.cli.mcp_prompt_fn is None:
+            self.cli.mcp_prompt_fn = self.run_mcp_trust_prompt
         try:
             self.app.run(pre_run=self._pre_run)
         finally:
@@ -407,6 +411,7 @@ class FixedInputUI:
             self.cli.provider_adder = old_provider_adder
             self.cli.model_selector = old_model_selector
             self.cli.removal_selector = old_removal_selector
+            self.cli.mcp_prompt_fn = old_mcp_prompt
         self.real_console.print("[dim]再见！[/]")
 
     def _pre_run(self) -> None:
@@ -552,6 +557,23 @@ class FixedInputUI:
                 return None
 
         return self.run_in_terminal_sync(body, in_executor=True)
+
+    def run_mcp_trust_prompt(self, spec: Any) -> bool:
+        """（后台线程）暂停聊天界面，在终端中运行项目级 stdio MCP 服务信任确认。"""
+        from .mcp.config import prompt_trust_server
+
+        def body() -> bool:
+            return prompt_trust_server(
+                spec,
+                console=self.real_console,
+                app_input=self._input,
+                app_output=self._output,
+            )
+
+        try:
+            return bool(self.run_in_terminal_sync(body, in_executor=True))
+        except (KeyboardInterrupt, EOFError):
+            return False
 
     def open_agent_browser(self) -> None:
         self.agent_browser = SubagentBrowser(self.cli.rt)
@@ -840,11 +862,11 @@ class FixedInputUI:
         width = self.term_size()[0]
         source = f" [子智能体: {ap.subagent['agent']} · {ap.subagent['description']}]" if ap.subagent else ""
         lines: list[StyleAndTextTuples] = [
-            [("class:approval-title", self._one_line(f"  ⚠ 需要确认{source}：{ap.tool}（详情见上方）", width))],
+            [("class:approval-title", self._one_line(f"  ⚠ 需要确认{source}：{ap.allow_key}（详情见上方）", width))],
         ]
         for index, (label, _, _) in enumerate(APPROVAL_CHOICES):
             selected = index == ap.selected
-            text = f"  {'❯' if selected else ' '} {index + 1}. {label.format(tool=ap.tool)}"
+            text = f"  {'❯' if selected else ' '} {index + 1}. {label.format(tool=ap.allow_key)}"
             lines.append([("class:choice-selected" if selected else "class:choice", self._one_line(text, width))])
         lines.append([("class:dim", self._one_line(
             "  ↑↓ 选择 · Enter 确认 · 输入内容后回车 = 拒绝并反馈 · Esc 拒绝并中断", width,
@@ -1301,7 +1323,7 @@ class FixedInputUI:
     def ask_approval(self, value: dict) -> tuple[dict, bool]:
         """（后台线程）TurnRunner 的确认回调：详情打印到消息区，底部显示选择框，等用户选完。"""
         cli = self.cli
-        tool = str(value.get("tool", "?"))
+        display_tool = str(value.get("approval_key") or value.get("tool", "?"))
         cli.printer.end()
         cli.console.print(cli.approval_panel(value))
         fut: concurrent.futures.Future = concurrent.futures.Future()
@@ -1316,7 +1338,7 @@ class FixedInputUI:
         finally:
             self._waiting.discard(fut)
         runner = cli._runner
-        cli.console.print(approval_result_text(decision, always, tool,
+        cli.console.print(approval_result_text(decision, always, display_tool,
                                                interrupted=runner is not None and runner.cancelled))
         return decision, always
 

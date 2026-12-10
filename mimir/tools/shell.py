@@ -493,7 +493,7 @@ def _read_process_output(stream: BinaryIO, receive: Callable[[bytes, str], None]
 
 def _spawn_process(
     argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], merge_stderr: bool = False,
-    suspended: bool = False,
+    suspended: bool = False, stdin: int = subprocess.DEVNULL,
 ) -> subprocess.Popen[bytes]:
     """按统一进程组规则启动命令，后台任务可合并标准输出和标准错误。"""
     popen_kw: dict = {}
@@ -505,7 +505,7 @@ def _spawn_process(
     else:
         popen_kw["start_new_session"] = True
     return subprocess.Popen(
-        list(argv), cwd=str(cwd), env=dict(env), stdin=subprocess.DEVNULL,
+        list(argv), cwd=str(cwd), env=dict(env), stdin=stdin,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE, **popen_kw,
     )
 
@@ -621,16 +621,26 @@ def _resume_suspended_process(pid: int) -> None:
         kernel32.CloseHandle(snapshot)
 
 
-def _spawn_background_process(
-    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str],
+def spawn_managed_process(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    stdin: int = subprocess.DEVNULL,
+    merge_stderr: bool = False,
 ) -> tuple[subprocess.Popen[bytes], int | None]:
+    """启动受进程树生命周期管理的子进程（Windows 纳入 Job Object，Unix 独立进程组）。"""
+    spawn_kw: dict = {"cwd": cwd, "env": env, "merge_stderr": merge_stderr}
+    if stdin != subprocess.DEVNULL:
+        spawn_kw["stdin"] = stdin
+
     if os.name != "nt":
-        return _spawn_process(argv, cwd=cwd, env=env, merge_stderr=True), None
+        return _spawn_process(argv, **spawn_kw), None
 
     job = _create_windows_job()
     proc = None
     try:
-        proc = _spawn_process(argv, cwd=cwd, env=env, merge_stderr=True, suspended=True)
+        proc = _spawn_process(argv, suspended=True, **spawn_kw)
         kernel32 = _windows_job_api()
         if not kernel32.AssignProcessToJobObject(job, int(proc._handle)):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -646,10 +656,20 @@ def _spawn_background_process(
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 pass
-            if proc.stdout is not None:
-                proc.stdout.close()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
         kernel32.CloseHandle(job)
         raise
+
+
+def _spawn_background_process(
+    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str],
+) -> tuple[subprocess.Popen[bytes], int | None]:
+    return spawn_managed_process(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, merge_stderr=True)
 
 
 def _terminate_windows_job(handle: int) -> None:
@@ -660,6 +680,29 @@ def _terminate_windows_job(handle: int) -> None:
 
 def _close_windows_job(handle: int) -> None:
     _windows_job_api().CloseHandle(handle)
+
+
+def terminate_managed_process(proc: subprocess.Popen[bytes], job_handle: int | None = None) -> None:
+    """终止由 spawn_managed_process 启动的整棵进程树，并释放 Windows Job Object 句柄。"""
+    terminated_by_job = False
+    if job_handle is not None:
+        try:
+            _terminate_windows_job(job_handle)
+            terminated_by_job = True
+        except OSError:
+            pass
+    if not terminated_by_job:
+        kill_process_tree(proc)
+    else:
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc)
+    if job_handle is not None:
+        try:
+            _close_windows_job(job_handle)
+        except OSError:
+            pass
 
 
 @dataclass(frozen=True)

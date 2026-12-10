@@ -463,7 +463,9 @@ def build_agent_graph(
                 elif name == "submit_plan":
                     plan_args = SubmitPlanArgs.model_validate(tc.get("args") or {})
                 else:
-                    tool.get_input_schema().model_validate(tc.get("args") or {})
+                    schema = tool.get_input_schema()
+                    if hasattr(schema, "model_validate"):
+                        schema.model_validate(tc.get("args") or {})
             except ValidationError as exc:
                 error = exc.errors()[0]
                 location = ".".join(str(part) for part in error["loc"])
@@ -558,7 +560,18 @@ def build_agent_graph(
             if needs_approval and auto_approve_edits and tc["name"] in PLAN_EDIT_TOOLS:
                 needs_approval = False
             if needs_approval:
-                decision = interrupt({"type": "approval", "tool": tc["name"], "args": tc["args"], "id": tc["id"]})
+                approval_payload: dict[str, Any] = {
+                    "type": "approval",
+                    "tool": tc["name"],
+                    "args": tc["args"],
+                    "id": tc["id"],
+                }
+                key_fn = (tool.metadata or {}).get("approval_key")
+                if callable(key_fn):
+                    key = key_fn(tc.get("args") or {})
+                    if key and key != tc["name"]:
+                        approval_payload["approval_key"] = key
+                decision = interrupt(approval_payload)
                 decisions[tc["id"]] = _normalize_decision(decision)
 
         # 阶段 2：执行

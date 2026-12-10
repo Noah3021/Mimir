@@ -177,24 +177,49 @@ def load_subagent_specs(
     return specs, warnings
 
 
-def select_role_tools(spec: SubagentSpec, tools: Sequence[BaseTool]) -> list[BaseTool]:
-    """按角色定义筛选子智能体可用工具，始终剔除禁止递归或干扰主会话的工具。"""
+def _is_mcp_tool(tool: BaseTool) -> bool:
+    meta = tool.metadata or {}
+    return bool(meta.get("mcp_direct") or meta.get("mcp_gateway") or meta.get("mcp_resource"))
+
+
+def select_role_tools(
+    spec: SubagentSpec,
+    tools: Sequence[BaseTool],
+    *,
+    mcp: Any = None,
+    disabled: Sequence[str] = (),
+) -> list[BaseTool]:
+    """按角色定义筛选子智能体可用工具，始终剔除禁止递归或干扰主会话的工具。
+
+    传入 mcp（McpManager）时，同时按角色规则纳入只读/全部或通配匹配的 MCP 工具（含延迟服务）。
+    """
     candidates = [t for t in tools if t.name not in SUBAGENT_FORBIDDEN_TOOLS]
+    if mcp is not None:
+        candidates = [t for t in candidates if not _is_mcp_tool(t)]
     if spec.tools_spec == "readonly":
-        return [t for t in candidates if (t.metadata or {}).get("read_only")]
-    if spec.tools_spec == "all":
-        return list(candidates)
-    patterns = list(spec.tools_spec)
-    selected: list[BaseTool] = []
-    for t in candidates:
-        if any(fnmatch.fnmatchcase(t.name, pat) if "*" in pat else t.name == pat for pat in patterns):
-            selected.append(t)
+        selected = [t for t in candidates if (t.metadata or {}).get("read_only")]
+    elif spec.tools_spec == "all":
+        selected = list(candidates)
+    else:
+        patterns = list(spec.tools_spec)
+        selected = [
+            t for t in candidates
+            if any(fnmatch.fnmatchcase(t.name, pat) if "*" in pat else t.name == pat for pat in patterns)
+        ]
+    if mcp is not None and getattr(mcp, "enabled", False):
+        selected.extend(mcp.build_subagent_tools(spec.tools_spec, disabled=disabled))
     return selected
 
 
-def is_role_read_only(spec: SubagentSpec, tools: Sequence[BaseTool]) -> bool:
+def is_role_read_only(
+    spec: SubagentSpec,
+    tools: Sequence[BaseTool],
+    *,
+    mcp: Any = None,
+    disabled: Sequence[str] = (),
+) -> bool:
     """角色最终可用工具全部标记 read_only=True 时，该角色为只读（可并行、免批）。"""
-    role_tools = select_role_tools(spec, tools)
+    role_tools = select_role_tools(spec, tools, mcp=mcp, disabled=disabled)
     return all(bool((t.metadata or {}).get("read_only")) for t in role_tools)
 
 
@@ -296,7 +321,12 @@ class SubagentRunner:
         spec = self.specs.get(agent_name)
         if spec is None:
             return False
-        return is_role_read_only(spec, self.rt.tools)
+        return is_role_read_only(
+            spec,
+            self.rt.tools,
+            mcp=getattr(self.rt, "mcp", None),
+            disabled=self.rt.settings.tools.disabled,
+        )
 
     def is_call_read_only(self, args: dict[str, Any]) -> bool:
         """供 graph._group_tool_calls 与未来计划模式按参数动态判定本次 subagent 调用是否只读。"""
@@ -510,7 +540,12 @@ class SubagentRunner:
         )
         if skills is not None and "load_skill" not in self.rt.settings.tools.disabled:
             candidate_tools.extend(build_skill_tools(skills))
-        role_tools = select_role_tools(spec, candidate_tools)
+        role_tools = select_role_tools(
+            spec,
+            candidate_tools,
+            mcp=getattr(self.rt, "mcp", None),
+            disabled=self.rt.settings.tools.disabled,
+        )
         sub_approval = ApprovalPolicy(
             self.rt.approval.required,
             enabled=self.rt.approval.enabled,
@@ -638,7 +673,8 @@ class SubagentRunner:
                 val["subagent"] = {"agent": spec.name, "agent_id": agent_id, "description": description}
                 self._emit_progress(
                     call_id, agent_id, spec.name, description,
-                    step, f"等待审批：{val.get('tool', '?')}", parent_thread_id=parent_thread_id,
+                    step, f"等待审批：{val.get('approval_key') or val.get('tool', '?')}",
+                    parent_thread_id=parent_thread_id,
                 )
                 bridge = self.rt.tool_ctx.turn_bridge
                 if bridge is not None:
