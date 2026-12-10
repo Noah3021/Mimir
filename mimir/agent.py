@@ -13,6 +13,7 @@ from .config import ConfigError, ModelConfig, ProviderConfig, Settings, mimir_ho
 from .graph import build_agent_graph
 from .llm import create_llm
 from .memory import SessionStore
+from .plan import ExecutionMode, build_plan_tools, normalize_mode
 from .project_context import ProjectContext, collect_project_context, latest_update, read_project_file
 from .prompts import render_system_prompt
 from .skills import build_skill_tools, load_skills, render_skills_catalog
@@ -50,6 +51,9 @@ class AgentRuntime:
         self.tools = build_tools(settings.tools, self.tool_ctx, extra_read_dirs=self.skills.read_dirs)
         if "load_skill" not in settings.tools.disabled:
             self.tools.extend(build_skill_tools(self.skills))
+        if "submit_plan" not in settings.tools.disabled:
+            self.tools.extend(build_plan_tools())
+        self._mode: ExecutionMode = "default" if approval_enabled else "auto"
         self.approval = ApprovalPolicy(settings.tools.require_approval, enabled=approval_enabled,
                                        arg_rules={"web_fetch": web_fetch_needs_approval})
         self.store = SessionStore(settings.memory.db_path)
@@ -224,10 +228,36 @@ class AgentRuntime:
         )
         return {"file": p.file, "text": text, "truncated": truncated}
 
+    # ---------- 运行模式 ----------
+    @property
+    def mode(self) -> ExecutionMode:
+        """当前运行模式：default（需审批） / plan（计划只读） / auto（免审批）。"""
+        if self._mode == "plan":
+            return "plan"
+        return "default" if self.approval.enabled else "auto"
+
+    def set_mode(self, mode: ExecutionMode, *, clear_session_allowed: bool = False) -> ExecutionMode:
+        """切换三态运行模式并联动 approval.enabled，不重建图或工具绑定以保护提示词缓存。"""
+        target = normalize_mode(mode)
+        self._mode = target
+        self.approval.enabled = target != "auto"
+        if clear_session_allowed and target != "auto":
+            self.approval.session_allowed.clear()
+        return target
+
+    def last_session_mode(self) -> ExecutionMode:
+        """当前会话检查点中最近一次持久化的运行模式（空会话或旧检查点默认为 default）。"""
+        try:
+            values = self.state().values or {}
+        except Exception:
+            return "default"
+        raw = values.get("execution_mode")
+        return raw if raw in ("default", "plan", "auto") else "default"
+
     # ---------- 会话 ----------
     def run_config(self) -> dict:
         return {
-            "configurable": {"thread_id": self.thread_id},
+            "configurable": {"thread_id": self.thread_id, "execution_mode": self.mode},
             "recursion_limit": self.settings.agent.recursion_limit,
         }
 
@@ -263,6 +293,7 @@ class AgentRuntime:
         *,
         answered_questions: dict[str, dict] | None = None,
         unanswered_question_id: str | None = None,
+        cancelled_plan_id: str | None = None,
     ) -> int:
         """补齐中断轮次里未完成的工具调用，保留已经收到的问题回答。"""
         msgs = self.messages()
@@ -283,6 +314,11 @@ class AgentRuntime:
             elif name == "ask_user" and call_id == unanswered_question_id:
                 tool_msgs.append(ToolMessage(
                     question_answer_json({"selected": [], "text": "用户未回答"}),
+                    tool_call_id=call_id, name=name, status="error",
+                ))
+            elif name == "submit_plan" and call_id == cancelled_plan_id:
+                tool_msgs.append(ToolMessage(
+                    "计划提交已被用户取消，当前仍处于计划模式。",
                     tool_call_id=call_id, name=name, status="error",
                 ))
             else:

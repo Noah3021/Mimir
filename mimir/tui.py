@@ -47,6 +47,7 @@ from rich.padding import Padding
 from rich.text import Text
 
 from .cli import EXIT_WORDS, AgentCLI, stream_renderable
+from .plan import PLAN_CHOICES, ExecutionMode, next_mode, plan_panel, plan_result_text
 from .subagent_ui import SubagentBrowser
 from .turn import THINKING, SubagentProgress
 from .usage import Usage, fmt_tokens, summarize
@@ -54,7 +55,7 @@ from .usage import Usage, fmt_tokens, summarize
 logger = logging.getLogger("mimir")
 
 SPINNER = "·✢✳✻✽✻✳✢"
-HINT = "/help 查看命令 · ← 选择子智能体 · Esc+Enter 换行 · Esc 中断回答 · Shift+Tab 开关审批 · 连按两次 Ctrl+C 退出"
+HINT = "/help 查看命令 · ← 选择子智能体 · Esc+Enter 换行 · Esc 中断回答 · Shift+Tab 切换模式 · 连按两次 Ctrl+C 退出"
 INTERRUPTING = "正在中断…（当前步骤结束后停止）"
 
 STYLE = Style.from_dict({
@@ -66,6 +67,7 @@ STYLE = Style.from_dict({
     "queued": "#8a8a8a",
     "approval": "#8a8a8a",
     "approval-off": "ansiyellow",
+    "plan-mode": "bold #00afff",
     "ctx-low": "#8a8a8a",
     "ctx-mid": "ansiyellow",
     "ctx-high": "ansired",
@@ -118,7 +120,7 @@ def cache_text(session: Usage | None) -> StyleAndTextTuples:
             ("class:dim", f" · 命中 {fmt_tokens(session.cache_read)}")]
 
 
-# 底部状态栏数据：审批、上下文、会话用量、Shell 子目录、后台任务数、当前模型及推理强度
+# 底部状态栏数据：审批、上下文、会话用量、Shell 子目录、后台任务数、当前模型、推理强度与运行模式
 class FooterState(NamedTuple):
     approval_enabled: bool
     context: tuple[int, int] | None
@@ -127,6 +129,7 @@ class FooterState(NamedTuple):
     background_count: int = 0
     model: str = ""
     reasoning: str = ""
+    mode: str = ""
 
 
 TOOL_OUTPUT_MAX_LINES = 5
@@ -142,6 +145,17 @@ class _Approval:
     def __init__(self, value: dict, future: concurrent.futures.Future):
         self.tool, self.future, self.selected = str(value.get("tool", "?")), future, 0
         self.subagent = value.get("subagent")
+
+
+class _PlanReview:
+    """底部正在等待的一次实施计划审批。future 的结果是计划决策字典或 None（取消）。"""
+
+    __slots__ = ("title", "future", "selected")
+
+    def __init__(self, value: dict, future: concurrent.futures.Future):
+        self.title = str(value.get("title") or "实施方案").strip()
+        self.future = future
+        self.selected = 0
 
 
 class _Question:
@@ -257,6 +271,9 @@ class DynamicPrinter:
     def subagent_progress(self, progress: SubagentProgress) -> None:
         self.ui.call(lambda: self.ui.update_subagent(progress))
 
+    def mode_changed(self, mode: str) -> None:
+        self.ui.call(lambda: self.ui.update_mode(mode))
+
     def discard(self) -> None:
         self.ui.call(self.ui.discard_stream)
 
@@ -287,6 +304,7 @@ class FixedInputUI:
         self.pending: deque[str] = deque()  # 排队等待处理的输入
         self.approval: _Approval | None = None  # 正在等待的危险操作确认
         self.question: _Question | None = None
+        self.plan_review: _PlanReview | None = None  # 正在等待的实施计划审批
         self.todos = [dict(item) for item in cli.rt.todos()]
         self._todos_hidden = False
         self._stash: Document | None = None  # 确认期间输入框用来写反馈，原来没发出去的内容先存起来
@@ -319,7 +337,7 @@ class FixedInputUI:
             completer=WordCompleter(cli.completion_words(), ignore_case=True, sentence=True),
             # 只在输入斜杠命令时边输边补全
             complete_while_typing=Condition(
-                lambda: self.question is None and self.buffer.text.startswith("/"),
+                lambda: self.question is None and self.plan_review is None and self.buffer.text.startswith("/"),
             ),
         )
         self.input_window = Window(
@@ -358,6 +376,7 @@ class FixedInputUI:
         self.cli.printer = DynamicPrinter(self, self.cli.settings.cli.show_reasoning)
         old_approver, self.cli.approver = self.cli.approver, self.ask_approval
         old_questioner, self.cli.questioner = self.cli.questioner, self.ask_question
+        old_plan_approver, self.cli.plan_approver = self.cli.plan_approver, self.ask_plan
         old_provider_adder = self.cli.provider_adder
         if self.cli.provider_adder == self.cli._add_provider:
             self.cli.provider_adder = self.run_provider_wizard
@@ -373,6 +392,7 @@ class FixedInputUI:
             self.exiting = True
             self.interrupt()
             self.resolve_question(None)
+            self.resolve_plan(None)
             self.resolve_approval({"approved": False})
             self.loop = None
             for f in list(self._waiting):
@@ -383,6 +403,7 @@ class FixedInputUI:
                 self.worker.join(2)
             self.cli.console, self.cli.printer = self.real_console, old_printer
             self.cli.approver, self.cli.questioner = old_approver, old_questioner
+            self.cli.plan_approver = old_plan_approver
             self.cli.provider_adder = old_provider_adder
             self.cli.model_selector = old_model_selector
             self.cli.removal_selector = old_removal_selector
@@ -691,6 +712,10 @@ class FixedInputUI:
         self.todos = [dict(item) for item in todos]
         self._todos_hidden = False
 
+    def update_mode(self, mode: str) -> None:
+        """（界面线程）实时更新底部状态栏的运行模式。"""
+        self.footer_state = self.footer_state._replace(approval_enabled=(mode != "auto"), mode=mode)
+
     def update_subagent(self, progress: SubagentProgress) -> None:
         """（界面线程）更新活跃子任务；同批全部完成时自动收起，保留审批、焦点和输入状态。"""
         if progress.done:
@@ -745,7 +770,8 @@ class FixedInputUI:
     def _input_height(self) -> int:
         columns, rows = self.term_size()
         width = max(1, columns - 2)
-        reserve = min(3, max(1, rows - 4)) if self.question is not None or self.approval is not None else 0
+        has_modal = self.question is not None or self.approval is not None or self.plan_review is not None
+        reserve = min(3, max(1, rows - 4)) if has_modal else 0
         limit = min(10, max(1, rows - 3 - reserve))
         return min(limit, sum(max(1, (get_cwidth(line) + width - 1) // width)
                               for line in self.buffer.document.lines))
@@ -753,8 +779,12 @@ class FixedInputUI:
     def _region_heights(self) -> dict[str, int]:
         """按实际行数分配一屏空间，优先保留输入和当前问题。"""
         available = max(0, self.term_size()[1] - 3 - self._input_height())
-        interaction = len(self._question_lines(available) if self.question is not None
-                          else self._approval_lines(available))
+        if self.question is not None:
+            interaction = len(self._question_lines(available))
+        elif self.plan_review is not None:
+            interaction = len(self._plan_lines(available))
+        else:
+            interaction = len(self._approval_lines(available))
         status = int((self.running or self.exiting) and not interaction and available > 0)
         remaining = max(0, available - interaction - status)
         has_stream = bool(self.flushing or (self.current and self.current.buf.strip()))
@@ -869,10 +899,31 @@ class FixedInputUI:
             compact.append([("class:dim", hint)])
         return compact
 
+    def _plan_lines(self, height: int | None = None) -> list[StyleAndTextTuples]:
+        pr = self.plan_review
+        if pr is None or height == 0:
+            return []
+        width = self.term_size()[0]
+        lines: list[StyleAndTextTuples] = [
+            [("class:plan-mode", self._one_line(f"  ◆ 审批实施计划：{pr.title}（完整方案见上方）", width))],
+        ]
+        for index, (label, _) in enumerate(PLAN_CHOICES):
+            selected = index == pr.selected
+            text = f"  {'❯' if selected else ' '} {index + 1}. {label}"
+            lines.append([("class:choice-selected" if selected else "class:choice", self._one_line(text, width))])
+        lines.append([("class:dim", self._one_line(
+            "  ↑↓ 选择 · 1-3/Enter 确认 · 直接输入文字回车 = 提修改意见 · Esc 取消并保持计划模式", width,
+        ))])
+        if height is not None and len(lines) > height:
+            lines = [lines[0], lines[1 + pr.selected], lines[-1]][:height]
+        return lines
+
     def _interaction_lines(self) -> list[StyleAndTextTuples]:
         height = self._region_heights()["interaction"]
         if self.question is not None:
             return self._question_lines(height)
+        if self.plan_review is not None:
+            return self._plan_lines(height)
         return self._approval_lines(height)
 
     # ====================== 布局 ======================
@@ -954,16 +1005,21 @@ class FixedInputUI:
         return out
 
     def _footer_fragments(self) -> StyleAndTextTuples:
-        """底部一行：（模型 · 推理 │ ）审批 │ 上下文 │ 缓存（│ Shell: 子目录）（│ 后台任务 N）（│ 临时提示）。"""
-        enabled, usage, session, shell_cwd, background_count, model, reasoning = self.footer_state
+        """底部一行：（模型 · 推理 │ ）模式/审批 │ 上下文 │ 缓存（│ Shell: 子目录）（│ 后台任务 N）（│ 临时提示）。"""
+        enabled, usage, session, shell_cwd, background_count, model, reasoning, mode = self.footer_state
+        effective_mode = mode or ("default" if enabled else "auto")
         sep = ("class:rule", "  │  ")
         out: StyleAndTextTuples = []
+        prefix = "" if model else "  "
         if model:
             model_text = f"{model} · 推理 {reasoning}" if reasoning else model
             out += [("class:status", f"  {model_text}"), sep]
-            out += [("class:approval", "审批：开启")] if enabled else [("class:approval-off", "审批：关闭")]
+        if effective_mode == "plan":
+            out += [("class:plan-mode", f"{prefix}模式：计划（只读）")]
+        elif effective_mode == "auto":
+            out += [("class:approval-off", f"{prefix}审批：关闭")]
         else:
-            out += [("class:approval", "  审批：开启")] if enabled else [("class:approval-off", "  审批：关闭")]
+            out += [("class:approval", f"{prefix}审批：开启")]
         out += [sep, *context_bar(usage), sep, *cache_text(session)]
         if shell_cwd:
             out += [sep, ("class:dim", f"Shell: {shell_cwd}")]
@@ -978,7 +1034,8 @@ class FixedInputUI:
         kb = KeyBindings()
         browsing = Condition(lambda: self.agent_browser is not None)
         can_browse = Condition(lambda: self.agent_browser is None and self.approval is None and self.question is None
-                               and not self.buffer.complete_state and self.buffer.cursor_position == 0)
+                               and self.plan_review is None and not self.buffer.complete_state
+                               and self.buffer.cursor_position == 0)
 
         @kb.add("left", filter=can_browse, eager=True)
         def _(event):
@@ -1008,6 +1065,8 @@ class FixedInputUI:
                 self.close_agent_browser()
             elif self.question is not None:
                 self.cancel_question()
+            elif self.plan_review is not None:
+                self.cancel_plan()
             elif self.buffer.complete_state:
                 self.buffer.cancel_completion()
             elif self.approval is not None:
@@ -1024,6 +1083,9 @@ class FixedInputUI:
                 self.request_exit()
             elif self.question is not None:
                 self.cancel_question()
+                self._last_ctrl_c = now
+            elif self.plan_review is not None:
+                self.cancel_plan()
                 self._last_ctrl_c = now
             elif self.approval is not None:
                 self.reject_and_interrupt()
@@ -1058,6 +1120,19 @@ class FixedInputUI:
         for key, idx in (("1", 0), ("2", 1), ("3", 2)):
             kb.add(key, filter=approving & empty, eager=True)(lambda event, idx=idx: self.choose(idx))
 
+        reviewing_plan = Condition(lambda: self.plan_review is not None)
+
+        @kb.add("up", filter=reviewing_plan, eager=True)
+        def _(event):
+            self.move_plan_choice(-1)
+
+        @kb.add("down", filter=reviewing_plan, eager=True)
+        def _(event):
+            self.move_plan_choice(1)
+
+        for key, idx in (("1", 0), ("2", 1), ("3", 2)):
+            kb.add(key, filter=reviewing_plan & empty, eager=True)(lambda event, idx=idx: self.choose_plan(idx))
+
         questioning = Condition(lambda: self.question is not None)
         selecting = questioning & empty & Condition(lambda: not self.question.other_input)
 
@@ -1079,32 +1154,39 @@ class FixedInputUI:
         def _(event):
             self.choose_question(self.question.selected)
 
-        kb.add("tab", filter=~questioning)(generate_completions)
+        kb.add("tab", filter=~questioning & ~reviewing_plan)(generate_completions)
 
         @kb.add("s-tab")
         def _(event):
             if self.buffer.complete_state:  # 补全菜单打开时保持 prompt_toolkit 的默认行为：向后选
                 self.buffer.complete_previous()
             else:
-                self.toggle_approval()
+                self.cycle_mode()
 
         return kb
 
-    def toggle_approval(self) -> None:
-        """（界面线程）Shift+Tab：开关危险操作确认。
+    def cycle_mode(self) -> None:
+        """（界面线程）Shift+Tab：按 默认（需审批） → 计划（只读） → 免审批 循环切换。
 
         同一轮对话内策略不能变（否则 interrupt 重放时顺序会错位），所以只在空闲时切换：
         有回答在进行、有输入在排队、正在确认时，只提示不切换。
         """
         with self._cv:
             busy = self._outstanding > 0
-        if busy or self.approval is not None or self.question is not None:
-            self._set_hint("回答期间不能切换审批，等这一轮结束后再按 Shift+Tab")
+        if busy or self.approval is not None or self.question is not None or self.plan_review is not None:
+            self._set_hint("回答期间不能切换模式，等这一轮结束后再按 Shift+Tab")
             return
-        enable = not self.cli.rt.approval.enabled
-        self.cli.set_approval(enable)
-        self.footer_state = self.footer_state._replace(approval_enabled=enable)
-        self._set_hint("已开启危险操作确认" if enable else "已关闭危险操作确认，写文件和执行命令将不再询问")
+        target: ExecutionMode = next_mode(self.cli.rt.mode)
+        self.cli.set_mode(target, clear_session_allowed=(target == "default"))
+        self.footer_state = self.footer_state._replace(approval_enabled=(target != "auto"), mode=target)
+        hints = {
+            "plan": "已进入计划模式（只读），禁止修改文件与运行命令",
+            "auto": "已切换到免审批模式，写文件和执行命令将不再询问",
+            "default": "已恢复默认模式（需审批），写文件和执行命令将询问确认",
+        }
+        self._set_hint(hints[target])
+
+    toggle_approval = cycle_mode
 
     def _set_hint(self, text: str, seconds: float = 3.0) -> None:
         self.hint, self.hint_until = text, time.monotonic() + seconds
@@ -1120,6 +1202,12 @@ class FixedInputUI:
                 self.request_exit()
             else:
                 self.submit_question(line)
+            return
+        if self.plan_review is not None:  # 计划审批期间：有输入就是提修改意见，没有就选当前选项
+            if line:
+                self.resolve_plan({"action": "revise", "feedback": line})
+            else:
+                self.choose_plan(self.plan_review.selected)
             return
         if self.approval is not None:  # 确认期间：有输入就是拒绝并反馈，没有就选当前选项
             if line:
@@ -1178,6 +1266,7 @@ class FixedInputUI:
         if self._active_sub_cancel is not None:
             self._active_sub_cancel()
         self.resolve_question(None)
+        self.resolve_plan(None)
         self.resolve_approval({"approved": False})
         self.pending.clear()
         while True:
@@ -1267,6 +1356,64 @@ class FixedInputUI:
         """确认时按 Esc / Ctrl+C：拒绝这次操作并中断本轮（先中断，TurnRunner 拿到结果后就不会继续执行）。"""
         self.interrupt()
         self.resolve_approval({"approved": False})
+
+    # ====================== 计划审批 ======================
+    def ask_plan(self, value: dict) -> dict[str, Any] | None:
+        """（后台线程）TurnRunner 的计划审批回调：上方完整渲染 Markdown 计划，底部弹出审批选择框。"""
+        cli = self.cli
+        cli.printer.end()
+        cli.console.print(plan_panel(value))
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self._waiting.add(fut)
+        try:
+            if self.loop is None:
+                raise EOFError
+            self.call(lambda: self._open_plan(value, fut))
+            decision = fut.result()
+        except EOFError:
+            decision = None
+        finally:
+            self._waiting.discard(fut)
+        runner = cli._runner
+        cli.console.print(plan_result_text(decision, interrupted=runner is not None and runner.cancelled))
+        return decision
+
+    def _open_plan(self, value: dict, fut: concurrent.futures.Future) -> None:
+        if fut.done():
+            return
+        if self.exiting:
+            fut.set_result(None)
+            return
+        if self.agent_browser is not None:
+            self.close_agent_browser()
+        self._stash, self.plan_review = self.buffer.document, _PlanReview(value, fut)
+        self.buffer.reset()
+        if self.buffer.complete_state:
+            self.buffer.cancel_completion()
+
+    def move_plan_choice(self, step: int) -> None:
+        if self.plan_review is not None:
+            self.plan_review.selected = (self.plan_review.selected + step) % len(PLAN_CHOICES)
+
+    def choose_plan(self, idx: int) -> None:
+        _, action = PLAN_CHOICES[idx]
+        self.resolve_plan({"action": action})
+
+    def resolve_plan(self, decision: dict[str, Any] | None) -> None:
+        """（界面线程）关闭计划审批框，把结果交给后台线程，恢复输入框草稿。"""
+        pr, self.plan_review = self.plan_review, None
+        if pr is None:
+            return
+        self.buffer.document = self._stash or Document()
+        self._stash = None
+        if not pr.future.done():
+            pr.future.set_result(decision)
+        self.set_status(THINKING)
+
+    def cancel_plan(self) -> None:
+        """计划审批时按 Esc / Ctrl+C：取消提交并中断本轮，保持计划模式不变。"""
+        self.interrupt()
+        self.resolve_plan(None)
 
     # ====================== 用户问题 ======================
     def ask_question(self, value: dict) -> dict | None:
@@ -1412,9 +1559,11 @@ class FixedInputUI:
         except Exception:
             logger.exception("计算上下文占用失败")
             usage = session = None
+        mode = self.cli.rt.mode
         return FooterState(
-            self.cli.rt.approval.enabled, usage, session,
+            mode != "auto", usage, session,
             self._current_shell_cwd(), self._current_background_count(),
             self.cli.rt.model_config.model or self.cli.rt.model_name,
             self.cli.rt.reasoning_level,
+            mode,
         )
