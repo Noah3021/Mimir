@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
+import tempfile
 import threading
 from collections.abc import Sequence
 from datetime import datetime
@@ -157,6 +159,62 @@ class TranscriptWriter:
         else:
             rec["content"] = _plain(m.content)
         return rec
+
+    def rewrite(
+        self,
+        thread_id: str,
+        messages: Sequence[BaseMessage],
+        *,
+        profile: str,
+        model_id: str,
+    ) -> int:
+        """对话回退后按当前保留的消息列表原子重写 JSONL，保留旧消息原始时间戳。"""
+        if not self.enabled:
+            return 0
+        with self._lock:
+            path = self.path(thread_id)
+            if not messages:
+                path.unlink(missing_ok=True)
+                self._seen[thread_id] = set()
+                return 0
+            existing_lines: dict[str, str] = {}
+            if path.is_file():
+                try:
+                    with path.open(encoding="utf-8") as f:
+                        for raw in f:
+                            line = raw.rstrip("\r\n")
+                            if not line:
+                                continue
+                            try:
+                                mid = json.loads(line).get("message_id")
+                            except (json.JSONDecodeError, AttributeError):
+                                continue
+                            if mid and mid not in existing_lines:
+                                existing_lines[mid] = line
+                except OSError:
+                    existing_lines = {}
+            now = now_iso()
+            out_lines: list[str] = []
+            keys: set[str] = set()
+            for i, m in enumerate(messages):
+                key = m.id or f"{m.type}-{i}"
+                keys.add(key)
+                if key in existing_lines:
+                    out_lines.append(existing_lines[key])
+                else:
+                    rec = self._record(m, key, thread_id, profile, model_id, now)
+                    out_lines.append(json.dumps(rec, ensure_ascii=False, default=str))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write("\n".join(out_lines) + "\n")
+                os.replace(tmp_path, path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            self._seen[thread_id] = keys
+            return len(out_lines)
 
     def delete(self, thread_id: str) -> None:
         with self._lock:

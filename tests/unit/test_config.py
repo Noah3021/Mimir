@@ -596,3 +596,52 @@ mcp:
 def test_mcp_config_invalid_values_rejected(cfg_dir, workspace, snippet, match):
     with pytest.raises(ConfigError, match=match):
         load(cfg_dir, BASE + snippet, workspace)
+
+
+def test_memory_snapshots_defaults_and_overrides(cfg_dir, workspace):
+    s_default = load(cfg_dir, BASE, workspace)
+    snap = s_default.memory.snapshots
+    assert snap.enabled is True
+    assert snap.dir == (cfg_dir / "data" / "snapshots").resolve()
+    assert snap.max_turns_per_session == 50
+    assert snap.max_file_bytes == 5 * 1024 * 1024
+
+    text = BASE + """
+memory:
+  snapshots:
+    enabled: false
+    dir: custom_snaps
+    max_turns_per_session: 12
+    max_file_bytes: 1048576
+"""
+    s = load(cfg_dir, text, workspace)
+    assert s.memory.snapshots.enabled is False
+    assert s.memory.snapshots.dir == (cfg_dir / "custom_snaps").resolve()
+    assert s.memory.snapshots.max_turns_per_session == 12
+    assert s.memory.snapshots.max_file_bytes == 1048576
+
+
+@pytest.mark.parametrize(
+    ("snippet", "match"),
+    [
+        ("memory:\n  snapshots: bad\n", "memory.snapshots 必须是键值对"),
+        ("memory:\n  snapshots:\n    enabled: 'yes'\n", "memory.snapshots.enabled 必须为布尔值"),
+        (
+            "memory:\n  snapshots:\n    max_turns_per_session: 0\n",
+            "memory.snapshots.max_turns_per_session 必须为正整数",
+        ),
+        (
+            "memory:\n  snapshots:\n    max_turns_per_session: true\n",
+            "memory.snapshots.max_turns_per_session 必须为正整数",
+        ),
+        (
+            "memory:\n  snapshots:\n    max_turns_per_session: 1.5\n",
+            "memory.snapshots.max_turns_per_session 必须为正整数",
+        ),
+        ("memory:\n  snapshots:\n    max_file_bytes: 0\n", "memory.snapshots.max_file_bytes 必须为正整数"),
+        ("memory:\n  snapshots:\n    max_file_bytes: false\n", "memory.snapshots.max_file_bytes 必须为正整数"),
+    ],
+)
+def test_memory_snapshots_invalid_values_rejected(cfg_dir, workspace, snippet, match):
+    with pytest.raises(ConfigError, match=match):
+        load(cfg_dir, BASE + snippet, workspace)

@@ -255,11 +255,11 @@ class TurnRunner:
             config = rt.run_config()
             config["configurable"]["allow_user_questions"] = self.allow_questions
             config["configurable"]["execution_mode"] = current_mode
-            rt.begin_turn()
             try:
                 rt.repair_dangling_tool_calls()
             except Exception:
                 logger.exception("修复中断的工具调用失败")
+            rt.begin_turn()
             while True:
                 self._check_cancel()
                 if payload is None:
@@ -359,6 +359,11 @@ class TurnRunner:
                 ctx.turn_bridge = None
             for name in always_allow:  # 一轮结束后再更新策略，避免中断恢复时重放不一致
                 rt.approval.allow(name)
+            if hasattr(rt, "commit_turn_checkpoint"):
+                try:
+                    rt.commit_turn_checkpoint(display_input or user_input)
+                except Exception:
+                    logger.exception("保存轮次检查点与文件快照失败")
             try:
                 rt.record_turn(display_input or user_input)
             except Exception:
@@ -399,11 +404,11 @@ class TurnRunner:
         interrupted, error = False, None
         recorded = False
         try:
-            rt.begin_turn()
             try:
                 rt.repair_dangling_tool_calls()
             except Exception:
                 logger.exception("修复中断的工具调用失败")
+            rt.begin_turn()
             self._check_cancel()
             self.emit(Status(f"子智能体 {agent} 执行中…"))
             result = rt.subagents.run(
@@ -447,6 +452,11 @@ class TurnRunner:
                 ctx.turn_bridge = None
             for name in always_allow:
                 rt.approval.allow(name)
+            if hasattr(rt, "commit_turn_checkpoint"):
+                try:
+                    rt.commit_turn_checkpoint(display_input)
+                except Exception:
+                    logger.exception("保存轮次检查点与文件快照失败")
             if recorded:
                 try:
                     rt.record_turn(display_input)
@@ -473,6 +483,7 @@ class TurnRunner:
         # 项目说明（MIMIR.md）在会话中途变化时，把最新内容记在本轮用户消息上，发送时附带提醒
         from .commands import COMMAND_ORIGIN_KEY
         from .project_context import PROJECT_UPDATE_KEY
+        from .snapshots import with_rewind_reminder
         from .todo import with_todo_reminder
         update = None
         try:
@@ -488,6 +499,10 @@ class TurnRunner:
         message: HumanMessage = HumanMessage(user_input, additional_kwargs=kwargs)
         if mode_reminder is not None:
             message = with_mode_reminder(message, mode_reminder)  # type: ignore[assignment]
+        if hasattr(self.rt, "take_rewind_notice"):
+            rewind_notice = self.rt.take_rewind_notice()
+            if rewind_notice:
+                message = with_rewind_reminder(message, rewind_notice)  # type: ignore[assignment]
         snapshot = self.rt.take_todo_snapshot()
         return with_todo_reminder(message, "snapshot", snapshot) if snapshot else message  # type: ignore[return-value]
 

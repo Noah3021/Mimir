@@ -51,6 +51,7 @@ from .plan import (
     normalize_plan_decision,
 )
 from .project_context import ProjectContext, inject_context, inject_updates, latest_update
+from .snapshots import inject_rewind_reminders
 from .summary import build_summary_request, split_chunks, summary_block, todo_summary_block
 from .todo import inject_todo_reminders, with_todo_reminder
 from .tool_clearing import clear_boundary, clear_old_tool_outputs
@@ -501,7 +502,9 @@ def build_agent_graph(
     def message_cost(message: BaseMessage) -> int:
         return estimate_message_tokens(
             strip_command_metadata(
-                inject_todo_reminders(inject_mode_reminders(inject_updates([message])))
+                inject_todo_reminders(
+                    inject_rewind_reminders(inject_mode_reminders(inject_updates([message])))
+                )
             )[0]
         )
 
@@ -612,6 +615,7 @@ def build_agent_graph(
         # 两者都只影响发送内容，不改动状态里的消息
         history = inject_updates(history)
         history = inject_mode_reminders(history)
+        history = inject_rewind_reminders(history)
         history = inject_todo_reminders(history)
         history = strip_command_metadata(history)
         history = inject_context(history, project_text(state["messages"], cut))
@@ -879,7 +883,7 @@ def build_agent_graph(
         return route_in(state)
 
     def route(state: AgentState) -> str:
-        if cancel_event.is_set():
+        if cancel_event.is_set() or not state["messages"]:
             return END
         last = state["messages"][-1]
         has_calls = bool(getattr(last, "tool_calls", None) or getattr(last, "invalid_tool_calls", None))

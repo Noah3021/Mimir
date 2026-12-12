@@ -5,7 +5,8 @@ import atexit
 import logging
 import threading
 
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, RemoveMessage, ToolMessage
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from rich.console import Console
 
 from .approval import ApprovalPolicy
@@ -20,6 +21,16 @@ from .plan import ExecutionMode, build_plan_tools, normalize_mode
 from .project_context import ProjectContext, collect_project_context, latest_update, read_project_file
 from .prompts import render_system_prompt
 from .skills import build_skill_tools, load_skills, render_skills_catalog
+from .snapshots import (
+    RestorePlan,
+    RestoreResult,
+    RewindOutcome,
+    RewindScope,
+    SnapshotError,
+    SnapshotStore,
+    TurnCheckpoint,
+    TurnSnapshotRecorder,
+)
 from .subagents import SubagentRunner, build_subagent_tool, load_subagent_specs
 from .tools import build_tools
 from .tools.context import ToolContext
@@ -87,11 +98,22 @@ class AgentRuntime:
         self.transcript = TranscriptWriter(
             settings.memory.transcripts_dir, settings.tools.workspace, enabled=settings.memory.transcripts_enabled
         )
+        snap_cfg = settings.memory.snapshots
+        self.snapshots = SnapshotStore(
+            snap_cfg.dir,
+            enabled=snap_cfg.enabled,
+            max_turns_per_session=snap_cfg.max_turns_per_session,
+            max_file_bytes=snap_cfg.max_file_bytes,
+        )
         # 推理强度优先级：/think 设置（按模型）> 启动参数 --think > config.yaml
         self._reasoning_cli = normalize_reasoning(reasoning, "--think") if reasoning else None
         self._reasoning_override: dict[str, str] = {}
         self._turn_start = 0
         self._turn_started_at: str | None = None
+        self._active_turn_index: int | None = None
+        self._active_before_ckpt = ""
+        self._active_recorder: TurnSnapshotRecorder | None = None
+        self._pending_rewind_notice: dict[str, list[str]] | None = None
         self._extra_calls: list[AIMessage] = []  # 本轮不在消息历史里的模型调用（如上下文摘要、子智能体）
         self._extra_calls_lock = threading.Lock()
         # 系统提示词缓存：键为 (会话 ID, 模型名)。同一会话内保持逐字不变，以命中提示词缓存
@@ -387,6 +409,7 @@ class AgentRuntime:
 
     def new_session(self) -> str:
         self._todo_snapshot_pending = False
+        self._pending_rewind_notice = None
         self.thread_id = SessionStore.new_session_id()
         self.tool_ctx.session_id = self.thread_id
         self.tool_ctx.reset_session()
@@ -403,6 +426,7 @@ class AgentRuntime:
         self.tool_ctx.reset_session()
         self.subagents.clear_contexts()
         self._todo_snapshot_pending = True
+        self._pending_rewind_notice = None
 
     def record_turn(self, user_input: str) -> None:
         title = " ".join(user_input.split())[:40] or "(空)"
@@ -414,8 +438,18 @@ class AgentRuntime:
         with self._extra_calls_lock:
             self._extra_calls.append(message)
 
+    def current_checkpoint_id(self) -> str:
+        """返回当前会话最新的 LangGraph checkpoint_id（空会话返回空串）。"""
+        try:
+            st = self.state()
+            cfg = getattr(st, "config", None) or {}
+            return str((cfg.get("configurable") or {}).get("checkpoint_id") or "")
+        except Exception:
+            logger.exception("读取当前检查点 ID 失败")
+            return ""
+
     def begin_turn(self) -> None:
-        """记录本轮开始时的消息数与时间，供明文记录和用量统计区分本轮消息。"""
+        """记录本轮开始时的消息数、时间与检查点，并挂载本轮文件快照记录器。"""
         self._turn_started_at = now_iso()
         with self._extra_calls_lock:
             self._extra_calls.clear()
@@ -424,6 +458,214 @@ class AgentRuntime:
         except Exception:
             logger.exception("读取会话状态失败")
             self._turn_start = 0
+        self._active_before_ckpt = self.current_checkpoint_id()
+        try:
+            self._active_turn_index = self.store.next_turn_index(self.thread_id)
+            self._active_recorder = self.snapshots.new_recorder(
+                self.thread_id, self._active_turn_index, self.settings.tools.workspace,
+            )
+            self.tool_ctx.snapshot_recorder = self._active_recorder
+        except Exception:
+            logger.exception("初始化本轮快照记录器失败")
+            self._active_turn_index = None
+            self._active_recorder = None
+            self.tool_ctx.snapshot_recorder = None
+
+    def commit_turn_checkpoint(self, user_input: str) -> TurnCheckpoint | None:
+        """落盘本轮检查点与文件快照索引，自动淘汰超出上限的最旧轮次快照目录。"""
+        self.tool_ctx.snapshot_recorder = None
+        recorder = self._active_recorder
+        turn_index = self._active_turn_index
+        before_ckpt = self._active_before_ckpt
+        self._active_recorder = None
+        self._active_turn_index = None
+        self._active_before_ckpt = ""
+        if recorder is None or turn_index is None:
+            return None
+        files = recorder.finalize()
+        after_ckpt = self.current_checkpoint_id()
+        try:
+            msg_count = len(self.messages())
+        except Exception:
+            msg_count = self._turn_start
+        if after_ckpt == before_ckpt and not files and msg_count <= self._turn_start:
+            return None
+        preview = " ".join(user_input.split())[:60] or "(空)"
+        cp = self.store.save_turn_checkpoint(
+            self.thread_id,
+            turn_index,
+            user_preview=preview,
+            before_checkpoint_id=before_ckpt,
+            after_checkpoint_id=after_ckpt,
+            files=files,
+            used_shell=recorder.used_shell,
+        )
+        if files:
+            evicted = self.snapshots.compute_evicted_turns(self.store.list_file_turn_indices(self.thread_id))
+            if evicted:
+                self.snapshots.delete_turns(self.thread_id, evicted)
+                self.store.clear_snapshot_files_for_turns(self.thread_id, evicted)
+        return cp
+
+    # ---------- 文件快照与 /undo、/rewind ----------
+    def list_turns(self) -> list[TurnCheckpoint]:
+        return self.store.list_turn_checkpoints(self.thread_id)
+
+    def latest_file_turn(self) -> TurnCheckpoint | None:
+        return self.store.latest_file_turn(self.thread_id)
+
+    def _clear_all_file_trackers(self) -> None:
+        self.tool_ctx.files.clear()
+        self.subagents.clear_file_trackers()
+
+    def _record_rewind_notice(self, result: RestoreResult) -> None:
+        if not result.restored and not result.deleted:
+            return
+        prev = self._pending_rewind_notice or {"restored": [], "deleted": []}
+        self._pending_rewind_notice = {
+            "restored": list(dict.fromkeys([*prev["restored"], *result.restored])),
+            "deleted": list(dict.fromkeys([*prev["deleted"], *result.deleted])),
+        }
+
+    def take_rewind_notice(self) -> dict[str, list[str]] | None:
+        notice = self._pending_rewind_notice
+        self._pending_rewind_notice = None
+        return notice
+
+    def _range_used_shell(self, from_turn: int, to_turn: int | None = None) -> bool:
+        for cp in self.store.list_turn_checkpoints(self.thread_id):
+            if cp.turn_index < from_turn:
+                continue
+            if to_turn is not None and cp.turn_index > to_turn:
+                continue
+            if cp.used_shell:
+                return True
+        return False
+
+    def plan_file_restore(self, target_turn: int, *, to_turn: int | None = None) -> RestorePlan:
+        records_by_turn = self.store.list_snapshot_files(self.thread_id, from_turn=target_turn, to_turn=to_turn)
+        used_shell = self._range_used_shell(target_turn, to_turn)
+        return self.snapshots.build_restore_plan(
+            self.thread_id,
+            self.settings.tools.workspace,
+            records_by_turn,
+            target_turn=target_turn,
+            used_shell=used_shell,
+        )
+
+    def undo_last_file_turn(
+        self,
+        *,
+        allow_conflicts: bool = False,
+    ) -> tuple[TurnCheckpoint, RestorePlan, RestoreResult]:
+        """撤销当前会话最近一轮有文件改动的轮次（仅回退文件，不丢对话）。"""
+        latest = self.latest_file_turn()
+        if latest is None:
+            raise SnapshotError("当前会话没有可撤销的文件改动")
+        plan = self.plan_file_restore(latest.turn_index)
+        result = self.snapshots.apply_restore_plan(
+            self.settings.tools.workspace, plan, allow_conflicts=allow_conflicts,
+        )
+        self._clear_all_file_trackers()
+        self.snapshots.delete_turn(self.thread_id, latest.turn_index)
+        self.store.clear_snapshot_files_for_turns(self.thread_id, [latest.turn_index])
+        self._record_rewind_notice(result)
+        return latest, plan, result
+
+    def _reset_conversation_to_checkpoint(self, before_checkpoint_id: str) -> None:
+        if not before_checkpoint_id:
+            vals: dict = {}
+        else:
+            cfg = {"configurable": {"thread_id": self.thread_id, "checkpoint_id": before_checkpoint_id}}
+            snap = self.graph.get_state(cfg)
+            vals = dict(snap.values or {})
+            if not vals:
+                raise SnapshotError(f"找不到对应的历史检查点（{before_checkpoint_id}），无法回退对话")
+        restored_msgs = list(vals.get("messages", []))
+        restored_mode = vals.get("execution_mode") or "default"
+        if restored_mode not in ("default", "plan", "auto"):
+            restored_mode = "default"
+        update = {
+            "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *restored_msgs],
+            "summary": vals.get("summary") or "",
+            "summary_cut": int(vals.get("summary_cut") or 0),
+            "clear_before": int(vals.get("clear_before") or 0),
+            "todos": list(vals.get("todos", [])),
+            "todo_calls_since_update": int(vals.get("todo_calls_since_update") or 0),
+            "todo_nudge_sent": bool(vals.get("todo_nudge_sent", False)),
+            "execution_mode": restored_mode,
+            "plan_auto_approve_edits": bool(vals.get("plan_auto_approve_edits", False)),
+            "plan_exit_turn": bool(vals.get("plan_exit_turn", False)),
+            "last_failed_tool_sig": vals.get("last_failed_tool_sig") or "",
+            "consecutive_tool_failures": int(vals.get("consecutive_tool_failures") or 0),
+            "last_failed_tool_error": vals.get("last_failed_tool_error") or "",
+        }
+        self.graph.update_state(self.run_config(), update, as_node="agent")
+        self.set_mode(restored_mode)
+        self.repair_dangling_tool_calls()
+
+    def rewind(
+        self,
+        target_turn: int,
+        *,
+        scope: RewindScope = "both",
+        allow_conflicts: bool = False,
+    ) -> RewindOutcome:
+        """按轮次回退对话与/或工作区文件到 target_turn 执行之前的状态。"""
+        if scope not in ("both", "files", "conversation"):
+            raise SnapshotError(f"未知的回退范围：{scope!r}")
+        cp = self.store.get_turn_checkpoint(self.thread_id, target_turn)
+        if cp is None:
+            raise SnapshotError(f"找不到轮次 #{target_turn}")
+
+        used_shell = self._range_used_shell(target_turn)
+        file_result: RestoreResult | None = None
+
+        if scope in ("both", "files"):
+            plan = self.plan_file_restore(target_turn)
+            if plan.has_changes:
+                file_result = self.snapshots.apply_restore_plan(
+                    self.settings.tools.workspace, plan, allow_conflicts=allow_conflicts,
+                )
+                self._clear_all_file_trackers()
+            else:
+                file_result = RestoreResult(used_shell=used_shell)
+
+        if scope == "files":
+            affected = [t for t, _ in self.store.list_snapshot_files(self.thread_id, from_turn=target_turn)]
+            if affected:
+                self.snapshots.delete_turns(self.thread_id, affected)
+                self.store.clear_snapshot_files_for_turns(self.thread_id, affected)
+            if file_result is not None:
+                self._record_rewind_notice(file_result)
+        else:
+            self._reset_conversation_to_checkpoint(cp.before_checkpoint_id)
+            self._pending_rewind_notice = None
+            removed = self.store.delete_turns_from(self.thread_id, target_turn)
+            if removed:
+                self.snapshots.delete_turns(self.thread_id, removed)
+            self.rewrite_transcript()
+
+        return RewindOutcome(
+            checkpoint=cp,
+            scope=scope,
+            file_result=file_result,
+            used_shell=used_shell,
+            restored_messages=len(self.messages()),
+        )
+
+    def rewrite_transcript(self) -> None:
+        if not self.transcript.enabled:
+            return
+        try:
+            self.transcript.rewrite(
+                self.thread_id,
+                self.messages(),
+                profile=self.model_name,
+                model_id=self.model_config.model,
+            )
+        except Exception:
+            logger.exception("重写对话记录失败")
 
     def finish_turn(self) -> Usage:
         """把本轮新产生的模型调用用量写入数据库，并返回本轮用量。"""

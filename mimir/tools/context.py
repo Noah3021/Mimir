@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from .file_tracker import FileTracker
 
 if TYPE_CHECKING:
+    from ..snapshots import TurnSnapshotRecorder
     from ..turn import TurnBridge
     from .shell import BackgroundTasks, ShellSession, ShellSpec
 
@@ -68,9 +69,12 @@ class ToolContext:
     background: BackgroundTasks | None = None
     # 网页缓存属于整个运行时，/new 和 /resume 不清空
     web_cache: WebCache = field(default_factory=WebCache)
+    # 当前轮次的文件快照记录器：TurnRunner 每轮挂载、结束后卸载，主智能体与本轮子智能体共享
+    snapshot_recorder: TurnSnapshotRecorder | None = None
 
     def reset_session(self) -> None:
         """/new、/resume 时调用：清空和具体会话绑定的状态。恢复会话后磁盘内容可能早已变化。"""
         self.files.clear()
+        self.snapshot_recorder = None
         if self.shell is not None:
             self.shell.reset()
