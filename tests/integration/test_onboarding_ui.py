@@ -10,13 +10,13 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from prompt_toolkit.data_structures import Size
-from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
-from mimir import onboarding_ui
 from mimir import cli as cli_module
+from mimir import onboarding_ui
 from mimir.branding import short_path
 from mimir.config import load_settings
 from mimir.onboarding_ui import OnboardingUI

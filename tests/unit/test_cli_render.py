@@ -2,15 +2,13 @@
 from __future__ import annotations
 
 import io
-
-import pytest
-from rich.console import Console
-from rich.text import Text
-
 from pathlib import Path
 
+import pytest
 from langchain_core.messages import ToolMessage
+from rich.console import Console
 from rich.markdown import Markdown
+from rich.text import Text
 
 from mimir.cli import (
     StreamPrinter,
@@ -124,6 +122,7 @@ def test_web_tool_call_keeps_full_url_and_wraps_long_lines():
 
 def test_format_args_run_shell_description_and_banner_fallback(tmp_path, workspace, monkeypatch):
     from types import SimpleNamespace
+
     from mimir.cli import AgentCLI
     from mimir.tools.context import ToolContext
     from mimir.tools.shell import ShellSession, ShellSpec

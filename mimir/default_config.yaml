@@ -13,6 +13,7 @@ agent:
   recursion_limit: 50          # 单轮对话内 LLM <-> 工具 的最大循环步数
   stream_retries: 5            # 连接中断（如流式传输中途断开）时自动重发请求的最大次数，0 = 不重试
   todo_nudge_calls: 10         # 清单有未完成项且连续这么多次工具调用未更新时，提醒一次；正整数
+  loop_detect_threshold: 3     # 连续以相同参数调用工具失败达到该次数时拦截防死循环；0 = 关闭（范围 0..20）
   subagents:
     max_steps: 25             # 自定义子智能体未单独指定时的默认步数上限；1..100 的正整数
     models: {}               # 按角色指定模型 profile，例如 {explore: deepseek-chat}；缺省继承主会话模型

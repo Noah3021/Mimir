@@ -135,6 +135,68 @@ def test_repair_dangling_tool_calls(rt, models):
     assert isinstance(sent[2], AIMessage) and isinstance(sent[3], ToolMessage)
 
 
+def test_repair_dangling_invalid_tool_calls(rt, models):
+    bad_ai = AIMessage(
+        content="",
+        tool_calls=[{"name": "write_file", "args": {}, "id": "c1", "type": "tool_call"}],
+        invalid_tool_calls=[
+            {"name": "edit_file", "args": "{bad", "id": "c2", "error": "Expecting property name",
+             "type": "invalid_tool_call"},
+            # 与有效调用重复的 id 应被去重跳过
+            {"name": "write_file", "args": "{dup", "id": "c1", "error": "dup", "type": "invalid_tool_call"},
+        ],
+    )
+    rt.graph.update_state(rt.run_config(), {"messages": [HumanMessage("改代码"), bad_ai]}, as_node="agent")
+    assert rt.repair_dangling_tool_calls() == 2
+    msgs = rt.messages()
+    repaired = [m for m in msgs[-2:] if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in repaired] == ["c1", "c2"]
+    assert all(m.status == "error" for m in repaired)
+    assert "JSON 解析失败" in repaired[1].content
+    assert rt.repair_dangling_tool_calls() == 0
+
+
+def test_invalid_tool_calls_routed_to_error_and_recovered(rt, models):
+    """仅有 invalid_tool_calls 时也进入 tools 节点生成错误 ToolMessage，让模型在下一轮自行修正。"""
+    bad_only = AIMessage(
+        content="",
+        invalid_tool_calls=[
+            {"name": "read_file", "args": '{"path": ', "id": "bad-1", "error": "JSONDecodeError",
+             "type": "invalid_tool_call"},
+        ],
+    )
+    models["m1"].script = [bad_only, "已修正参数并完成"]
+    turn(rt, "读文件")
+    msgs = rt.messages()
+    tool_msgs = [m for m in msgs if isinstance(m, ToolMessage)]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0].tool_call_id == "bad-1"
+    assert tool_msgs[0].status == "error"
+    assert "JSON 解析失败" in tool_msgs[0].content
+    assert msgs[-1].content == "已修正参数并完成"
+    assert len(models["m1"].calls) == 2
+
+
+def test_mixed_valid_and_invalid_tool_calls(rt, models, workspace):
+    """同一回复同时包含有效 tool_calls 和 invalid_tool_calls 时，有效调用正常执行且不漏配对。"""
+    (workspace / "hello.txt").write_text("hi\n", encoding="utf-8")
+    mixed = AIMessage(
+        content="",
+        tool_calls=[{"name": "read_file", "args": {"path": "hello.txt"}, "id": "ok-1", "type": "tool_call"}],
+        invalid_tool_calls=[
+            {"name": "write_file", "args": "{broken", "id": "bad-2", "error": "Invalid JSON",
+             "type": "invalid_tool_call"},
+        ],
+    )
+    models["m1"].script = [mixed, "处理完毕"]
+    turn(rt, "先读再写")
+    tool_msgs = [m for m in rt.messages() if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in tool_msgs] == ["ok-1", "bad-2"]
+    assert tool_msgs[0].status == "success" and "hi" in tool_msgs[0].content
+    assert tool_msgs[1].status == "error" and "write_file" in tool_msgs[1].content
+    assert rt.messages()[-1].content == "处理完毕"
+
+
 def test_new_session(rt):
     turn(rt, "旧会话")
     old = rt.thread_id
@@ -263,6 +325,7 @@ def test_background_cleanup_registered_for_exit(rt, monkeypatch):
 
 def test_tool_context_reset_resets_shell_and_tools_node_sets_call_id(make_graph):
     from langchain_core.tools import tool as lc_tool
+
     from mimir.tools._common import current_tool_call_id
     from mimir.tools.context import ToolContext
 

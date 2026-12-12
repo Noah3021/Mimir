@@ -13,10 +13,10 @@ Base URL 一律手动填写，用户只需要在 PROTOCOLS 里选一种接口协
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass, field
 import hashlib
 import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx

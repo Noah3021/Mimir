@@ -29,8 +29,8 @@ from typing import Any, NamedTuple
 from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import WordCompleter
-from prompt_toolkit.document import Document
 from prompt_toolkit.data_structures import Point
+from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import ANSI, StyleAndTextTuples
 from prompt_toolkit.history import InMemoryHistory
@@ -47,6 +47,7 @@ from rich.padding import Padding
 from rich.text import Text
 
 from .cli import EXIT_WORDS, AgentCLI, stream_renderable
+from .graph import LOOP_CHOICES
 from .plan import PLAN_CHOICES, ExecutionMode, next_mode, plan_panel, plan_result_text
 from .subagent_ui import SubagentBrowser
 from .turn import THINKING, SubagentProgress
@@ -155,6 +156,18 @@ class _PlanReview:
 
     def __init__(self, value: dict, future: concurrent.futures.Future):
         self.title = str(value.get("title") or "实施方案").strip()
+        self.future = future
+        self.selected = 0
+
+
+class _LoopReview:
+    """底部正在等待的一次死循环拦截确认。future 的结果是决策字典或 None（中断）。"""
+
+    __slots__ = ("tool", "count", "future", "selected")
+
+    def __init__(self, value: dict, future: concurrent.futures.Future):
+        self.tool = str(value.get("tool") or "?")
+        self.count = int(value.get("count") or 0)
         self.future = future
         self.selected = 0
 
@@ -306,6 +319,7 @@ class FixedInputUI:
         self.approval: _Approval | None = None  # 正在等待的危险操作确认
         self.question: _Question | None = None
         self.plan_review: _PlanReview | None = None  # 正在等待的实施计划审批
+        self.loop_review: _LoopReview | None = None  # 正在等待的死循环拦截确认
         self.todos = [dict(item) for item in cli.rt.todos()]
         self._todos_hidden = False
         self._stash: Document | None = None  # 确认期间输入框用来写反馈，原来没发出去的内容先存起来
@@ -338,7 +352,10 @@ class FixedInputUI:
             completer=WordCompleter(cli.completion_words(), ignore_case=True, sentence=True),
             # 只在输入斜杠命令时边输边补全
             complete_while_typing=Condition(
-                lambda: self.question is None and self.plan_review is None and self.buffer.text.startswith("/"),
+                lambda: (
+                    self.question is None and self.plan_review is None
+                    and self.loop_review is None and self.buffer.text.startswith("/")
+                ),
             ),
         )
         self.input_window = Window(
@@ -378,6 +395,7 @@ class FixedInputUI:
         old_approver, self.cli.approver = self.cli.approver, self.ask_approval
         old_questioner, self.cli.questioner = self.cli.questioner, self.ask_question
         old_plan_approver, self.cli.plan_approver = self.cli.plan_approver, self.ask_plan
+        old_loop_approver, self.cli.loop_approver = self.cli.loop_approver, self.ask_loop
         old_provider_adder = self.cli.provider_adder
         if self.cli.provider_adder == self.cli._add_provider:
             self.cli.provider_adder = self.run_provider_wizard
@@ -397,6 +415,7 @@ class FixedInputUI:
             self.interrupt()
             self.resolve_question(None)
             self.resolve_plan(None)
+            self.resolve_loop(None)
             self.resolve_approval({"approved": False})
             self.loop = None
             for f in list(self._waiting):
@@ -408,6 +427,7 @@ class FixedInputUI:
             self.cli.console, self.cli.printer = self.real_console, old_printer
             self.cli.approver, self.cli.questioner = old_approver, old_questioner
             self.cli.plan_approver = old_plan_approver
+            self.cli.loop_approver = old_loop_approver
             self.cli.provider_adder = old_provider_adder
             self.cli.model_selector = old_model_selector
             self.cli.removal_selector = old_removal_selector
@@ -792,7 +812,10 @@ class FixedInputUI:
     def _input_height(self) -> int:
         columns, rows = self.term_size()
         width = max(1, columns - 2)
-        has_modal = self.question is not None or self.approval is not None or self.plan_review is not None
+        has_modal = (
+            self.question is not None or self.approval is not None
+            or self.plan_review is not None or self.loop_review is not None
+        )
         reserve = min(3, max(1, rows - 4)) if has_modal else 0
         limit = min(10, max(1, rows - 3 - reserve))
         return min(limit, sum(max(1, (get_cwidth(line) + width - 1) // width)
@@ -805,6 +828,8 @@ class FixedInputUI:
             interaction = len(self._question_lines(available))
         elif self.plan_review is not None:
             interaction = len(self._plan_lines(available))
+        elif self.loop_review is not None:
+            interaction = len(self._loop_lines(available))
         else:
             interaction = len(self._approval_lines(available))
         status = int((self.running or self.exiting) and not interaction and available > 0)
@@ -940,12 +965,35 @@ class FixedInputUI:
             lines = [lines[0], lines[1 + pr.selected], lines[-1]][:height]
         return lines
 
+    def _loop_lines(self, height: int | None = None) -> list[StyleAndTextTuples]:
+        lr = self.loop_review
+        if lr is None or height == 0:
+            return []
+        width = self.term_size()[0]
+        lines: list[StyleAndTextTuples] = [
+            [("class:approval-title", self._one_line(
+                f"  ⚠ 检测到重复失败循环：{lr.tool}（已连续失败 {lr.count} 次，详情见上方）", width,
+            ))],
+        ]
+        for index, (label, _) in enumerate(LOOP_CHOICES):
+            selected = index == lr.selected
+            text = f"  {'❯' if selected else ' '} {index + 1}. {label}"
+            lines.append([("class:choice-selected" if selected else "class:choice", self._one_line(text, width))])
+        lines.append([("class:dim", self._one_line(
+            "  ↑↓ 选择 · 1-2/Enter 确认 · 直接输入文字回车 = 拦截并附指导 · Esc 中断本轮", width,
+        ))])
+        if height is not None and len(lines) > height:
+            lines = [lines[0], lines[1 + lr.selected], lines[-1]][:height]
+        return lines
+
     def _interaction_lines(self) -> list[StyleAndTextTuples]:
         height = self._region_heights()["interaction"]
         if self.question is not None:
             return self._question_lines(height)
         if self.plan_review is not None:
             return self._plan_lines(height)
+        if self.loop_review is not None:
+            return self._loop_lines(height)
         return self._approval_lines(height)
 
     # ====================== 布局 ======================
@@ -1056,7 +1104,8 @@ class FixedInputUI:
         kb = KeyBindings()
         browsing = Condition(lambda: self.agent_browser is not None)
         can_browse = Condition(lambda: self.agent_browser is None and self.approval is None and self.question is None
-                               and self.plan_review is None and not self.buffer.complete_state
+                               and self.plan_review is None and self.loop_review is None
+                               and not self.buffer.complete_state
                                and self.buffer.cursor_position == 0)
 
         @kb.add("left", filter=can_browse, eager=True)
@@ -1089,6 +1138,8 @@ class FixedInputUI:
                 self.cancel_question()
             elif self.plan_review is not None:
                 self.cancel_plan()
+            elif self.loop_review is not None:
+                self.cancel_loop()
             elif self.buffer.complete_state:
                 self.buffer.cancel_completion()
             elif self.approval is not None:
@@ -1108,6 +1159,9 @@ class FixedInputUI:
                 self._last_ctrl_c = now
             elif self.plan_review is not None:
                 self.cancel_plan()
+                self._last_ctrl_c = now
+            elif self.loop_review is not None:
+                self.cancel_loop()
                 self._last_ctrl_c = now
             elif self.approval is not None:
                 self.reject_and_interrupt()
@@ -1155,6 +1209,19 @@ class FixedInputUI:
         for key, idx in (("1", 0), ("2", 1), ("3", 2)):
             kb.add(key, filter=reviewing_plan & empty, eager=True)(lambda event, idx=idx: self.choose_plan(idx))
 
+        reviewing_loop = Condition(lambda: self.loop_review is not None)
+
+        @kb.add("up", filter=reviewing_loop, eager=True)
+        def _(event):
+            self.move_loop_choice(-1)
+
+        @kb.add("down", filter=reviewing_loop, eager=True)
+        def _(event):
+            self.move_loop_choice(1)
+
+        for key, idx in (("1", 0), ("2", 1)):
+            kb.add(key, filter=reviewing_loop & empty, eager=True)(lambda event, idx=idx: self.choose_loop(idx))
+
         questioning = Condition(lambda: self.question is not None)
         selecting = questioning & empty & Condition(lambda: not self.question.other_input)
 
@@ -1176,7 +1243,7 @@ class FixedInputUI:
         def _(event):
             self.choose_question(self.question.selected)
 
-        kb.add("tab", filter=~questioning & ~reviewing_plan)(generate_completions)
+        kb.add("tab", filter=~questioning & ~reviewing_plan & ~reviewing_loop)(generate_completions)
 
         @kb.add("s-tab")
         def _(event):
@@ -1195,7 +1262,10 @@ class FixedInputUI:
         """
         with self._cv:
             busy = self._outstanding > 0
-        if busy or self.approval is not None or self.question is not None or self.plan_review is not None:
+        if (
+            busy or self.approval is not None or self.question is not None
+            or self.plan_review is not None or self.loop_review is not None
+        ):
             self._set_hint("回答期间不能切换模式，等这一轮结束后再按 Shift+Tab")
             return
         target: ExecutionMode = next_mode(self.cli.rt.mode)
@@ -1230,6 +1300,12 @@ class FixedInputUI:
                 self.resolve_plan({"action": "revise", "feedback": line})
             else:
                 self.choose_plan(self.plan_review.selected)
+            return
+        if self.loop_review is not None:  # 死循环拦截期间：有输入就是附指导，没有就选当前选项
+            if line:
+                self.resolve_loop({"action": "guide", "feedback": line})
+            else:
+                self.choose_loop(self.loop_review.selected)
             return
         if self.approval is not None:  # 确认期间：有输入就是拒绝并反馈，没有就选当前选项
             if line:
@@ -1436,6 +1512,66 @@ class FixedInputUI:
         """计划审批时按 Esc / Ctrl+C：取消提交并中断本轮，保持计划模式不变。"""
         self.interrupt()
         self.resolve_plan(None)
+
+    # ====================== 死循环拦截确认 ======================
+    def ask_loop(self, value: dict) -> dict[str, Any] | None:
+        """（后台线程）TurnRunner 的死循环确认回调：上方展示详情面板，底部弹出确认框。"""
+        cli = self.cli
+        cli.printer.end()
+        cli.console.print(cli.loop_detect_panel(value))
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self._waiting.add(fut)
+        try:
+            if self.loop is None:
+                raise EOFError
+            self.call(lambda: self._open_loop(value, fut))
+            decision = fut.result()
+        except EOFError:
+            decision = None
+        finally:
+            self._waiting.discard(fut)
+        runner = cli._runner
+        cli.console.print(
+            cli.loop_detect_result_text(decision, interrupted=runner is not None and runner.cancelled),
+        )
+        return decision
+
+    def _open_loop(self, value: dict, fut: concurrent.futures.Future) -> None:
+        if fut.done():
+            return
+        if self.exiting:
+            fut.set_result(None)
+            return
+        if self.agent_browser is not None:
+            self.close_agent_browser()
+        self._stash, self.loop_review = self.buffer.document, _LoopReview(value, fut)
+        self.buffer.reset()
+        if self.buffer.complete_state:
+            self.buffer.cancel_completion()
+
+    def move_loop_choice(self, step: int) -> None:
+        if self.loop_review is not None:
+            self.loop_review.selected = (self.loop_review.selected + step) % len(LOOP_CHOICES)
+
+    def choose_loop(self, idx: int) -> None:
+        _, action = LOOP_CHOICES[idx]
+        self.resolve_loop({"action": action})
+
+    def resolve_loop(self, decision: dict[str, Any] | None) -> None:
+        """（界面线程）关闭死循环确认框，把结果交给后台线程并恢复输入框草稿。"""
+        lr, self.loop_review = self.loop_review, None
+        if lr is None:
+            return
+        self.buffer.document = self._stash or Document()
+        self._stash = None
+        if not lr.future.done():
+            lr.future.set_result(decision)
+        self.set_status(THINKING)
+
+    def cancel_loop(self) -> None:
+        """死循环确认时按 Esc / Ctrl+C：取消并中断本轮。"""
+        self.interrupt()
+        self.resolve_loop(None)
 
     # ====================== 用户问题 ======================
     def ask_question(self, value: dict) -> dict | None:

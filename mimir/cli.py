@@ -5,8 +5,8 @@ import argparse
 import json
 import logging
 import sys
-from dataclasses import replace
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -16,17 +16,17 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langgraph.errors import GraphRecursionError
 from rich.console import Console, Group
 from rich.live import Live
-from rich.segment import Segment
 from rich.markdown import Markdown
 from rich.markup import escape
 from rich.padding import Padding
 from rich.panel import Panel
+from rich.segment import Segment
 from rich.spinner import Spinner
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__
+from . import __version__, turn
 from .agent import AgentRuntime
 from .branding import banner_renderable, short_path
 from .commands import (
@@ -44,10 +44,11 @@ from .config import (
     load_providers_and_models,
     load_settings,
 )
+from .graph import LOOP_CHOICES, extract_chunk, message_text, normalize_loop_decision
 from .mcp.config import TrustPromptFn
 from .mcp.ui import format_mcp_approval_args, handle_mcp_command
-from .onboarding import run_doctor, run_import, run_init
 from .model_management import delete_models, select_model
+from .onboarding import run_doctor, run_import, run_init
 from .plan import (
     PLAN_CHOICES,
     ExecutionMode,
@@ -67,11 +68,9 @@ from .select import (
     select_grouped_model,
 )
 from .subagents import render_agents, subagent_result_text
-from .graph import extract_chunk, message_text
-from .usage import Usage, fmt_tokens, format_usage_line, usage_of
-from . import turn
-from .turn import TurnRunner
 from .tools.web import web_fetch_needs_approval
+from .turn import TurnRunner
+from .usage import Usage, fmt_tokens, format_usage_line, usage_of
 
 logger = logging.getLogger("mimir")
 
@@ -289,6 +288,7 @@ class AgentCLI:
         ask_question=None,
         allow_questions: bool = False,
         ask_plan=None,
+        ask_loop=None,
         provider_adder=None,
         model_selector=None,
     ):
@@ -303,6 +303,7 @@ class AgentCLI:
         self.approver = self._ask_approval  # 危险操作确认；新界面运行时换成底部的选择框
         self.questioner = ask_question or self._ask_question
         self.plan_approver = ask_plan or self._ask_plan
+        self.loop_approver = ask_loop or self._ask_loop_detect
         self.provider_adder = provider_adder or self._add_provider
         self.model_selector = model_selector or self._select_model
         self.removal_selector = self._select_removal
@@ -531,7 +532,7 @@ class AgentCLI:
         self._runner = TurnRunner(
             self.rt, self.on_event, self.approver,
             ask_question=self.questioner, allow_questions=self.allow_questions,
-            ask_plan=self.plan_approver,
+            ask_plan=self.plan_approver, ask_loop=self.loop_approver,
             streaming=self.settings.cli.stream,
         )
         try:
@@ -567,7 +568,7 @@ class AgentCLI:
         self._runner = TurnRunner(
             self.rt, self.on_event, self.approver,
             ask_question=self.questioner, allow_questions=self.allow_questions,
-            ask_plan=self.plan_approver,
+            ask_plan=self.plan_approver, ask_loop=self.loop_approver,
             streaming=self.settings.cli.stream,
         )
         try:
@@ -624,8 +625,9 @@ class AgentCLI:
             self.printer.mode_changed(ev.mode)
         elif isinstance(ev, turn.Retry):
             self.printer.discard()  # 清掉半截输出
+            delay_text = f"{round(float(ev.delay), 1):g}"
             self.console.print(Text.assemble(
-                ("  ⟳ ", "yellow"), (f"连接中断，{ev.delay}s 后重试（{ev.attempt}/{ev.max}）", "yellow"),
+                ("  ⟳ ", "yellow"), (f"请求暂时失败，{delay_text}s 后重试（{ev.attempt}/{ev.max}）", "yellow"),
                 " ", (short(ev.error, 100), "dim")))
         elif isinstance(ev, turn.Compact):
             self._show_compact(ev)
@@ -655,14 +657,20 @@ class AgentCLI:
         if ev.interrupted:
             self.console.print("[yellow]已中断本轮回答[/]")
         elif isinstance(e, GraphRecursionError):
-            self.console.print(f"[yellow]已达到单轮最大步数（{self.settings.agent.recursion_limit}），已停止。"
-                               "可在 config.yaml 调大 agent.recursion_limit[/]")
+            limit = self.settings.agent.recursion_limit
+            self.console.print(
+                f"[yellow]已达到单轮最大步数（{limit}），已安全暂停。"
+                "直接输入「继续」即可从当前进度接着执行，也可在 config.yaml 调大 agent.recursion_limit[/]"
+            )
         elif e is not None:
             self.console.print(f"[red]出错：{type(e).__name__}: {escape(str(e))}[/]")
             from .graph import is_transient_error
             if is_transient_error(e):
-                self.console.print(f"[yellow]连接多次中断（已自动重试 {self.settings.agent.stream_retries} 次），"
-                                   "请检查网络或代理后重新发送；可在 config.yaml 调整 agent.stream_retries[/]")
+                retries = self.settings.agent.stream_retries
+                self.console.print(
+                    f"[yellow]请求多次遇到网络中断、限流或服务端异常（已自动重试 {retries} 次），"
+                    "请检查网络/代理或稍后重新发送；可在 config.yaml 调整 agent.stream_retries[/]"
+                )
         u = ev.usage
         if u is not None and self.settings.cli.show_usage and u.calls:
             self.console.print(Text(format_usage_line(u, ev.elapsed), style="dim"))
@@ -805,6 +813,56 @@ class AgentCLI:
             else:
                 decision = {"action": "revise", "feedback": ans}
             self.console.print(plan_result_text(decision))
+            return decision
+
+    def loop_detect_panel(self, value: dict) -> Panel:
+        """死循环警告面板：展示重复失败的工具、次数、参数与最近报错。"""
+        tool = str(value.get("tool") or "?")
+        count = int(value.get("count") or 0)
+        last_error = str(value.get("last_error") or "").strip()
+        items: list[Any] = [
+            Text(f"工具 {tool} 已连续 {count} 次以相同参数调用失败，模型正试图再次重复该调用。", style="bold yellow"),
+            self._format_args(tool, value.get("args") or {}),
+        ]
+        if last_error:
+            items.append(Text.assemble(("最近报错：", "bold"), short(last_error, 200)))
+        return Panel(
+            Group(*items),
+            title=f"[bold yellow]检测到重复失败循环：{escape(tool)}[/]",
+            border_style="yellow",
+        )
+
+    @staticmethod
+    def loop_detect_result_text(decision: dict[str, Any] | None, *, interrupted: bool = False) -> Text:
+        if interrupted or decision is None:
+            return Text("  └ 已中断", style="yellow")
+        action, feedback = normalize_loop_decision(decision)
+        if action == "continue":
+            return Text("  └ 允许继续再试一次", style="cyan")
+        if action == "guide" and feedback:
+            return Text(f"  └ 已拦截循环并附指导：{short(feedback, 80)}", style="yellow")
+        return Text("  └ 已停止重复循环，要求模型换用其他方案", style="yellow")
+
+    def _ask_loop_detect(self, value: dict) -> dict[str, Any] | None:
+        """逐行模式下的死循环确认：1 停止、2 继续、直接输入文字附指导、Ctrl+C 中断。"""
+        self.printer.end()
+        self.console.print(self.loop_detect_panel(value))
+        for idx, (label, _) in enumerate(LOOP_CHOICES, 1):
+            self.console.print(f"  [yellow]{idx}.[/] {label}")
+        self.console.print("[dim]  直接输入文字回车 = 拦截循环并向模型补充指导 · Ctrl+C 中断本轮[/]")
+        while True:
+            try:
+                ans = self.console.input("[yellow]请选择（1-2 或输入指导） › [/]").strip()
+            except (KeyboardInterrupt, EOFError):
+                self.console.print(self.loop_detect_result_text(None, interrupted=True))
+                return None
+            if not ans:
+                continue
+            if ans in ("1", "2"):
+                decision: dict[str, Any] = {"action": LOOP_CHOICES[int(ans) - 1][1]}
+            else:
+                decision = {"action": "guide", "feedback": ans}
+            self.console.print(self.loop_detect_result_text(decision))
             return decision
 
     # ---------- 斜杠命令 ----------

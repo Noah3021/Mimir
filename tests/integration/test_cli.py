@@ -77,6 +77,7 @@ def out(app: AgentCLI) -> str:
 
 def test_history_and_transcript_keep_todo_reminders_internal(app):
     from langchain_core.messages import HumanMessage, ToolMessage
+
     from mimir.todo import TODO_REMINDER_KEY, with_todo_reminder
 
     todos = [{"content": "只在提醒中的任务", "status": "pending"}]
@@ -279,6 +280,7 @@ def test_agents_metadata_without_checkpoint_shows_empty_history(app, tmp_path):
 
 def test_subagent_receipt_handles_a_call_without_final_progress(app):
     from langchain_core.messages import ToolMessage
+
     from mimir.turn import SubagentProgress, ToolResult
 
     app.on_event(SubagentProgress("call", "a1b2c3d4", "explore", "调研", 0, "启动中…"))
@@ -289,6 +291,7 @@ def test_subagent_receipt_handles_a_call_without_final_progress(app):
 
 def test_todos_follow_new_resume_and_model_switch(app, models):
     from langchain_core.messages import HumanMessage
+
     from mimir.todo import todo_reminder_of
 
     thread_id = app.rt.thread_id
@@ -428,6 +431,7 @@ def test_model_selection_cancel_and_failed_save_preserve_config(app, monkeypatch
 @pytest.mark.parametrize("kind", ["model", "provider"])
 def test_delete_model_or_provider_updates_config_runtime_and_restart(app, workspace, monkeypatch, kind):
     import yaml
+
     from mimir.config import load_providers_and_models
 
     raw = yaml.safe_load(app.settings.config_path.read_text(encoding="utf-8"))
@@ -508,11 +512,12 @@ def test_model_arg_deprecated_and_noninteractive_fallback(app, monkeypatch):
 
 
 def test_provider_list_and_add_hot_reload(app, monkeypatch):
+    import yaml
+
     from mimir.onboarding import provider_and_model_specs, save_provider_models
     from mimir.onboarding_ui import WizardResult
     from mimir.providers import PROTOCOLS, provider_env_key
     from mimir.select import ModelRow
-    import yaml
 
     monkeypatch.delenv(provider_env_key("阿里云百炼"), raising=False)
     app.handle_command("/provider")
@@ -646,6 +651,7 @@ def test_sessions_resume_and_delete(app, monkeypatch):
 @pytest.mark.parametrize("delete_current", [False, True])
 def test_delete_cascades_subagents_and_preserves_other_sessions_and_usage(app, monkeypatch, delete_current):
     from langchain_core.messages import AIMessage, HumanMessage
+
     from mimir.tools._common import sanitize_filename_part
 
     app.run_turn("待删除的会话")

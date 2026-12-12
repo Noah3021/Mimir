@@ -1,8 +1,8 @@
 """测试辅助：按脚本回复的假模型，以及构造工具调用、运行配置的小工具。"""
 from __future__ import annotations
 
-from typing import Any
 from collections.abc import Callable
+from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage

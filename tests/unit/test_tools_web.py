@@ -11,7 +11,8 @@ import pytest
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ValidationError
 
-from mimir.tools import build_tools, context as context_mod
+from mimir.tools import build_tools
+from mimir.tools import context as context_mod
 from mimir.tools.context import ToolContext
 from mimir.tools.web import MAX_FETCH_BYTES, build_web_tools, web_fetch_needs_approval
 
