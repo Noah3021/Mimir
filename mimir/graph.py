@@ -788,8 +788,32 @@ def build_agent_graph(
                     )
                 continue
 
-            needs_approval = approval.needs(tc["name"], tc["args"])
-            if needs_approval and auto_approve_edits and tc["name"] in PLAN_EDIT_TOOLS:
+            approval_key: str | None = None
+            key_fn = (tool.metadata or {}).get("approval_key")
+            if callable(key_fn):
+                key = key_fn(tc.get("args") or {})
+                if key and key != tc["name"]:
+                    approval_key = key
+
+            eval_mode = current_mode if current_mode in ("default", "accept-edits", "plan", "auto") else "default"
+            perm = approval.evaluate(
+                tc["name"],
+                tc.get("args") or {},
+                mode=eval_mode,
+                approval_key=approval_key,
+            )
+            if perm.decision == "deny":
+                prepared_results[call_id] = ToolMessage(
+                    f"错误：工具 {name} 的本次调用{perm.reason}，已拒绝执行，未产生任何副作用。"
+                    "请勿重复相同操作，请换用合规方案或向用户说明限制。",
+                    tool_call_id=call_id,
+                    name=name,
+                    status="error",
+                )
+                continue
+
+            needs_approval = perm.decision == "ask"
+            if needs_approval and auto_approve_edits and tc["name"] in PLAN_EDIT_TOOLS and perm.source == "fallback":
                 needs_approval = False
             if needs_approval:
                 approval_payload: dict[str, Any] = {
@@ -798,11 +822,14 @@ def build_agent_graph(
                     "args": tc["args"],
                     "id": tc["id"],
                 }
-                key_fn = (tool.metadata or {}).get("approval_key")
-                if callable(key_fn):
-                    key = key_fn(tc.get("args") or {})
-                    if key and key != tc["name"]:
-                        approval_payload["approval_key"] = key
+                if approval_key:
+                    approval_payload["approval_key"] = approval_key
+                suggested = approval.suggest_rule(tc["name"], tc.get("args") or {}, approval_key=approval_key)
+                if suggested:
+                    approval_payload["suggested_rule"] = suggested
+                if perm.rule:
+                    approval_payload["matched_rule"] = perm.rule
+                    approval_payload["matched_source"] = perm.source
                 decision = interrupt(approval_payload)
                 decisions[tc["id"]] = _normalize_decision(decision)
 

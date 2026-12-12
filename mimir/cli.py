@@ -49,7 +49,9 @@ from .mcp.config import TrustPromptFn
 from .mcp.ui import format_mcp_approval_args, handle_mcp_command
 from .model_management import delete_models, select_model
 from .onboarding import run_doctor, run_import, run_init
+from .permissions import render_permissions_overview
 from .plan import (
+    MODE_CYCLE,
     PLAN_CHOICES,
     ExecutionMode,
     is_plan_task_arg,
@@ -104,6 +106,7 @@ COMMANDS = [
     ("/skills", "查看已加载的技能（Skills）与自定义斜杠命令"),
     ("/mcp [status|tools|reconnect]", "查看 MCP 服务与工具，或重新连接 MCP 服务"),
     ("/plan [on|off|<任务>]", "进入/退出计划模式（只读），或直接以计划模式发起任务"),
+    ("/permissions [reload]", "查看生效权限规则与来源，或重新加载三层 settings.yaml"),
     ("/approve on|off", "开启/关闭危险操作确认"),
     ("/config", "查看当前配置"),
     ("/clear", "清屏"),
@@ -430,7 +433,7 @@ class AgentCLI:
 
     def _runtime_mode(self) -> ExecutionMode:
         mode = getattr(self.rt, "mode", None)
-        if mode in ("default", "plan", "auto"):
+        if mode in MODE_CYCLE:
             return mode
         return "default" if self.rt.approval.enabled else "auto"
 
@@ -455,6 +458,8 @@ class AgentCLI:
         mode = self._runtime_mode()
         if mode == "plan":
             parts.append("模式：计划（只读）")
+        elif mode == "accept-edits":
+            parts.append("模式：自动编辑")
         elif mode == "auto":
             parts.append("确认已关闭")
         return " · ".join(parts)
@@ -743,16 +748,24 @@ class AgentCLI:
         display_tool = str(value.get("approval_key") or tool)
         subagent = value.get("subagent")
         source = f" [子智能体: {subagent['agent']} · {subagent['description']}]" if subagent else ""
-        return Panel(self._format_args(tool, value.get("args") or {}),
+        body: Any = self._format_args(tool, value.get("args") or {})
+        matched_rule = str(value.get("matched_rule") or "").strip()
+        if matched_rule:
+            matched_source = str(value.get("matched_source") or "").strip()
+            src_part = f"（来源：{matched_source}）" if matched_source else ""
+            body = Group(body, Text(f"触发规则：{matched_rule}{src_part}", style="dim"))
+        return Panel(body,
                      title=f"[bold yellow]需要确认{escape(source)}：{escape(display_tool)}[/]", border_style="yellow")
 
     def _ask_approval(self, value: dict) -> tuple[dict, bool]:
         self.printer.end()
         self.console.print(self.approval_panel(value))
         allow_key = str(value.get("approval_key") or value.get("tool") or "该工具")
+        suggested = str(value.get("suggested_rule") or "").strip()
+        project_part = f"  p=本项目始终允许 {escape(suggested)}" if suggested else ""
         hint = (
             f"[yellow]是否允许？[/] y=允许  n=拒绝  "
-            f"a=本次运行始终允许 {escape(allow_key)}  其他内容=拒绝并反馈给助手 › "
+            f"a=本次运行始终允许 {escape(allow_key)}{project_part}  其他内容=拒绝并反馈给助手 › "
         )
         while True:
             ans = self.console.input(hint).strip()
@@ -763,6 +776,8 @@ class AgentCLI:
                 return {"approved": True}, False
             if low in ("a", "always"):
                 return {"approved": True}, True
+            if suggested and low in ("p", "project"):
+                return {"approved": True, "project_rule": suggested}, False
             if low in ("n", "no", "否", "拒绝"):
                 return {"approved": False}, False
             return {"approved": False, "feedback": ans}, False
@@ -900,6 +915,7 @@ class AgentCLI:
             "/skills": self.cmd_skills,
             "/mcp": self.cmd_mcp,
             "/plan": self.cmd_plan,
+            "/permissions": self.cmd_permissions,
             "/approve": self.cmd_approve,
             "/config": self.cmd_config,
             "/clear": self.cmd_clear,
@@ -1590,10 +1606,44 @@ class AgentCLI:
         self.console.print("[dim]用 /tasks kill <任务ID> 结束任务[/]")
 
     def set_mode(self, mode: ExecutionMode, *, clear_session_allowed: bool = False) -> ExecutionMode:
-        """切换三态运行模式。只能在两轮之间或计划审批结束时调用：同一轮内审批策略不能随意变化。"""
+        """切换四态运行模式。只能在两轮之间或计划审批结束时调用：同一轮内审批策略不能随意变化。"""
         target = self.rt.set_mode(mode, clear_session_allowed=clear_session_allowed)
         self.printer.mode_changed(target)
         return target
+
+    def cmd_permissions(self, arg: str) -> None:
+        raw = arg.strip().lower()
+        if not raw:
+            engine = getattr(self.rt, "permissions", None) or getattr(self.rt.approval, "engine", None)
+            if engine is None:
+                self.console.print("[dim]当前未启用规则权限引擎[/]")
+                return
+            self.console.print(
+                render_permissions_overview(
+                    engine,
+                    mode=self._runtime_mode(),
+                    mode_label_text=mode_label(self._runtime_mode()),
+                    session_allowed=self.rt.approval.session_allowed,
+                    require_approval=self.rt.approval.required,
+                )
+            )
+            return
+        if raw == "reload":
+            if self._runner is not None:
+                self.console.print(
+                    "[yellow]回答期间不能重新加载权限规则，请等当前轮次结束后再执行 /permissions reload[/]"
+                )
+                return
+            engine = self.rt.reload_permissions()
+            grouped = engine.all_rules()
+            self.console.print(
+                f"[green]已重新加载权限规则[/]（已加载 {len(engine.loaded_files)} 个配置文件，"
+                f"deny {len(grouped['deny'])} / ask {len(grouped['ask'])} / allow {len(grouped['allow'])} 条）"
+            )
+            for warning in engine.warnings:
+                self.console.print(Text(f"警告：{warning}", style="yellow"))
+            return
+        self.console.print("[yellow]用法：/permissions 或 /permissions reload[/]")
 
     def set_approval(self, enabled: bool) -> None:
         """开关危险操作确认。开启时切回默认模式并清掉“本次运行始终允许”。"""
@@ -1652,7 +1702,8 @@ class AgentCLI:
                 f" / {self.rt.model_config.model}）",
             ),
             ("推理强度", self.rt.reasoning_level),
-            ("运行模式", mode_label(self.rt.mode)),
+            ("运行模式", mode_label(self._runtime_mode())),
+            ("权限规则", self._permissions_desc()),
             ("当前会话", self.rt.thread_id),
             ("工作目录", str(s.tools.workspace)),
             ("项目上下文", self._project_desc()),
@@ -1674,6 +1725,16 @@ class AgentCLI:
         for k, v in rows:
             table.add_row(Text(k, style="dim"), v)
         self.console.print(Panel(table, title="当前配置", border_style="cyan", expand=False))
+
+    def _permissions_desc(self) -> str:
+        engine = getattr(self.rt, "permissions", None) or getattr(self.rt.approval, "engine", None)
+        if engine is None:
+            return "-"
+        grouped = engine.all_rules()
+        return (
+            f"deny {len(grouped['deny'])} / ask {len(grouped['ask'])} / allow {len(grouped['allow'])} 条"
+            f"（已加载 {len(engine.loaded_files)} 个 settings.yaml）"
+        )
 
     def _context_desc(self) -> str:
         c = self.settings.agent.context

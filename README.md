@@ -106,6 +106,7 @@ Esc 返回 · Ctrl+C 取消
 | `/agents [ID\|前缀\|序号] [all]` | 查看可用角色、当前会话的子任务记录，或指定子任务的对话摘要与 JSONL 路径（回答期间即时生效） |
 | `/skills` | 查看已加载的技能（Skills）、自定义斜杠命令以及覆盖/禁用/跳过项 |
 | `/plan [on\|off\|<任务>]` | 进入/退出计划模式（只读），或直接以计划模式发起任务 |
+| `/permissions [reload]` | 查看当前生效的权限规则与来源，或热重载三层 `settings.yaml` |
 | `/tasks` | 查看后台任务、运行状态和启动目录 |
 | `/tasks kill <ID>` | 结束指定后台任务及其子进程 |
 | `/approve on\|off` | 开关危险操作确认 |
@@ -115,7 +116,7 @@ Esc 返回 · Ctrl+C 取消
 
 在 `/model` 选择器中按 `Delete` 会立即删除当前选中的模型；若删除当前运行模型，会切换到可用的替代模型。至少保留一个模型，因此最后一个模型不能删除。
 
-输入时 `Esc+Enter` 换行，`Esc` 中断当前回答，`←`（行首）切换查看子智能体列表与独立对话（`→` 或 `Esc` 返回主对话），`Shift+Tab` 按“默认（需审批）→ 计划（只读）→ 免审批”三态循环切换模式（仅在空闲时可切换，同时保留 `/approve on|off` 向下兼容），连按两次 `Ctrl+C` 退出。
+输入时 `Esc+Enter` 换行，`Esc` 中断当前回答，`←`（行首）切换查看子智能体列表与独立对话（`→` 或 `Esc` 返回主对话），`Shift+Tab` 按“默认（需审批）→ 自动编辑 → 计划（只读）→ 免审批”四态循环切换模式（仅在空闲时可切换，同时保留 `/approve on|off` 向下兼容），连按两次 `Ctrl+C` 退出。
 
 ## 配置说明
 
@@ -231,7 +232,13 @@ tools:
 
 文件与本地搜索工具可读取工作目录、已启用技能目录及配置的工具输出目录，写入仍限于工作目录。覆盖或编辑已有文件前，助手必须先用 `read_file` 读过；读完之后文件被你或其他程序改过，会被要求重新读取，不会把你的改动冲掉。新建文件和追加不受这个限制。
 
-确认写文件时，确认框里显示的是改动的 diff（新建文件显示前 40 行）；如果预计会失败（比如原文对不上），会直接提示原因。确认时可输入 `y` 允许、`n` 拒绝、`a` 本次运行始终允许，或直接输入意见（拒绝并反馈给助手）。`/tools` 列出所有工具、是否只读、是否需要确认。
+确认写文件时，确认框里显示的是改动的 diff（新建文件显示前 40 行）；如果预计会失败（比如原文对不上），会直接提示原因。确认时可选择允许、本次运行始终允许、**本项目始终允许此类规则**（自动原子写入 `.mimir/settings.local.yaml`，保留注释与其他配置段）或拒绝（逐行模式用 `y`/`a`/`p`/`n` 或直接输入意见拒绝并反馈给助手）。`/tools` 列出所有工具、是否只读、是否需要确认；`/permissions` 分组查看全部生效规则与来源。
+
+### 规则式权限系统与四态运行模式
+
+- **三层 `settings.yaml` 合并与优先级**：按用户级 `~/.mimir/settings.yaml` → 项目级 `<工作目录>/.mimir/settings.yaml` → 本地级 `<工作目录>/.mimir/settings.local.yaml`（建议加入 `.gitignore`）依次加载，预留 `sandbox` 等扩展段；跨层累加 `allow` / `ask` / `deny` 规则并保留来源标注，评估严格遵守 **`deny > ask > allow`**（项目或用户级 `deny` 不可被本地 `allow` 或 `auto` 模式绕过）。历史 `config.yaml` 中的 `tools.blocked_patterns` 自动转译为等效内置 `deny` 规则，`tools.require_approval` 保留为未命中显式规则时的默认回退判定。
+- **规则语法与安全拆解**：支持 `<工具通配>` 与 `<工具通配>(<限定模式>)`，覆盖 `run_shell`（命令通配，支持多段拆解）、文件类工具（相对工作区 POSIX glob，防 `./src/../.env` 与符号链接穿越）、`web_fetch`（域名/URL 通配）及直绑/延迟 MCP 工具（`mcp__<服务>__*`）。内置只读 Shell 命令白名单（`ls`、`cat`、`rg`、`find` 排除 `-exec`/`-delete`、`git status`/`diff`/`log`/`branch` 只读查询、纯 `--version` 查询等）自动放行；一旦遇到未闭合引号、`$(...)` / 反引号、进程替换、非 `/dev/null` 输出重定向、`eval` / `exec` / `xargs` 等不可安全评估的语法，一律 Fail-Closed 转为人工确认。
+- **四态运行模式与 `/permissions`**：支持 `default`（默认按规则审批）、`accept-edits`（自动放行工作区内文件编辑，`deny`/`ask` 规则仍生效，TUI 状态栏绿色醒目标注）、`plan`（只读计划模式）与 `auto`（免审批，`deny` 规则依然强制拦截）。空闲时 `Shift+Tab` 循环切换，`/permissions` 查看全部生效规则与来源，`/permissions reload` 在空闲时热重载三层配置。
 
 ### 任务清单与提问
 
@@ -261,7 +268,7 @@ TUI 在动态区展示角色、ID、任务简述、当前活动、步数与耗�
 
 ### `/plan` 计划模式
 
-- **三态运行模式**：运行模式分为 `default`（默认，写操作与命令需审批）、`plan`（计划模式，只读调研与方案设计）与 `auto`（免审批，等价于 `/approve off`）。TUI 空闲时按 `Shift+Tab` 按 `默认 → 计划 → 免审批` 循环切换，底部状态栏对应显示 `审批：开启`、`模式：计划（只读）`（青蓝色）与 `审批：关闭`；也可用 `/plan`、`/plan on`、`/plan off` 或 `/plan <任务描述>`（直接切入计划模式并开始调研），`/approve on|off` 完整保留向下兼容。
+- **四态运行模式**：运行模式分为 `default`（默认，写操作与命令按规则审批）、`accept-edits`（自动编辑，自动放行工作区内文件编辑）、`plan`（计划模式，只读调研与方案设计）与 `auto`（免审批，跳过 `ask` 但仍受 `deny` 拦截）。TUI 空闲时按 `Shift+Tab` 按 `默认 → 自动编辑 → 计划 → 免审批` 循环切换，底部状态栏对应显示 `审批：开启`、`模式：自动编辑`（绿色）、`模式：计划（只读）`（青蓝色）与 `审批：关闭`；也可用 `/plan`、`/plan on`、`/plan off` 或 `/plan <任务描述>`（直接切入计划模式并开始调研），`/approve on|off` 完整保留向下兼容。
 - **保缓存只读门禁**：`submit_plan` 工具始终注册在工具列表中，进出计划模式不修改系统提示词也不重建 `bind_tools`，确保前序历史命中提示词缓存；模式切换提醒仅固化在新发出的用户消息中。在计划模式下，`tools_node` 硬拦截所有写文件、Shell 命令、可写子智能体和非只读外部工具（不弹审批框、不产生副作用），同时放行只读工具、只读子智能体（`explore` / `plan`）、`todo_write`、`ask_user` 与 `submit_plan`。
 - **方案审批闭环**：模型调用 `submit_plan` 后，上方完整渲染青蓝色边框 Markdown 计划面板，底部弹出审批框，支持：
   1. **批准并开始执行（标准审批）**：切回 `default` 模式并在同一轮内无缝开始实施；
@@ -325,7 +332,9 @@ Mimir/
     ├── subagent_ui.py       # TUI 子智能体选择列表与独立对话浏览视图（← / → 切换）
     ├── skills.py            # Skills 多目录发现、目录快照与 load_skill 按需加载工具
     ├── commands.py          # 自定义斜杠命令扫描、参数展开与 /skills 展示
-    ├── plan.py              # /plan 三态运行模式、保缓存模式提醒、submit_plan 工具与计划审批面板
+    ├── plan.py              # /plan 四态运行模式、保缓存模式提醒、submit_plan 工具与计划审批面板
+    ├── permissions.py       # 规则式权限引擎：三层 settings.yaml、通配匹配、Shell 拆解、只读白名单与 /permissions 渲染
+    ├── snapshots.py         # 文件快照与 /undo、/rewind 回退引擎
     ├── mcp/                 # 零依赖同步 MCP 客户端（config 合并与信任存储 / transport stdio+HTTP+SSE / client 握手分页 / tools 自适应桥接 / ui /mcp 与审批渲染）
     ├── providers.py         # 接口协议（OpenAI 兼容 / Responses / Anthropic）、获取模型列表
     ├── model_management.py  # 模型选择持久化与模型、提供商配置删除
@@ -339,7 +348,7 @@ Mimir/
     ├── tool_clearing.py     # 旧工具输出清理
     ├── summary.py           # 早期对话摘要
     ├── graph.py             # LangGraph 图：compact → agent ⇄ tools，interrupt 人工确认
-    ├── approval.py          # 确认策略
+    ├── approval.py          # 确认策略与权限引擎桥接
     ├── memory.py            # SQLite 会话持久化
     ├── transcript.py        # 明文 JSONL 对话记录
     ├── turn.py              # 执行一轮对话，把 LangGraph 过程转换成事件交给界面

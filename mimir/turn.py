@@ -21,7 +21,8 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Too
 from langgraph.types import Command
 
 from .graph import extract_chunk
-from .plan import PLAN_EDIT_TOOLS, ModeReminderKind, plan_mode_reminder_for_turn, with_mode_reminder
+from .permissions import PermissionEngine
+from .plan import MODE_CYCLE, PLAN_EDIT_TOOLS, ModeReminderKind, plan_mode_reminder_for_turn, with_mode_reminder
 from .usage import Usage
 
 logger = logging.getLogger("mimir")
@@ -149,20 +150,73 @@ class TurnCancelled(Exception):
 
 
 class TurnBridge:
-    """本轮工具与主界面之间的通道：串行审批，子调用临时免批不改变父图重放条件。"""
+    """本轮工具与主界面之间的通道：串行审批，子调用临时免批与项目规则沉淀不改变父图重放条件。"""
 
     def __init__(self, runner: TurnRunner, always_allow: set[str]):
         self._runner = runner
         self._always_allow = always_allow
         self._subagent_allowed: set[str] = set()
+        self._subagent_engine: PermissionEngine | None = None
+        self._permissions_dirty = False
         self._approval_lock = threading.Lock()
+
+    @property
+    def permissions_dirty(self) -> bool:
+        with self._approval_lock:
+            return self._permissions_dirty
+
+    @property
+    def subagent_permission_engine(self) -> PermissionEngine | None:
+        with self._approval_lock:
+            return self._subagent_engine
+
+    def _subagent_auto_allowed(self, value: dict, allow_key: str) -> bool:
+        if not value.get("subagent"):
+            return False
+        # 显式 ask 规则不可被工具级 session_allowed 静默绕过
+        matched_source = value.get("matched_source")
+        if allow_key in self._subagent_allowed and matched_source not in ("user", "project", "local"):
+            return True
+        if self._subagent_engine is not None:
+            tool_name = str(value.get("tool") or "")
+            args = value.get("args") if isinstance(value.get("args"), dict) else {}
+            mode = getattr(self._runner.rt, "mode", "default")
+            eval_mode = mode if mode in MODE_CYCLE else "default"
+            res = self._subagent_engine.evaluate(
+                tool_name,
+                args,
+                mode=eval_mode,
+                approval_key=value.get("approval_key"),
+                default_needs_approval=True,
+            )
+            if res.decision == "allow":
+                return True
+        return False
+
+    def _persist_project_rule(self, rule: str) -> None:
+        rt = self._runner.rt
+        add_fn = getattr(rt, "add_project_allow_rule", None)
+        if not callable(add_fn):
+            return
+        try:
+            add_fn(rule, reload_now=False)
+        except Exception:
+            logger.exception("写入项目权限规则 %r 失败", rule)
+            return
+        self._permissions_dirty = True
+        build_fn = getattr(rt, "build_permission_engine", None)
+        if callable(build_fn):
+            try:
+                self._subagent_engine = build_fn()
+            except Exception:
+                logger.exception("刷新子智能体权限快照失败")
 
     def request_approval(self, value: dict) -> tuple[dict, bool]:
         with self._approval_lock:
             if self._runner.cancelled:
                 return {"approved": False}, False
             allow_key = str(value.get("approval_key") or value.get("tool") or "")
-            if value.get("subagent") and allow_key in self._subagent_allowed:
+            if self._subagent_auto_allowed(value, allow_key):
                 return {"approved": True}, False
             decision, always = self._runner.ask(value)
             if self._runner.cancelled:
@@ -170,6 +224,10 @@ class TurnBridge:
             if always and allow_key:
                 self._always_allow.add(allow_key)
                 self._subagent_allowed.add(allow_key)
+            if isinstance(decision, dict) and decision.get("approved") and decision.get("project_rule"):
+                rule = str(decision["project_rule"]).strip()
+                if rule:
+                    self._persist_project_rule(rule)
             return decision, always
 
     def allow_subagent_tools(self, tools: Iterable[str]) -> None:
@@ -359,6 +417,11 @@ class TurnRunner:
                 ctx.turn_bridge = None
             for name in always_allow:  # 一轮结束后再更新策略，避免中断恢复时重放不一致
                 rt.approval.allow(name)
+            if bridge.permissions_dirty and hasattr(rt, "reload_permissions"):
+                try:
+                    rt.reload_permissions()
+                except Exception:
+                    logger.exception("轮次结束后重载权限规则失败")
             if hasattr(rt, "commit_turn_checkpoint"):
                 try:
                     rt.commit_turn_checkpoint(display_input or user_input)
@@ -452,6 +515,11 @@ class TurnRunner:
                 ctx.turn_bridge = None
             for name in always_allow:
                 rt.approval.allow(name)
+            if bridge.permissions_dirty and hasattr(rt, "reload_permissions"):
+                try:
+                    rt.reload_permissions()
+                except Exception:
+                    logger.exception("子智能体轮次结束后重载权限规则失败")
             if hasattr(rt, "commit_turn_checkpoint"):
                 try:
                     rt.commit_turn_checkpoint(display_input)
@@ -605,7 +673,7 @@ class TurnRunner:
                     self.emit(TodosUpdated([dict(item) for item in value["todos"]]))
                 if "execution_mode" in value:
                     new_mode = value["execution_mode"]
-                    if new_mode in ("default", "plan", "auto"):
+                    if new_mode in MODE_CYCLE:
                         set_mode = getattr(self.rt, "set_mode", None)
                         if callable(set_mode):
                             set_mode(new_mode)

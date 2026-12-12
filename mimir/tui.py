@@ -68,6 +68,7 @@ STYLE = Style.from_dict({
     "queued": "#8a8a8a",
     "approval": "#8a8a8a",
     "approval-off": "ansiyellow",
+    "accept-edits-mode": "bold #5faf5f",
     "plan-mode": "bold #00afff",
     "ctx-low": "#8a8a8a",
     "ctx-mid": "ansiyellow",
@@ -141,12 +142,27 @@ SUBAGENT_MAX_LINES = 4
 class _Approval:
     """底部正在等待的一次危险操作确认。future 的结果是 (决定, 是否始终允许)，由后台线程等待。"""
 
-    __slots__ = ("tool", "allow_key", "subagent", "future", "selected")
+    __slots__ = ("tool", "allow_key", "suggested_rule", "subagent", "future", "selected")
 
     def __init__(self, value: dict, future: concurrent.futures.Future):
         self.tool, self.future, self.selected = str(value.get("tool", "?")), future, 0
         self.allow_key = str(value.get("approval_key") or self.tool)
+        self.suggested_rule = str(value.get("suggested_rule") or "").strip()
         self.subagent = value.get("subagent")
+
+    def choices(self) -> list[tuple[str, dict[str, Any], bool]]:
+        items: list[tuple[str, dict[str, Any], bool]] = [
+            ("允许", {"approved": True}, False),
+            (f"本次运行始终允许 {self.allow_key}", {"approved": True}, True),
+        ]
+        if self.suggested_rule:
+            items.append((
+                f"本项目始终允许 {self.suggested_rule}",
+                {"approved": True, "project_rule": self.suggested_rule},
+                False,
+            ))
+        items.append(("拒绝", {"approved": False}, False))
+        return items
 
 
 class _PlanReview:
@@ -187,6 +203,9 @@ def approval_result_text(decision: dict, always: bool, tool: str, interrupted: b
     if interrupted:
         return Text("  └ 已中断", style="yellow")
     if decision.get("approved"):
+        project_rule = str(decision.get("project_rule") or "").strip()
+        if project_rule:
+            return Text(f"  └ 已允许（已将 {project_rule} 写入 .mimir/settings.local.yaml）", style="green")
         return Text("  └ 已允许" + (f"（本次运行不再询问 {tool}）" if always else ""), style="green")
     feedback = decision.get("feedback")
     return Text("  └ 已拒绝" + (f"，反馈：{feedback}" if feedback else ""), style="red")
@@ -896,9 +915,9 @@ class FixedInputUI:
         lines: list[StyleAndTextTuples] = [
             [("class:approval-title", self._one_line(f"  ⚠ 需要确认{source}：{ap.allow_key}（详情见上方）", width))],
         ]
-        for index, (label, _, _) in enumerate(APPROVAL_CHOICES):
+        for index, (label, _, _) in enumerate(ap.choices()):
             selected = index == ap.selected
-            text = f"  {'❯' if selected else ' '} {index + 1}. {label.format(tool=ap.allow_key)}"
+            text = f"  {'❯' if selected else ' '} {index + 1}. {label}"
             lines.append([("class:choice-selected" if selected else "class:choice", self._one_line(text, width))])
         lines.append([("class:dim", self._one_line(
             "  ↑↓ 选择 · Enter 确认 · 输入内容后回车 = 拒绝并反馈 · Esc 拒绝并中断", width,
@@ -1093,6 +1112,8 @@ class FixedInputUI:
             out += [("class:status", f"  {model_text}"), sep]
         if effective_mode == "plan":
             out += [("class:plan-mode", f"{prefix}模式：计划（只读）")]
+        elif effective_mode == "accept-edits":
+            out += [("class:accept-edits-mode", f"{prefix}模式：自动编辑")]
         elif effective_mode == "auto":
             out += [("class:approval-off", f"{prefix}审批：关闭")]
         else:
@@ -1200,7 +1221,7 @@ class FixedInputUI:
         def _(event):
             self.move_choice(1)
 
-        for key, idx in (("1", 0), ("2", 1), ("3", 2)):
+        for key, idx in (("1", 0), ("2", 1), ("3", 2), ("4", 3)):
             kb.add(key, filter=approving & empty, eager=True)(lambda event, idx=idx: self.choose(idx))
 
         reviewing_plan = Condition(lambda: self.plan_review is not None)
@@ -1262,7 +1283,7 @@ class FixedInputUI:
         return kb
 
     def cycle_mode(self) -> None:
-        """（界面线程）Shift+Tab：按 默认（需审批） → 计划（只读） → 免审批 循环切换。
+        """（界面线程）Shift+Tab：按 默认（需审批） → 自动编辑 → 计划（只读） → 免审批 循环切换。
 
         同一轮对话内策略不能变（否则 interrupt 重放时顺序会错位），所以只在空闲时切换：
         有回答在进行、有输入在排队、正在确认时，只提示不切换。
@@ -1279,8 +1300,9 @@ class FixedInputUI:
         self.cli.set_mode(target, clear_session_allowed=(target == "default"))
         self.footer_state = self.footer_state._replace(approval_enabled=(target != "auto"), mode=target)
         hints = {
+            "accept-edits": "已进入自动编辑模式，工作区内文件编辑将自动放行（deny/ask 规则仍生效）",
             "plan": "已进入计划模式（只读），禁止修改文件与运行命令",
-            "auto": "已切换到免审批模式，写文件和执行命令将不再询问",
+            "auto": "已切换到免审批模式，写文件和执行命令将不再询问（deny 规则仍生效）",
             "default": "已恢复默认模式（需审批），写文件和执行命令将询问确认",
         }
         self._set_hint(hints[target])
@@ -1440,11 +1462,17 @@ class FixedInputUI:
 
     def move_choice(self, step: int) -> None:
         if self.approval is not None:
-            self.approval.selected = (self.approval.selected + step) % len(APPROVAL_CHOICES)
+            total = len(self.approval.choices())
+            self.approval.selected = (self.approval.selected + step) % total
 
     def choose(self, idx: int) -> None:
-        _, approved, always = APPROVAL_CHOICES[idx]
-        self.resolve_approval({"approved": approved}, always)
+        if self.approval is None:
+            return
+        choices = self.approval.choices()
+        if not 0 <= idx < len(choices):
+            return
+        _, decision, always = choices[idx]
+        self.resolve_approval(dict(decision), always)
 
     def resolve_approval(self, decision: dict, always: bool = False) -> None:
         """（界面线程）关闭选择框，把结果交给等待中的后台线程，恢复输入框里原来的内容。"""

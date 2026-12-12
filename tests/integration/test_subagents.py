@@ -637,3 +637,113 @@ def test_render_agents_supports_index_prefix_all_and_no_warning_spam(tmp_path, w
         assert "完整对话记录" in by_all and "读完 note.txt" in by_all
     finally:
         rt.close()
+
+
+def test_project_rule_deferred_in_parent_immediate_in_same_turn_subagent(tmp_path, workspace, monkeypatch):
+    """审批框选择项目始终允许：写盘 settings.local.yaml、同轮不改父策略快照、同轮子智能体即时生效、轮末重载父引擎。"""
+    import yaml
+
+    from mimir.permissions import local_settings_path
+
+    main_llm = ScriptedChatModel(script=[
+        tool_call("write_file", {"path": "src/a.txt", "content": "A"}, "w_parent"),
+        tool_call("subagent", {
+            "agent": "general", "prompt": "写 src/b.txt", "description": "子写入",
+        }, "sub_w"),
+        "第一轮完成",
+        tool_call("write_file", {"path": "src/c.txt", "content": "C"}, "w_next"),
+        "第二轮完成",
+    ])
+    sub_llm = ScriptedChatModel(script=[
+        tool_call("write_file", {"path": "src/b.txt", "content": "B"}, "w_sub"),
+        "子写入完成",
+    ])
+
+    cfg_text = CONFIG.replace("explore: fast-model", "general: fast-model")
+    rt = _make_runtime(
+        tmp_path, workspace, monkeypatch,
+        lambda mc, **kw: main_llm if mc.name == "main-model" else sub_llm,
+        config_text=cfg_text,
+    )
+    approvals: list[dict] = []
+    engine_before = rt.approval.engine
+    engine_during_ask: list[object] = []
+
+    def ask(value: dict):
+        approvals.append(value)
+        engine_during_ask.append(rt.approval.engine)
+        return {"approved": True, "project_rule": value.get("suggested_rule")}, False
+
+    try:
+        runner = turn.TurnRunner(rt, lambda e: None, ask, streaming=False)
+        end1 = runner.run("先写 src/a.txt 再派子智能体写 src/b.txt")
+        assert end1.error is None and not end1.interrupted
+        assert (workspace / "src" / "a.txt").read_text(encoding="utf-8") == "A"
+        assert (workspace / "src" / "b.txt").read_text(encoding="utf-8") == "B"
+        # 仅父调用弹了一次确认；同轮子智能体因 TurnBridge 刷新了独立子快照而不再弹窗
+        assert len(approvals) == 1
+        assert approvals[0]["suggested_rule"] == "write_file(src/**)"
+        assert engine_during_ask[0] is engine_before
+        # settings.local.yaml 已原子落盘且轮次结束后主引擎已重载为新快照
+        local_file = local_settings_path(workspace)
+        assert local_file.is_file()
+        assert "write_file(src/**)" in yaml.safe_load(local_file.read_text(encoding="utf-8"))["permissions"]["allow"]
+        assert rt.approval.engine is not engine_before
+
+        # 第二轮父调用写 src/c.txt 直接放行，不再弹窗
+        end2 = runner.run("再写 src/c.txt")
+        assert end2.error is None and not end2.interrupted
+        assert (workspace / "src" / "c.txt").read_text(encoding="utf-8") == "C"
+        assert len(approvals) == 1
+    finally:
+        rt.close()
+
+
+def test_subagent_inherits_accept_edits_and_deny_rules(tmp_path, workspace, monkeypatch):
+    """启动读取 settings.yaml 的 default_mode=accept-edits；子智能体继承自动编辑，同时仍受 deny 强制拦截。"""
+    import yaml
+
+    from mimir.permissions import project_settings_path
+
+    proj = project_settings_path(workspace)
+    proj.parent.mkdir(parents=True, exist_ok=True)
+    proj.write_text(
+        yaml.safe_dump({
+            "permissions": {
+                "default_mode": "accept-edits",
+                "deny": ["write_file(.env*)"],
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    main_llm = ScriptedChatModel(script=[
+        tool_call("subagent", {
+            "agent": "general", "prompt": "写 src/ok.txt 和 .env", "description": "测试权限继承",
+        }, "sub_perm"),
+        "汇报完成",
+    ])
+    sub_llm = ScriptedChatModel(script=[
+        tool_call("write_file", {"path": "src/ok.txt", "content": "OK"}, "w_ok"),
+        tool_call("write_file", {"path": ".env", "content": "SECRET=1"}, "w_env"),
+        "ok 已写，.env 被拒绝",
+    ])
+
+    cfg_text = CONFIG.replace("explore: fast-model", "general: fast-model")
+    rt = _make_runtime(
+        tmp_path, workspace, monkeypatch,
+        lambda mc, **kw: main_llm if mc.name == "main-model" else sub_llm,
+        config_text=cfg_text,
+    )
+    approvals: list[dict] = []
+    try:
+        assert rt.mode == "accept-edits"
+        runner = turn.TurnRunner(rt, lambda e: None, lambda v: (approvals.append(v) or {"approved": True}, False),
+                                 streaming=False)
+        end = runner.run("执行")
+        assert end.error is None and not end.interrupted
+        assert approvals == []
+        assert (workspace / "src" / "ok.txt").read_text(encoding="utf-8") == "OK"
+        assert not (workspace / ".env").exists()
+    finally:
+        rt.close()

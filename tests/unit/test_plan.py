@@ -1,4 +1,4 @@
-"""计划模式单元测试：三态切换、保缓存模式提醒、submit_plan 参数与决策规范化。"""
+"""计划模式单元测试：四态切换、保缓存模式提醒、submit_plan 参数与决策规范化。"""
 from __future__ import annotations
 
 import io
@@ -35,10 +35,12 @@ def _render_plain(renderable) -> str:
 
 
 def test_mode_cycle_and_labels():
-    assert next_mode("default") == "plan"
+    assert next_mode("default") == "accept-edits"
+    assert next_mode("accept-edits") == "plan"
     assert next_mode("plan") == "auto"
     assert next_mode("auto") == "default"
     assert mode_label("default") == "默认（需审批）"
+    assert mode_label("accept-edits") == "自动编辑"
     assert mode_label("plan") == "计划（只读）"
     assert mode_label("auto") == "免审批"
     with pytest.raises(ValueError, match="未知运行模式"):
@@ -55,12 +57,17 @@ def test_is_plan_task_arg():
 @pytest.mark.parametrize("current,previous,expected", [
     ("default", "default", None),
     ("default", None, None),
+    ("accept-edits", "default", None),
+    ("default", "accept-edits", None),
+    ("accept-edits", "auto", None),
     ("auto", "default", None),
     ("default", "auto", None),
     ("plan", "default", "enter_plan"),
+    ("plan", "accept-edits", "enter_plan"),
     ("plan", "plan", "enter_plan"),
     ("plan", "auto", "enter_plan"),
     ("default", "plan", "exit_plan"),
+    ("accept-edits", "plan", "exit_plan"),
     ("auto", "plan", "exit_plan"),
 ])
 def test_plan_mode_reminder_for_turn(current, previous, expected):
