@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from datetime import datetime
-from collections.abc import Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage
 

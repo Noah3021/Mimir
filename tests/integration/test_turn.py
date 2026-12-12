@@ -651,3 +651,35 @@ def test_cancelling_child_approval_denies_waiting_requests_without_saving_allow(
     assert "write_file" not in rt.approval.session_allowed
     assert rt.tool_ctx.turn_bridge is None
     assert len([message for message in rt.messages() if isinstance(message, ToolMessage)]) == 8
+
+
+def test_cancel_during_retry_wait_exits_immediately(rt, model):
+    """模型请求触发 Retry-After 退避等待时，TurnRunner.cancel() 应立即唤醒并返回 interrupted=True。"""
+    import time
+
+    class RateLimitError(Exception):
+        def __init__(self):
+            super().__init__("rate limited")
+            self.status_code = 429
+            self.headers = {"Retry-After": "30"}
+
+    model.script = [RateLimitError(), "不应到达"]
+    events: list = []
+    holder: dict[str, turn.TurnRunner] = {}
+
+    def on_event(ev):
+        events.append(ev)
+        if isinstance(ev, turn.Retry):
+            threading.Thread(target=holder["runner"].cancel, daemon=True).start()
+
+    runner = turn.TurnRunner(rt, on_event, lambda v: ({"approved": True}, False), streaming=False)
+    holder["runner"] = runner
+    started = time.monotonic()
+    end = runner.run("你好")
+    elapsed = time.monotonic() - started
+
+    assert end.interrupted is True
+    assert end.error is None
+    assert elapsed < 2.0
+    assert len(model.calls) == 1
+    assert any(isinstance(ev, turn.Retry) and ev.delay == 30.0 for ev in events)

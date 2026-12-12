@@ -22,7 +22,6 @@ from mimir.plan import MODE_REMINDER_KEY, PLAN_BLOCKED_MESSAGE
 from mimir.tools._common import set_meta
 from mimir.tui import FixedInputUI, FooterState
 from mimir.turn import ModeChanged, TurnRunner
-
 from tests.fakes import ScriptedChatModel, tool_call, tool_calls
 
 

@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
-import time
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
-from collections.abc import Callable, Mapping, Sequence
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
@@ -50,8 +52,8 @@ from .plan import (
 )
 from .project_context import ProjectContext, inject_context, inject_updates, latest_update
 from .summary import build_summary_request, split_chunks, summary_block, todo_summary_block
-from .tool_clearing import clear_boundary, clear_old_tool_outputs
 from .todo import inject_todo_reminders, with_todo_reminder
+from .tool_clearing import clear_boundary, clear_old_tool_outputs
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,46 @@ class AgentState(MessagesState):
     execution_mode: str           # 当前生效的运行模式："default" | "plan" | "auto"
     plan_auto_approve_edits: bool # 批准计划后仅对本轮后续工具自动放行文件编辑
     plan_exit_turn: bool          # 计划审批选择“暂不执行”时直接结束本轮
+    last_failed_tool_sig: str     # 最近连续失败工具调用的规范签名（成功调用时清空）
+    consecutive_tool_failures: int  # 连续以相同签名失败的次数
+    last_failed_tool_error: str   # 最近一次失败的工具错误摘要
+
+
+LOOP_CHOICES: tuple[tuple[str, str], ...] = (
+    ("停止当前循环并要求模型换方案", "stop"),
+    ("允许继续再试一次", "continue"),
+)
+
+
+def tool_call_signature(name: str, args: Any) -> str:
+    """生成工具调用的稳定签名，用于检测连续相同参数失败的死循环。"""
+    try:
+        serialized = json.dumps(args if args is not None else {}, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        serialized = str(args)
+    return f"{name}:{serialized}"
+
+
+def normalize_loop_decision(decision: Any) -> tuple[str, str]:
+    """规范化死循环确认结果，返回 (action, feedback)，action 为 stop | continue | guide。"""
+    if isinstance(decision, dict):
+        action = str(decision.get("action") or "").strip().lower()
+        feedback = str(decision.get("feedback") or "").strip()
+        if action in ("stop", "continue", "guide"):
+            return action, feedback
+        if feedback:
+            return "guide", feedback
+        return "stop", ""
+    if isinstance(decision, bool):
+        return ("continue" if decision else "stop"), ""
+    if isinstance(decision, str):
+        text = decision.strip()
+        if text.lower() in ("continue", "y", "yes", "继续"):
+            return "continue", ""
+        if not text or text.lower() in ("stop", "n", "no", "停止"):
+            return "stop", ""
+        return "guide", text
+    return "stop", ""
 
 
 def message_text(msg: BaseMessage) -> str:
@@ -105,23 +147,116 @@ def extract_chunk(msg: BaseMessage) -> tuple[str, str]:
     return reasoning, text
 
 
-# 可重试的网络类错误（按类名匹配，兼容 openai / anthropic / httpx 及 LangChain 的包装类）
+# 可重试的瞬态错误（按类名匹配，兼容 openai / anthropic / httpx 及 LangChain 的包装类）
 _TRANSIENT_ERROR_NAMES = {
     "APIConnectionError", "APITimeoutError", "OpenAIConnectionError",
     "RemoteProtocolError", "ReadError", "ConnectError", "ReadTimeout", "ConnectTimeout",
+    "RateLimitError", "InternalServerError", "ServiceUnavailableError", "OverloadedError",
 }
+_TRANSIENT_STATUS_CODES = {429, 529}
+MAX_RETRY_AFTER_SECONDS = 60.0
 
 
-def is_transient_error(exc: BaseException) -> bool:
-    """沿异常链判断是否为连接中断 / 超时等可重试错误。"""
+def _iter_exception_chain(exc: BaseException):
+    """沿 __cause__ / __context__ 安全遍历异常链（防循环引用）。"""
     seen: set[int] = set()
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ or cur.__context__
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    response = getattr(exc, "response", None)
+    code = getattr(response, "status_code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    return None
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """沿异常链判断是否为连接中断、超时、限流（429）或服务端暂时异常（5xx / 529）等可重试错误。"""
+    for cur in _iter_exception_chain(exc):
         if any(c.__name__ in _TRANSIENT_ERROR_NAMES for c in type(cur).__mro__):
             return True
-        cur = cur.__cause__ or cur.__context__
+        code = _extract_status_code(cur)
+        if code is not None and (code in _TRANSIENT_STATUS_CODES or code >= 500):
+            return True
     return False
+
+
+def _header_value(headers: Any, name: str) -> str | None:
+    if not isinstance(headers, Mapping) and not hasattr(headers, "items"):
+        return None
+    target = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == target and value is not None:
+            text = str(value).strip()
+            if text:
+                return text
+    return None
+
+
+def _parse_retry_after_value(raw: str, *, now: datetime | None = None) -> float | None:
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = None
+    if seconds is not None:
+        return seconds if math.isfinite(seconds) else None
+    try:
+        dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    ref = now if now is not None else datetime.now(UTC)
+    return (dt - ref).total_seconds()
+
+
+def extract_retry_after(
+    exc: BaseException,
+    *,
+    max_delay: float = MAX_RETRY_AFTER_SECONDS,
+    now: datetime | None = None,
+) -> float | None:
+    """沿异常链提取 Retry-After（秒数或 HTTP-date，亦兼容 retry-after-ms）并钳制到 [0, max_delay]。"""
+    cap = max(0.0, float(max_delay))
+    for cur in _iter_exception_chain(exc):
+        for candidate in (getattr(cur, "headers", None), getattr(getattr(cur, "response", None), "headers", None)):
+            if candidate is None:
+                continue
+            raw = _header_value(candidate, "retry-after")
+            if raw is not None:
+                parsed = _parse_retry_after_value(raw, now=now)
+                if parsed is not None:
+                    return max(0.0, min(parsed, cap))
+            raw_ms = _header_value(candidate, "retry-after-ms")
+            if raw_ms is not None:
+                try:
+                    ms = float(raw_ms)
+                except ValueError:
+                    ms = None
+                if ms is not None and math.isfinite(ms):
+                    return max(0.0, min(ms / 1000.0, cap))
+    return None
+
+
+def _wait_retry(cancel_event: threading.Event, delay: float) -> bool:
+    """等待重试退避；等待期间收到取消信号时立即唤醒并返回 True。"""
+    if delay <= 0:
+        return cancel_event.is_set()
+    return cancel_event.wait(delay)
+
+
+def _format_retry_delay(delay: float) -> str:
+    return f"{round(float(delay), 1):g}"
 
 
 def _stream_writer() -> Callable[[Any], None]:
@@ -244,6 +379,40 @@ def _tools_overhead(tools: Sequence[BaseTool]) -> int:
     return estimate_text_tokens(json.dumps(schemas, ensure_ascii=False, default=str))
 
 
+def invalid_tool_call_message(call: Mapping[str, Any], *, index: int = 0) -> ToolMessage:
+    """把 JSON 解析失败的 invalid_tool_call 转成错误 ToolMessage，引导模型自行修正参数。"""
+    name = str(call.get("name") or "unknown")
+    call_id = str(call.get("id") or f"invalid_call_{index}")
+    error = str(call.get("error") or "参数不是合法 JSON")
+    raw_args = call.get("args")
+    snippet = ""
+    if isinstance(raw_args, str) and raw_args.strip():
+        preview = raw_args.strip()
+        if len(preview) > 200:
+            preview = preview[:200] + "…"
+        snippet = f"（原始参数片段：{preview}）"
+    content = (
+        f"错误：工具 {name} 的调用参数 JSON 解析失败（{error}）{snippet}。"
+        "请修正参数格式并重新以合法 JSON 调用该工具。"
+    )
+    return ToolMessage(content, tool_call_id=call_id, name=name, status="error")
+
+
+def _build_invalid_tool_results(
+    invalid_calls: Sequence[Mapping[str, Any]],
+    *,
+    seen_ids: set[str],
+) -> list[ToolMessage]:
+    out: list[ToolMessage] = []
+    for idx, call in enumerate(invalid_calls):
+        msg = invalid_tool_call_message(call, index=idx)
+        if msg.tool_call_id in seen_ids:
+            continue
+        seen_ids.add(msg.tool_call_id)
+        out.append(msg)
+    return out
+
+
 def _adapt_for_profile(messages: Sequence[BaseMessage], profile: str) -> list[BaseMessage]:
     result = []
     for m in messages:
@@ -251,7 +420,12 @@ def _adapt_for_profile(messages: Sequence[BaseMessage], profile: str) -> list[Ba
         if isinstance(m, AIMessage):
             origin = m.response_metadata.get("agent_profile")
             if origin and origin != profile:
-                m = AIMessage(content=message_text(m), tool_calls=m.tool_calls, id=m.id)
+                m = AIMessage(
+                    content=message_text(m),
+                    tool_calls=m.tool_calls,
+                    invalid_tool_calls=list(getattr(m, "invalid_tool_calls", None) or []),
+                    id=m.id,
+                )
         result.append(m)
     return result
 
@@ -277,6 +451,7 @@ def build_agent_graph(
     on_usage: Callable[[AIMessage], None] | None = None,
     cancel_event: threading.Event | None = None,
     todo_nudge_calls: int = 10,
+    loop_detect_threshold: int = 3,
     questions_enabled: bool = True,
 ):
     tools_by_name = {t.name: t for t in tools}
@@ -296,26 +471,32 @@ def build_agent_graph(
             return ""
         return project_context().with_update(latest_update(msgs[:cut])).render()
 
-    def invoke_with_retry(runnable: Runnable, messages: list[BaseMessage], config: RunnableConfig) -> AIMessage:
+    def invoke_with_retry(runnable: Runnable, messages: list[BaseMessage], config: RunnableConfig) -> AIMessage | None:
         writer = _stream_writer()
         attempt = 0
         while True:
+            if cancel_event.is_set():
+                return None
             try:
                 return runnable.invoke(messages, config)
             except GraphBubbleUp:
                 raise
             except Exception as e:
-                # SDK 自带的 max_retries 只在收到响应前重试；流式传输中途断开需要在这里重发整个请求。
-                # 失败的那次没有产生任何消息，重发不会污染历史，也不影响提示词缓存。
+                if cancel_event.is_set():
+                    return None
+                # SDK 自带的 max_retries 只在收到响应前重试；流式传输中途断开、限流（429）或 5xx
+                # 需要在这里重发整个请求。失败的那次没有产生任何消息，重发不会污染历史，也不影响提示词缓存。
                 if attempt >= max_stream_retries or not is_transient_error(e):
                     raise
                 attempt += 1
-                delay = min(2 ** (attempt - 1), 8)  # 1, 2, 4, 8, 8 秒
-                logger.warning("模型请求连接中断（%s: %s），%ss 后第 %d/%d 次重试",
-                               type(e).__name__, e, delay, attempt, max_stream_retries)
+                retry_after = extract_retry_after(e)
+                delay = retry_after if retry_after is not None else min(2 ** (attempt - 1), 8)  # 1, 2, 4, 8, 8 秒
+                logger.warning("模型请求暂时失败（%s: %s），%ss 后第 %d/%d 次重试",
+                               type(e).__name__, e, _format_retry_delay(delay), attempt, max_stream_retries)
                 writer({"type": "retry", "attempt": attempt, "max": max_stream_retries,
                         "delay": delay, "error": f"{type(e).__name__}: {e}"})
-                time.sleep(delay)
+                if _wait_retry(cancel_event, delay):
+                    return None
 
     def message_cost(message: BaseMessage) -> int:
         return estimate_message_tokens(
@@ -359,11 +540,13 @@ def build_agent_graph(
     def summarize(
         previous: str, msgs: Sequence[BaseMessage], chunk_budget: int, config: RunnableConfig,
         todos: Sequence[dict] | None,
-    ) -> str:
+    ) -> str | None:
         summary = previous
         for chunk in split_chunks(msgs, chunk_budget):
             request = build_summary_request(summary, chunk, ctx.summary_chars, todos=todos)
             resp = invoke_with_retry(llm, request, config)
+            if resp is None:
+                return None
             resp.response_metadata["agent_profile"] = profile
             if on_usage is not None:
                 on_usage(resp)
@@ -390,9 +573,12 @@ def build_agent_graph(
         todos = state.get("todos", [])
         chunk_budget = max(1, max(2000, low - summary_reserve) - estimate_text_tokens(todo_summary_block(todos)))
         try:
-            new_summary, ok, error = summarize(
+            summarized = summarize(
                 summary, state["messages"][cut:p.cut], chunk_budget, config, todos,
-            ), True, ""
+            )
+            if summarized is None:
+                return {}
+            new_summary, ok, error = summarized, True, ""
         except GraphBubbleUp:
             raise
         except Exception as e:  # 摘要失败时退化为直接省略，避免请求超出上下文窗口
@@ -431,12 +617,15 @@ def build_agent_graph(
         history = inject_context(history, project_text(state["messages"], cut))
         messages = [SystemMessage(system_prompt() + summary_block(summary)), *history]
         response = invoke_with_retry(model, messages, config)
+        if response is None:
+            return {}
         response.response_metadata["agent_profile"] = profile
         return {"messages": [response]}
 
     def tools_node(state: AgentState, config: RunnableConfig):
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
+        invalid_calls = getattr(last, "invalid_tool_calls", None) or []
 
         # 阶段 1：先校验，再按调用顺序处理计划门禁、审批和提问；不执行任何副作用。
         decisions: dict[str, tuple[bool, str]] = {}
@@ -447,8 +636,47 @@ def build_agent_graph(
         current_mode = state.get("execution_mode") or configurable.get("execution_mode") or "default"
         auto_approve_edits = bool(state.get("plan_auto_approve_edits", False))
         plan_state_updates: dict[str, Any] = {"plan_exit_turn": False}
+        last_failed_sig = str(state.get("last_failed_tool_sig") or "")
+        consecutive_failures = int(state.get("consecutive_tool_failures") or 0)
+        last_failed_error = str(state.get("last_failed_tool_error") or "")
+        loop_intercepted_ids: set[str] = set()
         for tc in calls:
             name, call_id = tc["name"], tc["id"]
+            sig = tool_call_signature(name, tc.get("args"))
+            if (
+                loop_detect_threshold > 0
+                and consecutive_failures >= loop_detect_threshold
+                and sig == last_failed_sig
+            ):
+                if allow_questions:
+                    loop_decision = interrupt({
+                        "type": "loop_detect",
+                        "tool": name,
+                        "args": tc.get("args") or {},
+                        "count": consecutive_failures,
+                        "last_error": last_failed_error,
+                        "id": call_id,
+                    })
+                    loop_action, loop_feedback = normalize_loop_decision(loop_decision)
+                else:
+                    loop_action, loop_feedback = "stop", ""
+                if loop_action == "stop":
+                    loop_intercepted_ids.add(call_id)
+                    prepared_results[call_id] = ToolMessage(
+                        f"错误：检测到连续 {consecutive_failures} 次以相同参数调用工具 {name} 均失败，"
+                        "已拦截以防死循环。请换用其他方案或直接向用户说明阻塞原因，不要重复相同调用。",
+                        tool_call_id=call_id, name=name, status="error",
+                    )
+                    continue
+                if loop_action == "guide":
+                    loop_intercepted_ids.add(call_id)
+                    detail = f"用户补充指导：{loop_feedback}" if loop_feedback else "请换用其他方案。"
+                    prepared_results[call_id] = ToolMessage(
+                        f"错误：检测到连续 {consecutive_failures} 次以相同参数调用工具 {name} 均失败，"
+                        f"已拦截本次重复调用。{detail}",
+                        tool_call_id=call_id, name=name, status="error",
+                    )
+                    continue
             tool = tools_by_name.get(name)
             if tool is None:
                 prepared_results[call_id] = ToolMessage(
@@ -579,6 +807,9 @@ def build_agent_graph(
         state_updates: dict[str, Any] = {}
         todo_calls = state.get("todo_calls_since_update", 0)
         todo_nudge_sent = state.get("todo_nudge_sent", False)
+        cur_failed_sig = last_failed_sig
+        cur_failures = consecutive_failures
+        cur_failed_err = last_failed_error
 
         def execute(call: dict) -> tuple[ToolMessage, dict | None]:
             prepared = prepared_results.get(call["id"])
@@ -601,7 +832,7 @@ def build_agent_graph(
                         if cancel_event.is_set():
                             future.cancel()
                         outputs.append(_cancelled_tool_result(call) if future.cancelled() else future.result())
-                for message, state_update in outputs:
+                for call, (message, state_update) in zip(group, outputs, strict=True):
                     results.append(message)
                     if state_update:
                         state_updates.update(state_update)
@@ -610,13 +841,37 @@ def build_agent_graph(
                             todo_calls, todo_nudge_sent = 0, False
                     else:
                         todo_calls += 1
+                    if call["id"] not in loop_intercepted_ids and not cancel_event.is_set():
+                        if message.status == "success":
+                            cur_failed_sig, cur_failures, cur_failed_err = "", 0, ""
+                        else:
+                            sig = tool_call_signature(call["name"], call.get("args"))
+                            if sig == cur_failed_sig:
+                                cur_failures += 1
+                            else:
+                                cur_failed_sig = sig
+                                cur_failures = 1
+                            cur_failed_err = str(message.content or "").strip()[:240]
+        if invalid_calls:
+            seen_ids = {str(tc.get("id")) for tc in calls if tc.get("id")}
+            invalid_results = _build_invalid_tool_results(invalid_calls, seen_ids=seen_ids)
+            results.extend(invalid_results)
+            todo_calls += len(invalid_results)
         todos = state_updates.get("todos", state.get("todos", []))
-        if todos and any(item["status"] != "completed" for item in todos):
+        if todos and results and any(item["status"] != "completed" for item in todos):
             if todo_calls >= todo_nudge_calls and not todo_nudge_sent:
                 results[-1] = with_todo_reminder(results[-1], "nudge", todos)
                 todo_nudge_sent = True
-        return {**state_updates, **plan_state_updates, "messages": results,
-                "todo_calls_since_update": todo_calls, "todo_nudge_sent": todo_nudge_sent}
+        return {
+            **state_updates,
+            **plan_state_updates,
+            "messages": results,
+            "todo_calls_since_update": todo_calls,
+            "todo_nudge_sent": todo_nudge_sent,
+            "last_failed_tool_sig": cur_failed_sig,
+            "consecutive_tool_failures": cur_failures,
+            "last_failed_tool_error": cur_failed_err,
+        }
 
     def route_after_tools(state: AgentState) -> str:
         if state.get("plan_exit_turn"):
@@ -627,7 +882,8 @@ def build_agent_graph(
         if cancel_event.is_set():
             return END
         last = state["messages"][-1]
-        return "tools" if isinstance(last, AIMessage) and last.tool_calls else END
+        has_calls = bool(getattr(last, "tool_calls", None) or getattr(last, "invalid_tool_calls", None))
+        return "tools" if isinstance(last, AIMessage) and has_calls else END
 
     graph = StateGraph(AgentState)
     graph.add_node("compact", compact_node)

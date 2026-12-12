@@ -132,7 +132,7 @@ models:
     api_key: ${MIMIR_DEEPSEEK_API_KEY}   # 引用 ~/.mimir/.env 中的变量
 ```
 
-- `agent`：名称、默认模型、系统提示词（支持 `{date}` `{workspace}` 等占位符；每个会话只渲染一次，以便命中提示词缓存）、单轮最大步数、连接中断自动重试次数（`stream_retries`，默认 5）。
+- `agent`：名称、默认模型、系统提示词（支持 `{date}` `{workspace}` 等占位符；每个会话只渲染一次，以便命中提示词缓存）、单轮最大步数（`recursion_limit`，默认 50，超限自动补齐悬空调用并支持输入“继续”无缝续跑）、瞬态错误自动重试次数（`stream_retries`，默认 5，覆盖网络中断、429 限流与 5xx/529 服务端异常并遵守 `Retry-After`）、重复失败工具死循环拦截阈值（`loop_detect_threshold`，默认 3，范围 0..20，0 为关闭）。
   - `agent.context`：上下文窗口管理，见下文“上下文管理”。
   - `agent.project`：项目说明文件和 git 状态，见下文“项目说明（MIMIR.md）”。
   - `agent.subagents`：子智能体配置，`max_steps` 默认 25，必须为 1..100 的正整数；`models` 默认 `{}`，保存角色名到模型 profile 名的映射。自定义角色格式见下文“子智能体”与“扩展”。

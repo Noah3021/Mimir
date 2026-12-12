@@ -7,7 +7,6 @@ import pytest
 
 from mimir.tools.shell import ShellSession, build_child_env
 
-
 # ---------- build_child_env ----------
 
 def test_build_child_env_strips_sensitive_vars():

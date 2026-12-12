@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import platform
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from collections.abc import Iterable
 
 WEEKDAYS = "一二三四五六日"
 

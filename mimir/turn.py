@@ -141,6 +141,7 @@ Emit = Callable[[Event], None]
 Approver = Callable[[dict], tuple[Any, bool]]
 Questioner = Callable[[dict], dict | None]
 PlanApprover = Callable[[dict], dict[str, Any] | None]
+LoopApprover = Callable[[dict], dict[str, Any] | None]
 
 
 class TurnCancelled(Exception):
@@ -191,6 +192,7 @@ class TurnRunner:
         ask_question: Questioner | None = None,
         allow_questions: bool = False,
         ask_plan: PlanApprover | None = None,
+        ask_loop: LoopApprover | None = None,
         streaming: bool = True,
     ):
         self.rt = runtime
@@ -200,6 +202,7 @@ class TurnRunner:
         self.ask_question = ask_question
         self.allow_questions = allow_questions and ask_question is not None
         self.ask_plan = ask_plan
+        self.ask_loop = ask_loop
         self.streaming = streaming
         self._cancel = threading.Event()
         self._active_bridge: TurnBridge | None = None
@@ -269,6 +272,9 @@ class TurnRunner:
                         "execution_mode": current_mode,
                         "plan_auto_approve_edits": False,
                         "plan_exit_turn": False,
+                        "last_failed_tool_sig": "",
+                        "consecutive_tool_failures": 0,
+                        "last_failed_tool_error": "",
                     }
                 self._stream(payload, config)
                 self._check_cancel()
@@ -305,6 +311,13 @@ class TurnRunner:
                     # 重放安全：此时绝不修改 config["configurable"]["execution_mode"] 或 rt.mode，
                     # 等 tools_node 重放命中同一 interrupt 并返回新状态后再在 _on_update 同步。
                     payload = Command(resume=decision)
+                elif value.get("type") == "loop_detect":
+                    decision = self.ask_loop(value) if self.ask_loop is not None else {"action": "stop"}
+                    if decision is None or self.cancelled:
+                        self.cancel()
+                        raise TurnCancelled
+                    self._check_cancel()
+                    payload = Command(resume=decision)
                 else:
                     decision, _ = bridge.request_approval(value)
                     self._check_cancel()  # 确认期间被中断：不再继续执行
@@ -323,15 +336,20 @@ class TurnRunner:
                     logger.exception("修复中断的工具调用失败")
         except Exception as e:
             from langgraph.errors import GraphRecursionError
-            if not isinstance(e, GraphRecursionError):
+            is_recursion = isinstance(e, GraphRecursionError)
+            if not is_recursion:
                 logger.exception("对话出错")
             error = e
-            if pending_question_id or pending_plan_id:
+            if is_recursion or pending_question_id or pending_plan_id:
                 try:
                     rt.repair_dangling_tool_calls(
                         answered_questions=question_answers,
                         unanswered_question_id=pending_question_id,
                         cancelled_plan_id=pending_plan_id,
+                        reason=(
+                            "已达到单轮最大步数限制，此调用未执行。若用户要求继续，请从当前进度接着完成。"
+                            if is_recursion else None
+                        ),
                     )
                 except Exception:
                     logger.exception("修复未完成的工具调用失败")

@@ -4,8 +4,8 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
-from pydantic import ValidationError
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from pydantic import ValidationError
 
 from mimir.tools import build_tools
 from mimir.tools._common import ToolResult

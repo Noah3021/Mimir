@@ -15,10 +15,10 @@ from __future__ import annotations
 import dataclasses
 import logging
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from collections.abc import Sequence
 
 from langchain_core.messages import BaseMessage, HumanMessage
 

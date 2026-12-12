@@ -11,7 +11,7 @@ from rich.console import Console
 from .approval import ApprovalPolicy
 from .commands import load_commands
 from .config import ConfigError, ModelConfig, ProviderConfig, Settings, mimir_home, normalize_reasoning
-from .graph import build_agent_graph
+from .graph import build_agent_graph, invalid_tool_call_message
 from .llm import create_llm
 from .mcp.config import TrustPromptFn
 from .mcp.tools import ClientConnector, McpManager
@@ -175,6 +175,7 @@ class AgentRuntime:
                 on_usage=self.record_extra_call,  # 摘要请求不进入消息历史，单独记录用量
                 cancel_event=self.tool_ctx.cancel_event,
                 todo_nudge_calls=self.settings.agent.todo_nudge_calls,
+                loop_detect_threshold=self.settings.agent.loop_detect_threshold,
             )
             self.model_name = name
         except Exception:
@@ -338,17 +339,23 @@ class AgentRuntime:
         answered_questions: dict[str, dict] | None = None,
         unanswered_question_id: str | None = None,
         cancelled_plan_id: str | None = None,
+        reason: str | None = None,
     ) -> int:
         """补齐中断轮次里未完成的工具调用，保留已经收到的问题回答。"""
         msgs = self.messages()
-        if not msgs or not isinstance(msgs[-1], AIMessage) or not msgs[-1].tool_calls:
+        last = msgs[-1] if msgs else None
+        valid_calls = list(last.tool_calls) if isinstance(last, AIMessage) and last.tool_calls else []
+        invalid_calls = list(getattr(last, "invalid_tool_calls", None) or []) if isinstance(last, AIMessage) else []
+        if not valid_calls and not invalid_calls:
             return 0
         from .tools.collaboration import AskUserArgs, question_answer, question_answer_json
 
         answered_questions = answered_questions or {}
-        tool_msgs = []
-        for tc in msgs[-1].tool_calls:
+        tool_msgs: list[ToolMessage] = []
+        seen_ids: set[str] = set()
+        for tc in valid_calls:
             call_id, name = tc["id"], tc["name"]
+            seen_ids.add(str(call_id))
             if name == "ask_user" and call_id in answered_questions:
                 args = AskUserArgs.model_validate(tc["args"])
                 answer = question_answer(args, answered_questions[call_id])
@@ -367,8 +374,14 @@ class AgentRuntime:
                 ))
             else:
                 tool_msgs.append(ToolMessage(
-                    "操作已被用户中断，未执行。", tool_call_id=call_id, name=name, status="error",
+                    reason or "操作已被用户中断，未执行。", tool_call_id=call_id, name=name, status="error",
                 ))
+        for idx, ic in enumerate(invalid_calls):
+            msg = invalid_tool_call_message(ic, index=idx)
+            if msg.tool_call_id in seen_ids:
+                continue
+            seen_ids.add(msg.tool_call_id)
+            tool_msgs.append(msg)
         self.graph.update_state(self.run_config(), {"messages": tool_msgs}, as_node="tools")
         return len(tool_msgs)
 

@@ -45,7 +45,7 @@ from .config import (
     user_env_path,
 )
 from .providers import PROTOCOLS, Protocol, env_key, list_models, provider_env_key
-from .select import ChoiceFn, DEFAULT_REASONING_CONTENT_KEYWORDS, ModelRow, PickerFn, arrow_select, model_picker
+from .select import DEFAULT_REASONING_CONTENT_KEYWORDS, ChoiceFn, ModelRow, PickerFn, arrow_select, model_picker
 from .tools.web import search_error_message, search_web
 
 CONFIG_HEADER = """\

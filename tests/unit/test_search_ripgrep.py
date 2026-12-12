@@ -5,8 +5,7 @@ import sys
 
 import pytest
 
-from mimir.tools import build_tools
-from mimir.tools import search
+from mimir.tools import build_tools, search
 from mimir.tools.context import ToolContext
 from mimir.tools.search import bundled_bin_dir, bundled_ripgrep, find_ripgrep, locate_ripgrep
 

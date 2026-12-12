@@ -161,6 +161,7 @@ class AgentConfig:
     recursion_limit: int = 50
     stream_retries: int = 5          # 连接中断时自动重发请求的最大次数
     todo_nudge_calls: int = 10       # 清单未更新时，触发一次提醒所需的工具调用数
+    loop_detect_threshold: int = 3   # 连续以相同参数调用工具失败的死循环拦截阈值；0 = 关闭
     context: ContextConfig = field(default_factory=ContextConfig)
     project: ProjectConfig = field(default_factory=ProjectConfig)
     subagents: SubagentsConfig = field(default_factory=SubagentsConfig)
@@ -615,6 +616,10 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
     todo_nudge_calls = _to_number(raw_todo_nudge, int, 10, "agent.todo_nudge_calls")
     if isinstance(raw_todo_nudge, (bool, float)) or todo_nudge_calls < 1:
         raise ConfigError("配置项 agent.todo_nudge_calls 必须为正整数")
+    raw_loop_threshold = a.get("loop_detect_threshold")
+    loop_detect_threshold = _to_number(raw_loop_threshold, int, 3, "agent.loop_detect_threshold")
+    if isinstance(raw_loop_threshold, (bool, float)) or not 0 <= loop_detect_threshold <= 20:
+        raise ConfigError("配置项 agent.loop_detect_threshold 必须为 0..20 的整数")
     agent = AgentConfig(
         name=str(a.get("name") or "Mimir"),
         system_prompt=str(a.get("system_prompt") or "你是一个乐于助人的 AI 助手。"),
@@ -622,6 +627,7 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
         recursion_limit=_to_number(a.get("recursion_limit"), int, 50, "agent.recursion_limit"),
         stream_retries=max(0, _to_number(a.get("stream_retries"), int, 5, "agent.stream_retries")),
         todo_nudge_calls=todo_nudge_calls,
+        loop_detect_threshold=loop_detect_threshold,
         context=_parse_context(a.get("context") or {}),
         project=_parse_project(a.get("project") or {}),
         subagents=_parse_subagents(a.get("subagents", {})),

@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import pytest
 
+from mimir.tools import build_tools
 from mimir.tools._common import ToolResult
 from mimir.tools.context import ToolContext
-from mimir.tools import build_tools
 from mimir.tools.filesystem import build_filesystem_tools
 from mimir.tools.search import build_search_tools
 
@@ -586,6 +586,7 @@ def test_build_tools_without_ctx_still_tracks_reads(tools_config, workspace):
 def test_build_tools_allows_reading_shell_output_dir_only(tools_config, tmp_path):
     """build_tools 把 cfg.shell_output_dir 放行给 read_file / grep 只读，写工具仍拒绝。"""
     import dataclasses
+
     from mimir.tools import build_tools
 
     out_dir = tmp_path / "tool-output"

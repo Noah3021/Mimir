@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import bisect
 import json
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
-from collections.abc import Callable, Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
@@ -39,9 +39,14 @@ def _content_text(content: Any) -> str:
 
 def estimate_message_tokens(msg: BaseMessage) -> int:
     n = MESSAGE_OVERHEAD + estimate_text_tokens(_content_text(msg.content))
-    if isinstance(msg, AIMessage) and msg.tool_calls:
-        calls = [{"name": tc.get("name"), "args": tc.get("args")} for tc in msg.tool_calls]
-        n += estimate_text_tokens(_content_text(calls))
+    if isinstance(msg, AIMessage):
+        if msg.tool_calls:
+            calls = [{"name": tc.get("name"), "args": tc.get("args")} for tc in msg.tool_calls]
+            n += estimate_text_tokens(_content_text(calls))
+        invalid_calls = getattr(msg, "invalid_tool_calls", None)
+        if invalid_calls:
+            bad = [{"name": tc.get("name"), "args": tc.get("args")} for tc in invalid_calls]
+            n += estimate_text_tokens(_content_text(bad))
     return n
 
 

@@ -24,7 +24,7 @@ from rich.text import Text
 from .approval import ApprovalPolicy
 from .config import REASONING_LEVELS, ModelConfig
 from .frontmatter import parse_frontmatter
-from .graph import build_agent_graph, message_text
+from .graph import build_agent_graph, invalid_tool_call_message, message_text
 from .prompts import render_system_prompt
 from .skills import build_skill_tools
 from .tools import build_tools
@@ -232,15 +232,25 @@ def _pending_interrupts(graph: Any, config: dict) -> list:
 
 
 def _repair_dangling(graph: Any, config: dict, reason: str) -> int:
-    """补齐子图末尾悬空的 tool_calls，保证检查点可安全用于总结或后续 resume。"""
+    """补齐子图末尾悬空的 tool_calls / invalid_tool_calls，保证检查点可安全用于总结或后续 resume。"""
     st = graph.get_state(config)
     msgs = list((st.values or {}).get("messages", []))
-    if not msgs or not isinstance(msgs[-1], AIMessage) or not msgs[-1].tool_calls:
+    last = msgs[-1] if msgs else None
+    valid_calls = list(last.tool_calls) if isinstance(last, AIMessage) and last.tool_calls else []
+    invalid_calls = list(getattr(last, "invalid_tool_calls", None) or []) if isinstance(last, AIMessage) else []
+    if not valid_calls and not invalid_calls:
         return 0
-    repairs = [
-        ToolMessage(reason, tool_call_id=tc["id"], name=tc["name"], status="error")
-        for tc in msgs[-1].tool_calls
-    ]
+    repairs: list[ToolMessage] = []
+    seen_ids: set[str] = set()
+    for tc in valid_calls:
+        seen_ids.add(str(tc["id"]))
+        repairs.append(ToolMessage(reason, tool_call_id=tc["id"], name=tc["name"], status="error"))
+    for idx, ic in enumerate(invalid_calls):
+        msg = invalid_tool_call_message(ic, index=idx)
+        if msg.tool_call_id in seen_ids:
+            continue
+        seen_ids.add(msg.tool_call_id)
+        repairs.append(msg)
     graph.update_state(config, {"messages": repairs}, as_node="tools")
     return len(repairs)
 
@@ -573,6 +583,7 @@ class SubagentRunner:
             max_stream_retries=self.rt.settings.agent.stream_retries,
             on_usage=sub_extra.append,
             cancel_event=sub_ctx.cancel_event,
+            loop_detect_threshold=self.rt.settings.agent.loop_detect_threshold,
             questions_enabled=False,
         )
         sub_config = {

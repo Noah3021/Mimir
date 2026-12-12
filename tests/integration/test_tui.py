@@ -12,11 +12,11 @@ import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 from prompt_toolkit.data_structures import Size
+from prompt_toolkit.document import Document
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
-from rich.console import Console
-from prompt_toolkit.document import Document
 from prompt_toolkit.utils import get_cwidth
+from rich.console import Console
 
 from mimir import cli as cli_mod
 from mimir import turn
@@ -1327,7 +1327,8 @@ def test_cli_loop_keeps_question_interaction_enabled(cli, model, monkeypatch):
 
 def test_tui_in_chat_provider_add_and_grouped_model_selector(cli, monkeypatch):
     """在 FixedInputUI 对话中通过真实按键完成 /provider add 热重载，再用 /model 方向键切换模型和推理强度。"""
-    from mimir import onboarding_ui, select as select_mod
+    from mimir import onboarding_ui
+    from mimir import select as select_mod
     from mimir.providers import provider_env_key
 
     monkeypatch.setattr(onboarding_ui, "list_models", lambda *a, **kw: ["deepseek-chat", "gpt-5"])
