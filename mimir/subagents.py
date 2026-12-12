@@ -520,6 +520,13 @@ class SubagentRunner:
 
         with run_lock:
             sub_ctx.snapshot_recorder = self.rt.tool_ctx.snapshot_recorder
+            bridge = self.rt.tool_ctx.turn_bridge
+            sub_engine = (
+                bridge.subagent_permission_engine
+                if bridge is not None and bridge.subagent_permission_engine is not None
+                else getattr(self.rt.approval, "engine", None)
+            )
+            sub_ctx.permission_engine = sub_engine
             try:
                 return self._execute(
                     spec=spec,
@@ -534,6 +541,7 @@ class SubagentRunner:
                 )
             finally:
                 sub_ctx.snapshot_recorder = None
+                sub_ctx.permission_engine = None
 
     def _execute(
         self,
@@ -570,8 +578,11 @@ class SubagentRunner:
             self.rt.approval.required,
             enabled=self.rt.approval.enabled,
             arg_rules=self.rt.approval.arg_rules,
+            engine=sub_ctx.permission_engine,
         )
         sub_approval.session_allowed = set(self.rt.approval.session_allowed)
+        parent_mode = getattr(self.rt, "mode", "default")
+        sub_mode = parent_mode if parent_mode in ("default", "accept-edits", "auto") else "default"
         sub_system_prompt = _build_subagent_system_prompt(
             spec,
             workspace=self.rt.settings.tools.workspace,
@@ -597,7 +608,11 @@ class SubagentRunner:
             questions_enabled=False,
         )
         sub_config = {
-            "configurable": {"thread_id": sub_thread_id, "allow_user_questions": False},
+            "configurable": {
+                "thread_id": sub_thread_id,
+                "allow_user_questions": False,
+                "execution_mode": sub_mode,
+            },
             "recursion_limit": spec.max_steps * 2 + 4,
         }
 
@@ -628,7 +643,7 @@ class SubagentRunner:
         hit_max_steps = False
         cancelled = False
         error_text = ""
-        payload: Any = {"messages": [HumanMessage(prompt)]}
+        payload: Any = {"messages": [HumanMessage(prompt)], "execution_mode": sub_mode}
 
         try:
             while True:

@@ -53,6 +53,7 @@ BUILTIN_COMMANDS: frozenset[str] = frozenset({
     "mcp",
     "undo",
     "rewind",
+    "permissions",
 })
 
 _COMMAND_SOURCE_LABELS: dict[str, str] = {

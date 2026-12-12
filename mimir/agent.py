@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import logging
 import threading
+from pathlib import Path
 
 from langchain_core.messages import AIMessage, BaseMessage, RemoveMessage, ToolMessage
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
@@ -17,7 +18,8 @@ from .llm import create_llm
 from .mcp.config import TrustPromptFn
 from .mcp.tools import ClientConnector, McpManager
 from .memory import SessionStore
-from .plan import ExecutionMode, build_plan_tools, normalize_mode
+from .permissions import PermissionEngine, add_local_allow_rule
+from .plan import MODE_CYCLE, ExecutionMode, build_plan_tools, normalize_mode
 from .project_context import ProjectContext, collect_project_context, latest_update, read_project_file
 from .prompts import render_system_prompt
 from .skills import build_skill_tools, load_skills, render_skills_catalog
@@ -84,14 +86,30 @@ class AgentRuntime:
             connector=mcp_connector,
         )
         self.mcp.start(interactive=mcp_interactive, prompt_fn=mcp_prompt_fn, console=mcp_console)
+        self._home = home
         self._base_require_approval = set(settings.tools.require_approval)
-        self._mode: ExecutionMode = "default" if approval_enabled else "auto"
+        shell_kind = self.tool_ctx.shell_spec.kind if self.tool_ctx.shell_spec is not None else "bash"
+        self.permissions = PermissionEngine.from_workspace(
+            settings.tools.workspace,
+            mimir_home_dir=home,
+            blocked_patterns=settings.tools.blocked_patterns,
+            shell_kind=shell_kind,
+        )
+        self.tool_ctx.permission_engine = self.permissions
+        if not approval_enabled:
+            initial_mode: ExecutionMode = "auto"
+        elif self.permissions.default_mode is not None:
+            initial_mode = self.permissions.default_mode
+        else:
+            initial_mode = "default"
+        self._mode: ExecutionMode = initial_mode
         arg_rules = {"web_fetch": web_fetch_needs_approval}
         arg_rules.update(self.mcp.build_approval_arg_rules(lambda: self.approval))
         self.approval = ApprovalPolicy(
             self._base_require_approval | self.mcp.direct_approval_required(),
-            enabled=approval_enabled,
+            enabled=(initial_mode != "auto"),
             arg_rules=arg_rules,
+            engine=self.permissions,
         )
         self.store = SessionStore(settings.memory.db_path)
         self.usage = UsageStore(self.store.conn, lock=self.store.lock)
@@ -295,16 +313,18 @@ class AgentRuntime:
         )
         return {"file": p.file, "text": text, "truncated": truncated}
 
-    # ---------- 运行模式 ----------
+    # ---------- 运行模式与权限 ----------
     @property
     def mode(self) -> ExecutionMode:
-        """当前运行模式：default（需审批） / plan（计划只读） / auto（免审批）。"""
+        """当前运行模式：default（需审批） / accept-edits（自动编辑） / plan（计划只读） / auto（免审批）。"""
         if self._mode == "plan":
             return "plan"
-        return "default" if self.approval.enabled else "auto"
+        if not self.approval.enabled:
+            return "auto"
+        return self._mode if self._mode in ("default", "accept-edits") else "default"
 
     def set_mode(self, mode: ExecutionMode, *, clear_session_allowed: bool = False) -> ExecutionMode:
-        """切换三态运行模式并联动 approval.enabled，不重建图或工具绑定以保护提示词缓存。"""
+        """切换四态运行模式并联动 approval.enabled，不重建图或工具绑定以保护提示词缓存。"""
         target = normalize_mode(mode)
         self._mode = target
         self.approval.enabled = target != "auto"
@@ -319,7 +339,32 @@ class AgentRuntime:
         except Exception:
             return "default"
         raw = values.get("execution_mode")
-        return raw if raw in ("default", "plan", "auto") else "default"
+        return raw if raw in MODE_CYCLE else "default"
+
+    def build_permission_engine(self) -> PermissionEngine:
+        """重新从磁盘读取三层 settings.yaml 并构造新的不可变 PermissionEngine 快照。"""
+        shell_kind = self.tool_ctx.shell_spec.kind if self.tool_ctx.shell_spec is not None else "bash"
+        return PermissionEngine.from_workspace(
+            self.settings.tools.workspace,
+            mimir_home_dir=self._home,
+            blocked_patterns=self.settings.tools.blocked_patterns,
+            shell_kind=shell_kind,
+        )
+
+    def reload_permissions(self) -> PermissionEngine:
+        """重新加载权限规则快照并同步到 approval 与 tool_ctx（仅在空闲或单轮结束后调用）。"""
+        engine = self.build_permission_engine()
+        self.permissions = engine
+        self.tool_ctx.permission_engine = engine
+        self.approval.set_engine(engine)
+        return engine
+
+    def add_project_allow_rule(self, rule: str, *, reload_now: bool = False) -> tuple[Path, bool]:
+        """将一条 allow 规则写入项目 `.mimir/settings.local.yaml`；单轮内传 reload_now=False 以保证重放安全。"""
+        target, added = add_local_allow_rule(self.settings.tools.workspace, rule)
+        if reload_now:
+            self.reload_permissions()
+        return target, added
 
     # ---------- 会话 ----------
     def run_config(self) -> dict:
@@ -583,7 +628,7 @@ class AgentRuntime:
                 raise SnapshotError(f"找不到对应的历史检查点（{before_checkpoint_id}），无法回退对话")
         restored_msgs = list(vals.get("messages", []))
         restored_mode = vals.get("execution_mode") or "default"
-        if restored_mode not in ("default", "plan", "auto"):
+        if restored_mode not in MODE_CYCLE:
             restored_mode = "default"
         update = {
             "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *restored_msgs],

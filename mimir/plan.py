@@ -1,4 +1,4 @@
-"""计划模式（/plan）：三态运行模式、保缓存模式提醒、submit_plan 工具与计划审批辅助。"""
+"""计划模式（/plan）：四态运行模式、保缓存模式提醒、submit_plan 工具与计划审批辅助。"""
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -14,11 +14,11 @@ from rich.text import Text
 
 from .tools._common import set_meta
 
-ExecutionMode = Literal["default", "plan", "auto"]
+ExecutionMode = Literal["default", "accept-edits", "plan", "auto"]
 ModeReminderKind = Literal["enter_plan", "exit_plan"]
 PlanAction = Literal["approve", "approve_edits", "revise", "exit"]
 
-MODE_CYCLE: tuple[ExecutionMode, ...] = ("default", "plan", "auto")
+MODE_CYCLE: tuple[ExecutionMode, ...] = ("default", "accept-edits", "plan", "auto")
 PLAN_EDIT_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file", "multi_edit"})
 PLAN_ALLOWED_TOOLS: frozenset[str] = frozenset({"submit_plan", "ask_user", "todo_write"})
 MODE_REMINDER_KEY = "mimir_mode_reminder"
@@ -36,19 +36,20 @@ PLAN_CHOICES: tuple[tuple[str, PlanAction], ...] = (
 
 _MODE_LABELS: dict[ExecutionMode, str] = {
     "default": "默认（需审批）",
+    "accept-edits": "自动编辑",
     "plan": "计划（只读）",
     "auto": "免审批",
 }
 
 
 def normalize_mode(mode: str) -> ExecutionMode:
-    if mode in ("default", "plan", "auto"):
+    if mode in MODE_CYCLE:
         return mode  # type: ignore[return-value]
-    raise ValueError(f"未知运行模式：{mode!r}（可选：default / plan / auto）")
+    raise ValueError(f"未知运行模式：{mode!r}（可选：default / accept-edits / plan / auto）")
 
 
 def next_mode(mode: ExecutionMode) -> ExecutionMode:
-    """Shift+Tab 三态循环：默认（需审批） → 计划（只读） → 免审批 → 默认。"""
+    """Shift+Tab 四态循环：默认（需审批） → 自动编辑 → 计划（只读） → 免审批 → 默认。"""
     idx = MODE_CYCLE.index(normalize_mode(mode))
     return MODE_CYCLE[(idx + 1) % len(MODE_CYCLE)]
 

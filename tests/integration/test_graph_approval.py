@@ -344,3 +344,68 @@ def test_web_wrapper_survives_graph_final_output_limit(make_graph, tools_config,
     assert message.status == ("error" if http_error else "success")
     assert len(message.content) <= 200 and message.content.endswith("</external-data>")
     assert message.content.count("</external-data>") == 1
+
+
+def test_permission_engine_deny_ask_allow_in_graph(make_graph, tmp_path):
+    import yaml
+
+    from mimir.permissions import PermissionEngine, project_settings_path
+
+    executed: list[str] = []
+
+    @tool
+    def run_shell(command: str) -> str:
+        """模拟执行 shell。"""
+        executed.append(command)
+        return f"ran: {command}"
+
+    @tool
+    def read_file(path: str) -> str:
+        """模拟读取文件。"""
+        executed.append(f"read:{path}")
+        return f"content:{path}"
+
+    ws = tmp_path / "ws"
+    (ws / ".mimir").mkdir(parents=True)
+    project_settings_path(ws).write_text(
+        yaml.safe_dump(
+            {
+                "permissions": {
+                    "allow": ["run_shell(pytest*)"],
+                    "ask": ["run_shell(git push*)"],
+                    "deny": ["read_file(.env*)"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    engine = PermissionEngine.from_workspace(ws, mimir_home_dir=tmp_path / "home")
+    policy = ApprovalPolicy(["run_shell"], engine=engine)
+
+    calls = tool_calls(
+        ("read_file", {"path": "./src/../.env"}, "c_deny"),
+        ("run_shell", {"command": "pytest -q"}, "c_allow"),
+        ("run_shell", {"command": "git push origin feat"}, "c_ask"),
+    )
+    model = ScriptedChatModel(script=[calls, "已汇报"])
+    graph = make_graph(model, tools=[run_shell, read_file], approval=policy)
+
+    graph.invoke({"messages": [HumanMessage("执行三项")]}, CFG)
+    ints = pending_interrupts(graph, CFG)
+    # 只有 c_ask 触发 interrupt；c_deny 不弹确认，c_allow 直接放行；且确认完成前均未产生副作用
+    assert len(ints) == 1
+    assert ints[0].value["id"] == "c_ask"
+    assert ints[0].value["suggested_rule"] == "run_shell(git push*)"
+    assert ints[0].value["matched_rule"] == "run_shell(git push*)"
+    assert ints[0].value["matched_source"] == "project"
+    assert executed == []
+
+    final = graph.invoke(Command(resume={"approved": True}), CFG)
+    assert executed == ["pytest -q", "git push origin feat"]
+    r = results(graph)
+    assert r["c_deny"].status == "error"
+    assert "read_file(.env*)" in r["c_deny"].content
+    assert "project" in r["c_deny"].content
+    assert r["c_allow"].status == "success" and r["c_allow"].content == "ran: pytest -q"
+    assert r["c_ask"].status == "success" and r["c_ask"].content == "ran: git push origin feat"
+    assert final["messages"][-1].content == "已汇报"

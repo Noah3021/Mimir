@@ -354,9 +354,19 @@ SHIFT_TAB = "\x1b[Z"
 
 
 def test_shift_tab_toggles_approval(cli):
-    """空闲时 Shift+Tab 按 默认 → 计划 → 免审批 → 默认 循环切换，回到默认时清掉“始终允许”。"""
+    """空闲时 Shift+Tab 按 默认 → 自动编辑 → 计划 → 免审批 → 默认 四态循环切换，回到默认时清掉“始终允许”。"""
     approval = cli.rt.approval
     approval.allow("write_file")
+
+    def to_accept_edits(ui, pipe):
+        pipe.send_text(SHIFT_TAB)
+        assert wait_for(lambda: ui.cli.rt.mode == "accept-edits")
+        assert wait_for(lambda: ui.footer_state.mode == "accept-edits")
+        assert "模式：自动编辑" in plain(ui._footer_fragments())
+        assert ("class:accept-edits-mode", "模式：自动编辑") in ui._footer_fragments()
+        assert "自动编辑" in ui.hint
+        assert approval.enabled is True
+        assert "write_file" in approval.session_allowed
 
     def to_plan(ui, pipe):
         pipe.send_text(SHIFT_TAB)
@@ -385,7 +395,7 @@ def test_shift_tab_toggles_approval(cli):
         assert approval.enabled is True
         assert not approval.session_allowed
 
-    drive(cli, to_plan, to_auto, to_default)
+    drive(cli, to_accept_edits, to_plan, to_auto, to_default)
     assert cli.rt.mode == "default"
     assert approval.enabled is True
 
@@ -486,7 +496,8 @@ def test_approval_always(cli, model):
 
 def test_approval_reject_with_arrow_keys(cli, model, workspace):
     model.script = [WRITE, "好的"]
-    text = drive(cli, answer_approval("\x1b[B\x1b[B\x1b[B\x1b[A\r"))  # 下 3 次回到第 1 项，再上 1 次绕到最后的“拒绝”
+    # 4 个选项：下 4 次回到第 1 项，再上 1 次绕到最后的“拒绝”
+    text = drive(cli, answer_approval("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[A\r"))
     assert not (workspace / "a.txt").exists()
     assert "└ 已拒绝" in text
 

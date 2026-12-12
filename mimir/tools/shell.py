@@ -28,6 +28,7 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import Field
 
 from ..config import ToolsConfig
+from ..permissions import PermissionEngine, build_builtin_deny_rules
 from ._common import (
     ToolResult,
     current_tool_call_id,
@@ -1179,27 +1180,19 @@ def _decode(data: bytes) -> str:
         return data.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
 
 
-# 匹配黑名单前去掉的字符：空白（含制表符、换行），以及 shell 里不改变命令含义、却能把关键字拆开的
-# 引号和转义符（sh 的 ' " ` \，cmd 的 ^）。例如 `rm  -rf /`、`r'm' -rf /`、`\rm -rf /` 都归一成 `rm-rf/`。
-_IGNORED_CHARS = re.compile(r"[\s'\"`\\^]+")
-
-
-def _normalize(text: str) -> str:
-    return _IGNORED_CHARS.sub("", text).lower()
-
-
 def find_blocked_pattern(command: str, patterns: list[str]) -> str | None:
     """返回命令命中的第一个黑名单片段，没有命中返回 None。
 
-    双方都去掉空白、引号和转义符后再按子串比较，所以多加空格、拆引号、加反斜杠绕不过去。
-    这只是兜底的安全网，不是安全边界：换参数顺序（`rm -fr /`）、用变量拼接（`$IFS`）、
-    或者换个命令达到同样效果，仍然拦不住。真正的保护是 run_shell 默认需要人工确认。
+    由规则式权限引擎（mimir.permissions）统一转译与评估：双方都去掉空白、引号和转义符后再按子串比较，
+    同时兼容常规通配规则，保留原有函数签名供单测与旧调用方复用。
     """
-    normalized = _normalize(command)
-    for pat in patterns:
-        key = _normalize(pat)
-        if key and key in normalized:
-            return pat
+    rules = build_builtin_deny_rules(patterns, include_defaults=False)
+    if not rules:
+        return None
+    engine = PermissionEngine(Path.cwd(), builtin_deny=rules)
+    denied = engine.check_shell_deny(command)
+    if denied is not None and denied.matched_rule is not None:
+        return denied.matched_rule.legacy_blocked_fragment or denied.matched_rule.specifier or denied.rule
     return None
 
 
@@ -1268,6 +1261,12 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
     background = ctx.background
     limit = cfg.max_output_chars
 
+    fallback_deny_engine = PermissionEngine(
+        cfg.workspace,
+        builtin_deny=build_builtin_deny_rules(cfg.blocked_patterns, include_defaults=False),
+        shell_kind=spec.kind,
+    )
+
     @tool
     def run_shell(
         command: Annotated[str, Field(description="要执行的命令")],
@@ -1280,9 +1279,10 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
             return ToolResult("错误：子智能体不支持后台运行命令（run_in_background=true），"
                               "请改为前台执行或交由主智能体启动。", is_error=True)
         _ = description  # 供调用行和审批面板展示给用户，不影响命令执行
-        pat = find_blocked_pattern(command, cfg.blocked_patterns)
-        if pat is not None:
-            return fail(f"命令包含被禁止的片段 “{pat}”，已拒绝执行。请换一种不包含该片段的写法，或请用户手动执行。")
+        deny_engine = ctx.permission_engine if ctx.permission_engine is not None else fallback_deny_engine
+        denied = deny_engine.check_shell_deny(command)
+        if denied is not None:
+            return fail(f"命令{denied.reason}，已拒绝执行。请换一种不包含受禁写法的方案，或请用户手动执行。")
         if ctx.snapshot_recorder is not None:
             ctx.snapshot_recorder.mark_shell_used()
         cwd, pre_notice = session.current_cwd()
