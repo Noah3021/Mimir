@@ -67,6 +67,16 @@ from .select import (
     format_model_label,
     select_grouped_model,
 )
+from .snapshots import (
+    REWIND_SCOPE_CHOICES,
+    SHELL_UNDO_WARNING,
+    SnapshotError,
+    format_turn_option,
+    parse_rewind_scope,
+    render_conflicts_lines,
+    render_restore_summary,
+    render_turns_table,
+)
 from .subagents import render_agents, subagent_result_text
 from .tools.web import web_fetch_needs_approval
 from .turn import TurnRunner
@@ -80,6 +90,8 @@ COMMANDS = [
     ("/sessions", "列出历史会话"),
     ("/resume <ID|序号>", "恢复历史会话（序号来自 /sessions）"),
     ("/delete <ID|序号>", "删除历史会话"),
+    ("/undo", "撤销当前会话最近一轮的文件改动（保留对话）"),
+    ("/rewind [轮次序号]", "按轮次回退对话与/或工作区文件"),
     ("/history [条数]", "查看当前会话的消息记录（如 /history 20 只看最近 20 条，省略则显示全部）"),
     ("/provider [add|delete 名称]", "查看、添加或删除提供商及其模型"),
     ("/model", "选择模型与推理强度，按 Delete 删除选中模型"),
@@ -307,6 +319,7 @@ class AgentCLI:
         self.provider_adder = provider_adder or self._add_provider
         self.model_selector = model_selector or self._select_model
         self.removal_selector = self._select_removal
+        self.choice_selector = self._select_choice
         self.mcp_prompt_fn: TrustPromptFn | None = None
         self.allow_questions = allow_questions
         self.onboarding_complete = False
@@ -873,6 +886,8 @@ class AgentCLI:
             "/sessions": self.cmd_sessions, "/ls": self.cmd_sessions,
             "/resume": self.cmd_resume,
             "/delete": self.cmd_delete,
+            "/undo": self.cmd_undo,
+            "/rewind": self.cmd_rewind,
             "/history": self.cmd_history,
             "/provider": self.cmd_provider, "/providers": self.cmd_provider,
             "/model": self.cmd_model, "/models": self.cmd_model,
@@ -1022,6 +1037,10 @@ class AgentCLI:
                             for run in self.rt.store.list_subagent_runs(s.thread_id)]
         self.rt.store.delete(s.thread_id)
         try:
+            self.rt.snapshots.delete_session(s.thread_id)
+        except Exception:
+            logger.exception("删除会话快照目录失败")
+        try:
             self.rt.transcript.delete(s.thread_id)
         except OSError:
             logger.exception("删除对话记录文件失败")
@@ -1037,6 +1056,148 @@ class AgentCLI:
         self.console.print("[green]已删除[/]")
         if s.thread_id == self.rt.thread_id:
             self.cmd_new("")
+
+    def _select_choice(self, title: str, labels: list[str], *, default: int = 0) -> int | None:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            return None
+        try:
+            return arrow_select(title, labels, default=default)
+        except Cancelled:
+            return None
+
+    def _confirm_snapshot_conflicts(self, conflicts) -> bool:
+        self.console.print("[yellow]检测到以下文件在快照后被外部修改或删除：[/]")
+        for line in render_conflicts_lines(conflicts):
+            self.console.print(Text(line, style="yellow"))
+        try:
+            ans = self.console.input("是否仍要覆盖这些文件并继续还原？[y/N] ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            return False
+        return ans in ("y", "yes", "是")
+
+    def cmd_undo(self, _: str) -> None:
+        latest = self.rt.latest_file_turn()
+        if latest is None:
+            if not self.settings.memory.snapshots.enabled:
+                self.console.print("[dim]文件快照已关闭（可在 config.yaml 的 memory.snapshots.enabled 中开启）[/]")
+            else:
+                self.console.print("[dim]当前会话暂无可撤销的文件改动[/]")
+            return
+        plan = self.rt.plan_file_restore(latest.turn_index)
+        allow_conflicts = False
+        if plan.conflicts:
+            if not self._confirm_snapshot_conflicts(plan.conflicts):
+                self.console.print("[dim]已取消撤销[/]")
+                return
+            allow_conflicts = True
+        try:
+            cp, _, result = self.rt.undo_last_file_turn(allow_conflicts=allow_conflicts)
+        except SnapshotError as e:
+            self.console.print(Text(str(e), style="red"))
+            return
+        header = f"已撤销轮次 #{cp.turn_index} 的文件改动（对话历史保持不变）："
+        self.console.print(render_restore_summary(result, header=header))
+
+    def cmd_rewind(self, arg: str) -> None:
+        turns = self.rt.list_turns()
+        if not turns:
+            self.console.print("[dim]当前会话暂无可回退的轮次记录[/]")
+            return
+
+        parts = arg.split()
+        target_cp = None
+        explicit_scope = None
+
+        if parts:
+            raw_idx = parts[0].lstrip("#")
+            if not raw_idx.isdigit():
+                self.console.print("[red]用法：/rewind [轮次序号] [both|files|conversation][/]")
+                return
+            idx = int(raw_idx)
+            target_cp = next((c for c in turns if c.turn_index == idx), None)
+            if target_cp is None:
+                self.console.print(f"[red]找不到轮次 #{idx}（可选：1..{turns[-1].turn_index}）[/]")
+                return
+            if len(parts) >= 2:
+                explicit_scope = parse_rewind_scope(parts[1])
+                if explicit_scope is None:
+                    self.console.print(
+                        "[red]未知回退方式，可选：both（对话与文件）/ files（仅文件）/ conversation（仅对话）[/]"
+                    )
+                    return
+        else:
+            labels = [format_turn_option(cp) for cp in turns]
+            picked = self.choice_selector("选择要回退到的轮次（恢复到该轮发送之前）", labels, default=len(labels) - 1)
+            if picked is None:
+                if not sys.stdin.isatty() or not sys.stdout.isatty():
+                    self.console.print(render_turns_table(turns))
+                    self.console.print("[dim]非交互终端请指定参数：/rewind <轮次序号> [both|files|conversation][/]")
+                else:
+                    self.console.print("[dim]已取消回退[/]")
+                return
+            target_cp = turns[picked]
+
+        scope = explicit_scope
+        if scope is None:
+            scope_labels = [label for label, _ in REWIND_SCOPE_CHOICES]
+            picked_scope = self.choice_selector(f"选择回退轮次 #{target_cp.turn_index} 的方式", scope_labels, default=0)
+            if picked_scope is None:
+                if not sys.stdin.isatty() or not sys.stdout.isatty():
+                    for i, (label, _) in enumerate(REWIND_SCOPE_CHOICES, 1):
+                        self.console.print(f"  [cyan]{i}.[/] {label}")
+                    try:
+                        ans = self.console.input("请选择回退方式（1-3，回车取消）› ").strip()
+                    except (KeyboardInterrupt, EOFError):
+                        ans = ""
+                    scope = parse_rewind_scope(ans) if ans else None
+                if scope is None:
+                    self.console.print("[dim]已取消回退[/]")
+                    return
+            else:
+                scope = REWIND_SCOPE_CHOICES[picked_scope][1]
+
+        allow_conflicts = False
+        if scope in ("both", "files"):
+            plan = self.rt.plan_file_restore(target_cp.turn_index)
+            if plan.conflicts:
+                if not self._confirm_snapshot_conflicts(plan.conflicts):
+                    self.console.print("[dim]已取消回退[/]")
+                    return
+                allow_conflicts = True
+
+        try:
+            outcome = self.rt.rewind(target_cp.turn_index, scope=scope, allow_conflicts=allow_conflicts)
+        except SnapshotError as e:
+            self.console.print(Text(str(e), style="red"))
+            return
+
+        self.printer.todos_updated(self.rt.todos())
+        self.printer.mode_changed(self.rt.mode)
+
+        if scope == "conversation":
+            self.console.print(
+                f"[green]已将对话回退到轮次 #{target_cp.turn_index} 之前[/]"
+                f"（磁盘文件未改动，当前保留 {outcome.restored_messages} 条消息）"
+            )
+            if outcome.used_shell:
+                self.console.print(Text(SHELL_UNDO_WARNING, style="bold yellow"))
+            return
+
+        file_res = outcome.file_result
+        if scope == "both":
+            header = (
+                f"已同时回退对话与文件到轮次 #{target_cp.turn_index} 之前"
+                f"（当前保留 {outcome.restored_messages} 条消息）："
+            )
+        else:
+            header = f"已回退轮次 #{target_cp.turn_index} 及之后的文件改动（对话历史保持不变）："
+
+        if file_res is not None and (file_res.restored or file_res.deleted or file_res.skipped or file_res.warnings):
+            self.console.print(render_restore_summary(file_res, header=header))
+        else:
+            self.console.print(Text(header.rstrip("：") + "（该范围无文件快照改动）", style="green"))
+            if outcome.used_shell:
+                self.console.print(Text(SHELL_UNDO_WARNING, style="bold yellow"))
 
     def cmd_history(self, arg: str) -> None:
         if not arg or arg.lower() in ("all", "全部"):
@@ -1497,6 +1658,11 @@ class AgentCLI:
             ("项目上下文", self._project_desc()),
             ("会话数据库", str(s.memory.db_path)),
             ("对话记录", str(self.rt.transcript.path(self.rt.thread_id)) if s.memory.transcripts_enabled else "已关闭"),
+            (
+                "文件快照",
+                f"{s.memory.snapshots.dir}（每会话最多保留 {s.memory.snapshots.max_turns_per_session} 轮）"
+                if s.memory.snapshots.enabled else "已关闭",
+            ),
             ("日志文件", str(s.logging.file or "-")),
             ("单轮最大步数", str(s.agent.recursion_limit)),
             ("上下文窗口", self._context_desc()),

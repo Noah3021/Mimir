@@ -51,6 +51,8 @@ BUILTIN_COMMANDS: frozenset[str] = frozenset({
     "exit", "quit", "q",
     "plan",
     "mcp",
+    "undo",
+    "rewind",
 })
 
 _COMMAND_SOURCE_LABELS: dict[str, str] = {

@@ -129,6 +129,11 @@ memory:
   transcripts:                 # 明文对话记录（JSONL，每个会话一个文件，可直接打开查看）
     enabled: true
     dir: data/transcripts      # 实际路径：<dir>/<工作目录名>/<会话ID>.jsonl
+  snapshots:                   # 文件快照：每次写/改文件前自动备份原始字节，供 /undo 与 /rewind 还原
+    enabled: true
+    dir: data/snapshots        # 实际路径：<dir>/<会话ID>/<轮次>/
+    max_turns_per_session: 50  # 单会话最多保留最近 N 个含文件改动的轮次快照，超出自动淘汰最旧轮次
+    max_file_bytes: 5242880    # 单文件大小上限（字节，默认 5 MB），超出跳过快照并记录警告
 
 cli:
   stream: true                 # 流式输出

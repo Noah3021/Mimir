@@ -191,10 +191,19 @@ class ToolsConfig:
 
 
 @dataclass
+class SnapshotsConfig:
+    enabled: bool = True
+    dir: Path = Path("data/snapshots")
+    max_turns_per_session: int = 50
+    max_file_bytes: int = 5 * 1024 * 1024
+
+
+@dataclass
 class MemoryConfig:
     db_path: Path
     transcripts_enabled: bool = True
     transcripts_dir: Path = Path("data/transcripts")
+    snapshots: SnapshotsConfig = field(default_factory=SnapshotsConfig)
 
 
 @dataclass
@@ -511,6 +520,30 @@ def _parse_skills(raw: Any, base_dir: Path) -> SkillsConfig:
     )
 
 
+def _parse_snapshots(raw: Any, resolve_path: Callable[[Any, str], Path]) -> SnapshotsConfig:
+    if raw is None:
+        return SnapshotsConfig(dir=resolve_path(None, "data/snapshots"))
+    if not isinstance(raw, dict):
+        raise ConfigError("memory.snapshots 必须是键值对")
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError("memory.snapshots.enabled 必须为布尔值（true / false）")
+    raw_max_turns = raw.get("max_turns_per_session")
+    max_turns = _to_number(raw_max_turns, int, 50, "memory.snapshots.max_turns_per_session")
+    if isinstance(raw_max_turns, (bool, float)) or max_turns < 1:
+        raise ConfigError("配置项 memory.snapshots.max_turns_per_session 必须为正整数")
+    raw_max_bytes = raw.get("max_file_bytes")
+    max_file_bytes = _to_number(raw_max_bytes, int, 5 * 1024 * 1024, "memory.snapshots.max_file_bytes")
+    if isinstance(raw_max_bytes, (bool, float)) or max_file_bytes < 1:
+        raise ConfigError("配置项 memory.snapshots.max_file_bytes 必须为正整数")
+    return SnapshotsConfig(
+        enabled=enabled,
+        dir=resolve_path(raw.get("dir"), "data/snapshots"),
+        max_turns_per_session=max_turns,
+        max_file_bytes=max_file_bytes,
+    )
+
+
 def _parse_mcp(raw: Any) -> McpConfig:
     if raw is None:
         return McpConfig()
@@ -699,6 +732,7 @@ def load_settings(config_path: str | Path | None = None, *, workspace: str | Pat
             db_path=resolve_path(m.get("db_path"), "data/sessions.db"),
             transcripts_enabled=bool(tr.get("enabled", True)),
             transcripts_dir=resolve_path(tr.get("dir"), "data/transcripts"),
+            snapshots=_parse_snapshots(m.get("snapshots"), resolve_path),
         ),
         cli=CLIConfig(
             stream=bool(c.get("stream", True)),

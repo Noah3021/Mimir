@@ -318,6 +318,12 @@ class SubagentRunner:
             self._run_locks.clear()
             self._active.clear()
 
+    def clear_file_trackers(self) -> None:
+        """文件回退后清空所有已缓存子智能体的 FileTracker，防止持旧 mtime/hash 误判。"""
+        with self._lock:
+            for ctx in self._contexts.values():
+                ctx.files.clear()
+
     def active_snapshot(self, parent_thread_id: str) -> dict[str, dict[str, Any]]:
         """返回指定父会话中正在运行的子智能体实时快照（供 /agents 即时查看）。"""
         with self._lock:
@@ -513,17 +519,21 @@ class SubagentRunner:
         sub_ctx, run_lock = self._get_context_and_lock(parent_thread_id, agent_id)
 
         with run_lock:
-            return self._execute(
-                spec=spec,
-                parent_thread_id=parent_thread_id,
-                agent_id=agent_id,
-                description=desc,
-                prompt=prompt,
-                call_id=call_id,
-                sub_ctx=sub_ctx,
-                existing=existing,
-                model_override=model_override,
-            )
+            sub_ctx.snapshot_recorder = self.rt.tool_ctx.snapshot_recorder
+            try:
+                return self._execute(
+                    spec=spec,
+                    parent_thread_id=parent_thread_id,
+                    agent_id=agent_id,
+                    description=desc,
+                    prompt=prompt,
+                    call_id=call_id,
+                    sub_ctx=sub_ctx,
+                    existing=existing,
+                    model_override=model_override,
+                )
+            finally:
+                sub_ctx.snapshot_recorder = None
 
     def _execute(
         self,

@@ -405,6 +405,9 @@ class FixedInputUI:
         old_removal_selector = self.cli.removal_selector
         if self.cli.removal_selector == self.cli._select_removal:
             self.cli.removal_selector = self.run_removal_selector
+        old_choice_selector = self.cli.choice_selector
+        if self.cli.choice_selector == self.cli._select_choice:
+            self.cli.choice_selector = self.run_choice_selector
         old_mcp_prompt = self.cli.mcp_prompt_fn
         if self.cli.mcp_prompt_fn is None:
             self.cli.mcp_prompt_fn = self.run_mcp_trust_prompt
@@ -431,6 +434,7 @@ class FixedInputUI:
             self.cli.provider_adder = old_provider_adder
             self.cli.model_selector = old_model_selector
             self.cli.removal_selector = old_removal_selector
+            self.cli.choice_selector = old_choice_selector
             self.cli.mcp_prompt_fn = old_mcp_prompt
         self.real_console.print("[dim]再见！[/]")
 
@@ -568,11 +572,14 @@ class FixedInputUI:
             return None
 
     def run_removal_selector(self, title: str, labels: list[str]) -> int | None:
+        return self.run_choice_selector(title, labels, default=0)
+
+    def run_choice_selector(self, title: str, labels: list[str], *, default: int = 0) -> int | None:
         from .select import Cancelled, arrow_select
 
         def body():
             try:
-                return arrow_select(title, labels, app_input=self._input, app_output=self._output)
+                return arrow_select(title, labels, default=default, app_input=self._input, app_output=self._output)
             except Cancelled:
                 return None
 

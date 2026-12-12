@@ -1283,6 +1283,8 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
         pat = find_blocked_pattern(command, cfg.blocked_patterns)
         if pat is not None:
             return fail(f"命令包含被禁止的片段 “{pat}”，已拒绝执行。请换一种不包含该片段的写法，或请用户手动执行。")
+        if ctx.snapshot_recorder is not None:
+            ctx.snapshot_recorder.mark_shell_used()
         cwd, pre_notice = session.current_cwd()
         call_id = current_tool_call_id.get() or f"call-{uuid.uuid4().hex[:8]}"
         if run_in_background:

@@ -94,6 +94,8 @@ Esc 返回 · Ctrl+C 取消
 | `/sessions` | 历史会话列表 |
 | `/resume <序号或ID>` | 恢复会话 |
 | `/delete <序号或ID>` | 删除会话 |
+| `/undo` | 撤销当前会话最近一轮的文件改动（保留对话；有外部改动冲突时提示确认） |
+| `/rewind [轮次序号]` | 按轮次回退对话与/或工作区文件（支持交互选择“双回退 / 仅文件 / 仅对话”） |
 | `/history [条数]` | 当前会话记录（如 `/history 20` 只看最近 20 条，省略则显示全部） |
 | `/provider [add\|delete 名称]` | 查看、添加或删除模型提供商（添加/删除后热重载生效） |
 | `/model` | 按提供商分组选择模型并调整推理强度（`↑↓` 选模型、`←→` 调推理、`Enter` 切换、`Delete` 立即删除选中模型） |
@@ -141,7 +143,7 @@ models:
 - `tools.web`：联网工具开关 `enabled`、是否允许读取内网地址 `allow_private_network`、网页域名黑名单 `blocked_domains`，以及搜索后端 `search.provider` 和 Key 引用 `search.api_key`，用法见下文。
 - `skills`：Skills 与自定义斜杠命令配置，包含开关 `enabled`（默认 `true`）、兼容扫描 `.agents/skills` 目录 `compat_agents_dir`（默认 `true`）、额外技能根目录列表 `extra_dirs` 和按技能名禁用的 `disabled`。
 - `mcp`：MCP 客户端配置，包含开关 `enabled`（默认 `true`）、直绑工具上限 `direct_tool_limit`（默认 `20`，超出自动转为延迟按需调用）与全局服务表 `servers`（也可写入 `~/.mimir/mcp.json` 或 `<工作目录>/.mimir/mcp.json`，兼容 `mcpServers` 格式）。
-- `memory`：SQLite 数据库路径；`transcripts` 明文对话记录的开关与目录。
+- `memory`：SQLite 数据库路径；`transcripts` 明文对话记录的开关与目录；`snapshots` 文件快照配置（`enabled` 默认 `true`、`dir` 默认 `data/snapshots`、`max_turns_per_session` 默认 `50` 轮超出自动淘汰最旧快照文件不删对话、`max_file_bytes` 默认 5 MB）。
 - `cli` / `logging`：流式输出、显示工具调用/推理过程、输入历史、日志文件。
 
 API Key 依次从当前目录的 `.env`、`~/.mimir/.env` 读取，系统环境变量优先。手动配置的写法见 `.env.example`。
@@ -192,8 +194,9 @@ tools:
 
 对话有两份存储（都在 `~/.mimir/data/` 下）：
 
-- `sessions.db`：LangGraph SQLite checkpointer，用于 `/resume`、`--continue` 恢复对话（二进制，不便直接查看）。
+- `sessions.db`：LangGraph SQLite checkpointer，用于 `/resume`、`--continue` 恢复对话（二进制，不便直接查看），并保存 `turn_checkpoints` / `snapshot_files` 轮次快照索引。
 - `transcripts/<工作目录名>/<会话ID>.jsonl`：明文记录，每行一条 JSON，可用任意编辑器打开。`/config` 中可看到当前会话的记录文件路径。
+- `snapshots/<会话ID>/<轮次>/`：文件快照原始字节备份。每次 `write_file` / `edit_file` / `multi_edit`（含可写子智能体）落盘前自动按原始字节备份原文件或记录“原本不存在”标记，支持 GBK / UTF-8-SIG / CRLF 无损还原；`/undo` 撤销最近一轮文件改动，`/rewind` 可按轮次选择“同时回退对话与文件 / 仅回退文件 / 仅回退对话”（通过 `run_shell` 改动的文件不在快照范围内，回退时会给出醒目提示）。`/delete` 删除会话时一并级联清理快照索引与磁盘目录。
 
 记录类型：`user`（输入）、`assistant`（回复正文、推理、工具调用、token 用量 `usage`、模型）、`tool`（工具结果）。每条都带 `timestamp`、`session_id`、`message_id`、`cwd`。恢复旧会话时，启用记录前的历史消息会在下一轮补写，并标记 `"backfilled": true`。
 

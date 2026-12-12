@@ -419,7 +419,8 @@ def build_filesystem_tools(
     read_max_lines = getattr(cfg, "read_max_lines", DEFAULT_READ_MAX_LINES)
     read_max_line_chars = getattr(cfg, "read_max_line_chars", DEFAULT_READ_MAX_LINE_CHARS)
     # 不传 ctx 时也要新建一个：否则 FileTracker 的“未读先改 / 读后过期”检查会被整个跳过
-    tracker = (ctx if ctx is not None else ToolContext()).files
+    tool_ctx = ctx if ctx is not None else ToolContext()
+    tracker = tool_ctx.files
     read_dirs = [Path(d).expanduser().resolve() for d in extra_read_dirs]
 
     def resolve(path: str, *, write: bool = False) -> Path:
@@ -635,6 +636,8 @@ def build_filesystem_tools(
         err = _encoding_error(new_text, enc, rel(p))
         if err:
             return fail(err)
+        if tool_ctx.snapshot_recorder is not None:
+            tool_ctx.snapshot_recorder.capture(p)
         try:
             _atomic_write(p, new_text, enc, newline="")
         except PermissionError as e:
@@ -715,6 +718,8 @@ def build_filesystem_tools(
         err = _encoding_error(new_text, enc, rel_str)
         if err:
             return fail(err)
+        if tool_ctx.snapshot_recorder is not None:
+            tool_ctx.snapshot_recorder.capture(p)
         try:
             _atomic_write(p, new_text, enc, newline="")
         except PermissionError as e:
