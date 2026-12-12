@@ -1344,14 +1344,15 @@ def test_tui_in_chat_provider_add_and_grouped_model_selector(cli, monkeypatch):
 
     monkeypatch.setattr(onboarding_ui, "OnboardingUI", spy_wizard)
 
-    selector_entered = threading.Event()
-    orig_select = select_mod.select_grouped_model
+    created_selector_apps = []
+    orig_app_cls = select_mod.Application
 
-    def spy_select(*args, **kwargs):
-        selector_entered.set()
-        return orig_select(*args, **kwargs)
+    def spy_selector_app(*args, **kwargs):
+        app = orig_app_cls(*args, **kwargs)
+        created_selector_apps.append(app)
+        return app
 
-    monkeypatch.setattr(select_mod, "select_grouped_model", spy_select)
+    monkeypatch.setattr(select_mod, "Application", spy_selector_app)
 
     def add_and_switch(ui, pipe):
         # 1. 对话内输入 /provider add，等首帧渲染完成再输入，避免 pre_run 与 input.attach 竞态
@@ -1380,8 +1381,13 @@ def test_tui_in_chat_provider_add_and_grouped_model_selector(cli, monkeypatch):
         # 2. 输入 /model：分组为 [中转站A: deepseek-chat, 未分组: m1]，初始光标在 m1，
         # 上移到 deepseek-chat，右移两次 off->low->medium，回车确认
         pipe.send_text("/model\r")
-        assert selector_entered.wait(5)
-        time.sleep(0.1)
+        assert wait_for(
+            lambda: (
+                len(created_selector_apps) >= 1
+                and created_selector_apps[0].is_running
+                and created_selector_apps[0].renderer.last_rendered_screen is not None
+            ),
+        )
         pipe.send_text("\x1b[A\x1b[C\x1b[C\r")
         assert ui.wait_idle(2)
         assert cli.rt.model_name == "deepseek-chat"
@@ -1389,10 +1395,14 @@ def test_tui_in_chat_provider_add_and_grouped_model_selector(cli, monkeypatch):
         assert wait_for(lambda: "deepseek-chat · 推理 medium" in plain(ui._footer_fragments()))
 
         # 3. 在分组模型选择器中按 Delete 删除当前模型并回退到 m1
-        selector_entered.clear()
         pipe.send_text("/model\r")
-        assert selector_entered.wait(5)
-        time.sleep(0.1)
+        assert wait_for(
+            lambda: (
+                len(created_selector_apps) >= 2
+                and created_selector_apps[1].is_running
+                and created_selector_apps[1].renderer.last_rendered_screen is not None
+            ),
+        )
         pipe.send_text("\x1b[3~")
         assert ui.wait_idle(2)
         assert cli.rt.model_name == "m1"

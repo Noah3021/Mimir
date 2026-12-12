@@ -255,10 +255,10 @@ def test_tui_loop_review_choose_and_guide(mimir_home, workspace, monkeypatch):
             ui = FixedInputUI(cli, input=pipe, output=DummyOutput())
             runner_thread = threading.Thread(target=ui.run, daemon=True)
             runner_thread.start()
-            # 等待事件循环就绪
+            # 等待事件循环与首帧渲染就绪（确保输入管道已挂接）
             deadline = threading.Event()
-            for _ in range(100):
-                if ui.loop is not None:
+            for _ in range(250):
+                if ui.loop is not None and ui.app.is_running and ui.app.renderer.last_rendered_screen is not None:
                     break
                 deadline.wait(0.02)
             pipe.send_text("帮我读 missing.txt\r")
