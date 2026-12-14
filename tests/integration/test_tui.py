@@ -383,6 +383,7 @@ def test_shift_tab_toggles_approval(cli):
         assert wait_for(lambda: ui.footer_state.approval_enabled is False)
         assert "审批：关闭" in plain(ui._footer_fragments())
         assert "免审批" in ui.hint
+        assert "沙箱外执行仍需单次确认" in ui.hint and "拒绝规则仍生效" in ui.hint
         assert approval.enabled is False
         assert "write_file" in approval.session_allowed  # 关闭时不动“始终允许”
 

@@ -2,10 +2,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import ContextVar
 from types import MappingProxyType
 from typing import Any
 
 from .permissions import EDIT_TOOLS, PermissionEngine, PermissionMode, PermissionResult, suggest_project_rule
+
+unsandboxed_approved: ContextVar[bool] = ContextVar("mimir_unsandboxed_approved", default=False)
+
+
+def requests_unsandboxed(tool_name: str, args: Mapping[str, Any] | None) -> bool:
+    return tool_name == "run_shell" and (args or {}).get("unsandboxed") is True
 
 
 class ApprovalPolicy:
@@ -67,6 +74,13 @@ class ApprovalPolicy:
     ) -> PermissionResult:
         """返回三态权限评估结果（allow / ask / deny）及命中规则与来源详情。"""
         call_args = dict(args or {})
+        if requests_unsandboxed(tool_name, call_args):
+            if self.engine is not None:
+                denied = self.engine.check_shell_deny(str(call_args.get("command") or ""))
+                if denied is not None:
+                    return denied
+            return PermissionResult("ask", reason="沙箱外执行需要用户单次授权")
+
         effective_mode: PermissionMode
         if not self.enabled:
             effective_mode = "auto"
@@ -135,7 +149,7 @@ class ApprovalPolicy:
         approval_key: str | None = None,
     ) -> str | None:
         """为审批弹窗的“本项目始终允许”选项生成建议规则。"""
-        if self.engine is None:
+        if self.engine is None or requests_unsandboxed(tool_name, args):
             return None
         return suggest_project_rule(
             tool_name,

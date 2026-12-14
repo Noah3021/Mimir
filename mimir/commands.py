@@ -54,6 +54,7 @@ BUILTIN_COMMANDS: frozenset[str] = frozenset({
     "undo",
     "rewind",
     "permissions",
+    "sandbox",
 })
 
 _COMMAND_SOURCE_LABELS: dict[str, str] = {

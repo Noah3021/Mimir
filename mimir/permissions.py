@@ -20,6 +20,7 @@ from rich.text import Text
 
 from .branding import short_path
 from .config import mimir_home
+from .sandbox import SandboxPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +159,7 @@ class PermissionResult:
 
 @dataclass(frozen=True)
 class PermissionsSettings:
-    """合并三层 settings.yaml 后的权限配置快照。"""
+    """合并三层 settings.yaml 后的权限与沙箱配置快照。"""
 
     default_mode: PermissionMode | None = None
     allow: tuple[PermissionRule, ...] = ()
@@ -166,6 +167,7 @@ class PermissionsSettings:
     deny: tuple[PermissionRule, ...] = ()
     loaded_files: tuple[tuple[RuleSource, Path], ...] = ()
     warnings: tuple[str, ...] = ()
+    sandbox: SandboxPolicy = SandboxPolicy()
 
 
 # ====================== 路径辅助与规则解析 ======================
@@ -297,6 +299,7 @@ def load_permissions_settings(
     seen: set[tuple[Decision, str, RuleSource]] = set()
     loaded_files: list[tuple[RuleSource, Path]] = []
     warnings: list[str] = []
+    sandbox = SandboxPolicy()
 
     for source, path in layers:
         if not path.is_file():
@@ -318,6 +321,15 @@ def load_permissions_settings(
             logger.warning(msg)
             warnings.append(msg)
             continue
+
+        if "sandbox" in data:
+            sandbox, sandbox_warnings = sandbox.merge_layer(
+                data["sandbox"], workspace=workspace, user_level=source == "user",
+            )
+            for warning in sandbox_warnings:
+                msg = f"沙箱配置 {path} 中 {warning}"
+                logger.warning(msg)
+                warnings.append(msg)
 
         perm_section = data.get("permissions")
         if perm_section is None:
@@ -375,6 +387,7 @@ def load_permissions_settings(
         deny=tuple(buckets["deny"]),
         loaded_files=tuple(loaded_files),
         warnings=tuple(warnings),
+        sandbox=sandbox,
     )
 
 
@@ -1362,6 +1375,10 @@ class PermissionEngine:
     @property
     def default_mode(self) -> PermissionMode | None:
         return self.settings.default_mode
+
+    @property
+    def sandbox_policy(self) -> SandboxPolicy:
+        return self.settings.sandbox
 
     @property
     def loaded_files(self) -> tuple[tuple[RuleSource, Path], ...]:

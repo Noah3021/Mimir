@@ -215,13 +215,11 @@ def _cwd_shell_params():
 
 
 @pytest.mark.parametrize("exe", _cwd_shell_params())
-def test_cwd_persistence_full_lifecycle(tools_config, workspace, tmp_path, exe):
+def test_cwd_persistence_full_lifecycle(tools_config, workspace, exe):
     """cd 跨调用保持、中文与空格路径、exit 1 保持目录、越界/删目录重置、超时不变、/new 重置、文件工具不受影响。"""
     sub = workspace / "前端 目录" / "sub dir"
     sub.mkdir(parents=True)
     (workspace / "root_only.txt").write_text("at-root\n", encoding="utf-8")
-    outside = tmp_path / "outside_dir"
-    outside.mkdir()
 
     cfg = dataclasses.replace(tools_config, shell_executable=exe)
     ctx = ToolContext(session_id="sess-cwd")
@@ -253,8 +251,8 @@ def test_cwd_persistence_full_lifecycle(tools_config, workspace, tmp_path, exe):
     assert ctx.shell.relative_cwd == "前端 目录"
 
     # 4. cd 离开工作区：重置回根目录并给出提示
-    outside_arg = outside.as_posix() if kind in ("bash", "sh") else str(outside)
-    out_esc = run.invoke({"command": f'cd "{outside_arg}"'})
+    out_esc = run.invoke({"command": "cd ../.."})
+    assert out_esc.startswith("退出码：0")
     assert "不在工作区内" in out_esc and "已重置" in out_esc
     assert ctx.shell.is_at_root is True
 

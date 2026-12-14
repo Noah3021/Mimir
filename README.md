@@ -82,7 +82,7 @@ Esc 返回 · Ctrl+C 取消
 | `--continue` | 继续最近一次会话 |
 | `-r <ID>` | 恢复指定会话 |
 | `-p "问题"` | 单次提问后退出 |
-| `--yolo` | 跳过危险操作确认（慎用） |
+| `--yolo` | 跳过常规审批；沙箱外执行仍需单次确认 |
 | `-c <文件>` | 使用其他配置文件 |
 
 ## 对话中的命令
@@ -107,6 +107,7 @@ Esc 返回 · Ctrl+C 取消
 | `/skills` | 查看已加载的技能（Skills）、自定义斜杠命令以及覆盖/禁用/跳过项 |
 | `/plan [on\|off\|<任务>]` | 进入/退出计划模式（只读），或直接以计划模式发起任务 |
 | `/permissions [reload]` | 查看当前生效的权限规则与来源，或热重载三层 `settings.yaml` |
+| `/sandbox [模式]` | 查看 Shell 沙箱状态，或切换当前会话的隔离模式 |
 | `/tasks` | 查看后台任务、运行状态和启动目录 |
 | `/tasks kill <ID>` | 结束指定后台任务及其子进程 |
 | `/approve on\|off` | 开关危险操作确认 |
@@ -216,7 +217,7 @@ tools:
 | `write_file` | 新建、覆盖或追加（保留原文件的编码和换行风格） | ✓ |
 | `edit_file` | 精确替换一处文本 | ✓ |
 | `multi_edit` | 同一文件按顺序替换多处，任一处失败则整体不写 | ✓ |
-| `run_shell` | 前台或后台执行命令；前台支持实时输出和 Esc 中断，`run_in_background=true` 时立即返回任务 ID；Windows 默认 Git Bash | ✓ |
+| `run_shell` | 前台或后台执行命令；前台支持实时输出和 Esc 中断，`run_in_background=true` 时立即返回任务 ID；按平台使用 Shell 沙箱 | ✓ |
 | `shell_output` | 读取后台任务新增输出、状态和退出码，可用正则过滤 | |
 | `kill_shell` | 结束本次 Mimir 启动的后台任务进程树，返回最后输出 | |
 | `todo_write` | 多步任务的任务清单（整体替换），终端里显示进度 | |
@@ -239,6 +240,13 @@ tools:
 - **三层 `settings.yaml` 合并与优先级**：按用户级 `~/.mimir/settings.yaml` → 项目级 `<工作目录>/.mimir/settings.yaml` → 本地级 `<工作目录>/.mimir/settings.local.yaml`（建议加入 `.gitignore`）依次加载，预留 `sandbox` 等扩展段；跨层累加 `allow` / `ask` / `deny` 规则并保留来源标注，评估严格遵守 **`deny > ask > allow`**（项目或用户级 `deny` 不可被本地 `allow` 或 `auto` 模式绕过）。历史 `config.yaml` 中的 `tools.blocked_patterns` 自动转译为等效内置 `deny` 规则，`tools.require_approval` 保留为未命中显式规则时的默认回退判定。
 - **规则语法与安全拆解**：支持 `<工具通配>` 与 `<工具通配>(<限定模式>)`，覆盖 `run_shell`（命令通配，支持多段拆解）、文件类工具（相对工作区 POSIX glob，防 `./src/../.env` 与符号链接穿越）、`web_fetch`（域名/URL 通配）及直绑/延迟 MCP 工具（`mcp__<服务>__*`）。内置只读 Shell 命令白名单（`ls`、`cat`、`rg`、`find` 排除 `-exec`/`-delete`、`git status`/`diff`/`log`/`branch` 只读查询、纯 `--version` 查询等）自动放行；一旦遇到未闭合引号、`$(...)` / 反引号、进程替换、非 `/dev/null` 输出重定向、`eval` / `exec` / `xargs` 等不可安全评估的语法，一律 Fail-Closed 转为人工确认。
 - **四态运行模式与 `/permissions`**：支持 `default`（默认按规则审批）、`accept-edits`（自动放行工作区内文件编辑，`deny`/`ask` 规则仍生效，TUI 状态栏绿色醒目标注）、`plan`（只读计划模式）与 `auto`（免审批，`deny` 规则依然强制拦截）。空闲时 `Shift+Tab` 循环切换，`/permissions` 查看全部生效规则与来源，`/permissions reload` 在空闲时热重载三层配置。
+
+### Shell 沙箱与权限审批
+
+- `sandbox:` 配置位于三层 `settings.yaml`：用户级 `~/.mimir/settings.yaml`、项目级 `.mimir/settings.yaml`、本地级 `.mimir/settings.local.yaml`。默认模式为 `workspace-write`，默认关闭网络。项目与本地配置只能收紧上层模式、网络和额外读写目录，不能静默放宽；`extra_read_dirs` 与 `extra_write_dirs` 支持相对工作区的路径。
+- `/sandbox` 查看当前后端与隔离能力；`/sandbox read-only`、`/sandbox workspace-write`、`/sandbox danger-full-access` 在当前会话切换模式。`mimir doctor` 同样显示后端状态和能力范围。
+- Linux 使用 bubblewrap，macOS 使用 Seatbelt。Linux 未安装 bubblewrap 时会明确提示命令将退化为环境变量过滤和权限审批保护。Windows 使用受限令牌、Job Object、独立临时目录及环境变量清理；当前不提供文件系统或网络硬隔离。Windows 上 `network` 配置不构成断网保证。
+- 沙箱策略拦截命令时，Mimir 将诊断信息返回给模型。若需要沙箱外重跑，必须为该次调用单独授权；`auto`、`accept-edits` 与 `--yolo` 均不会跳过此确认，`deny` 规则始终生效。`danger-full-access` 关闭 OS 沙箱，但仍保留敏感环境变量过滤与权限规则。
 
 ### 任务清单与提问
 
@@ -335,6 +343,7 @@ Mimir/
     ├── plan.py              # /plan 四态运行模式、保缓存模式提醒、submit_plan 工具与计划审批面板
     ├── permissions.py       # 规则式权限引擎：三层 settings.yaml、通配匹配、Shell 拆解、只读白名单与 /permissions 渲染
     ├── snapshots.py         # 文件快照与 /undo、/rewind 回退引擎
+    ├── sandbox/             # Shell 沙箱策略、Linux/macOS/Windows 后端与状态诊断
     ├── mcp/                 # 零依赖同步 MCP 客户端（config 合并与信任存储 / transport stdio+HTTP+SSE / client 握手分页 / tools 自适应桥接 / ui /mcp 与审批渲染）
     ├── providers.py         # 接口协议（OpenAI 兼容 / Responses / Anthropic）、获取模型列表
     ├── model_management.py  # 模型选择持久化与模型、提供商配置删除

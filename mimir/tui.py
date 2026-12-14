@@ -49,6 +49,7 @@ from rich.text import Text
 from .cli import EXIT_WORDS, AgentCLI, stream_renderable
 from .graph import LOOP_CHOICES
 from .plan import PLAN_CHOICES, ExecutionMode, next_mode, plan_panel, plan_result_text
+from .sandbox.status import UNSANDBOXED_WARNING
 from .subagent_ui import SubagentBrowser
 from .turn import THINKING, SubagentProgress
 from .usage import Usage, fmt_tokens, summarize
@@ -78,6 +79,7 @@ STYLE = Style.from_dict({
     "cache-mid": "#bcbcbc",
     "cache-low": "ansiyellow",
     "approval-title": "bold ansiyellow",
+    "approval-unsandboxed": "bold ansired",
     "choice": "#bcbcbc",
     "choice-selected": "bold #00afff",
 })
@@ -142,15 +144,18 @@ SUBAGENT_MAX_LINES = 4
 class _Approval:
     """底部正在等待的一次危险操作确认。future 的结果是 (决定, 是否始终允许)，由后台线程等待。"""
 
-    __slots__ = ("tool", "allow_key", "suggested_rule", "subagent", "future", "selected")
+    __slots__ = ("tool", "allow_key", "suggested_rule", "subagent", "future", "selected", "unsandboxed")
 
     def __init__(self, value: dict, future: concurrent.futures.Future):
         self.tool, self.future, self.selected = str(value.get("tool", "?")), future, 0
         self.allow_key = str(value.get("approval_key") or self.tool)
         self.suggested_rule = str(value.get("suggested_rule") or "").strip()
         self.subagent = value.get("subagent")
+        self.unsandboxed = value.get("unsandboxed", False)
 
     def choices(self) -> list[tuple[str, dict[str, Any], bool]]:
+        if self.unsandboxed:
+            return [("仅允许本次沙箱外执行", {"approved": True}, False), ("拒绝", {"approved": False}, False)]
         items: list[tuple[str, dict[str, Any], bool]] = [
             ("允许", {"approved": True}, False),
             (f"本次运行始终允许 {self.allow_key}", {"approved": True}, True),
@@ -912,8 +917,12 @@ class FixedInputUI:
             return []
         width = self.term_size()[0]
         source = f" [子智能体: {ap.subagent['agent']} · {ap.subagent['description']}]" if ap.subagent else ""
+        if ap.unsandboxed:
+            title, style = f"{UNSANDBOXED_WARNING}{source}", "class:approval-unsandboxed"
+        else:
+            title, style = f"⚠ 需要确认{source}：{ap.allow_key}（详情见上方）", "class:approval-title"
         lines: list[StyleAndTextTuples] = [
-            [("class:approval-title", self._one_line(f"  ⚠ 需要确认{source}：{ap.allow_key}（详情见上方）", width))],
+            [(style, self._one_line(f"  {title}", width))],
         ]
         for index, (label, _, _) in enumerate(ap.choices()):
             selected = index == ap.selected
@@ -1302,7 +1311,7 @@ class FixedInputUI:
         hints = {
             "accept-edits": "已进入自动编辑模式，工作区内文件编辑将自动放行（deny/ask 规则仍生效）",
             "plan": "已进入计划模式（只读），禁止修改文件与运行命令",
-            "auto": "已切换到免审批模式，写文件和执行命令将不再询问（deny 规则仍生效）",
+            "auto": "已切换到免审批模式；沙箱外执行仍需单次确认，拒绝规则仍生效",
             "default": "已恢复默认模式（需审批），写文件和执行命令将询问确认",
         }
         self._set_hint(hints[target])

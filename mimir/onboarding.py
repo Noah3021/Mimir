@@ -45,6 +45,7 @@ from .config import (
     user_env_path,
 )
 from .providers import PROTOCOLS, Protocol, env_key, list_models, provider_env_key
+from .sandbox.status import sandbox_status
 from .select import DEFAULT_REASONING_CONTENT_KEYWORDS, ChoiceFn, ModelRow, PickerFn, arrow_select, model_picker
 from .tools.web import search_error_message, search_web
 
@@ -623,6 +624,14 @@ def check_ripgrep(setting: str | None) -> tuple[str, str, int]:
     return "✓", f"{label} · {version} · 搜索测试通过 · {rg}", 0
 
 
+def check_sandbox(tools: ToolsConfig) -> tuple[str, str, int]:
+    """按本次启动的工作区读取三层沙箱配置，无需模型连接。"""
+    from .permissions import load_permissions_settings
+
+    settings = load_permissions_settings(tools.workspace)
+    return sandbox_status(settings.sandbox, enabled=tools.shell_enabled and "run_shell" not in tools.disabled)
+
+
 def check_shell(setting: str | None, *, enabled: bool = True) -> tuple[str, str, int]:
     """doctor 的 shell 检查项，返回 (状态符号, 说明, 计入的问题数)。
 
@@ -870,6 +879,9 @@ def run_doctor(console: Console, config_path: str | None = None, *, offline: boo
     problems += is_problem
 
     tools = settings.tools if settings is not None else ToolsConfig(workspace=Path.cwd())
+    status, detail, is_problem = check_sandbox(tools)
+    line(status, "Sandbox", detail)
+    problems += is_problem
     status, detail, web_problems = check_web(enabled=tools.web_enabled)
     line(status, "联网", detail)
     problems += web_problems
