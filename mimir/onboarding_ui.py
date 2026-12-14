@@ -371,9 +371,10 @@ class OnboardingUI:
     def _set_step(self, step: str, *, cursor: int = 0) -> None:
         if self.step in TEXT_STEPS:
             self.drafts[self.step] = self.buffer.text
-        self.step, self.cursor, self.error = step, cursor, ""
         text = self.drafts.get(step, "")
         self.buffer.reset(Document(text, len(text)))
+        self.cursor, self.error = cursor, ""
+        self.step = step
         self.app.invalidate()
 
     def _error_text(self, error: Exception) -> str:
