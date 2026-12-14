@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
@@ -47,7 +47,13 @@ def create_llm(mc: ModelConfig, *, streaming: bool = True, reasoning: str | None
 
 
 # ---------------- reasoning_content 回传（跨 provider 复用） ----------------
-class _ReasoningContentPassback:
+if TYPE_CHECKING:
+    from langchain_openai import ChatOpenAI as _PassbackBase
+else:
+    _PassbackBase = object
+
+
+class _ReasoningContentPassback(_PassbackBase):
     """在本轮工具调用循环中，把 assistant 消息的 reasoning_content 回传给接口。
 
     思考模式下调用工具时，同一轮内后续请求需要带上之前的 reasoning_content；之前轮次的不回传
@@ -55,7 +61,7 @@ class _ReasoningContentPassback:
     _get_request_payload / _convert_input。
     """
 
-    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+    def _get_request_payload(self, input_: Any, *, stop: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         try:
             src = self._convert_input(input_).to_messages()

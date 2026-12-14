@@ -32,6 +32,7 @@ pytest==9.2.0
 pytest-cov==7.1.0
 pytest-timeout==2.4.0
 ruff==0.17.6
+mypy==2.4.1
 
 # ---- 迭代快的间接依赖 ----
 langgraph-checkpoint==4.3.2

@@ -29,6 +29,22 @@ jobs:
       - run: pip install -c constraints.txt ruff
       - run: ruff check . --output-format=github
 
+  typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            constraints.txt
+      - run: pip install -r requirements-dev.txt -c constraints.txt
+      - run: python -m mypy mimir
+
   test:
     # 按 constraints.txt 锁定的版本安装：上游发新版本不会让 CI 突然变红
     strategy:
@@ -62,6 +78,8 @@ jobs:
         env:
           MIMIR_TEST_REQUIRE_RG: ${{ runner.os == 'Linux' && '1' || '' }}
           MIMIR_TEST_REQUIRE_GIT_BASH: ${{ runner.os == 'Windows' && '1' || '' }}
+      - name: 离线评测集冒烟验证
+        run: python -m evals.run --offline
 
   test-latest:
     # 不锁版本，安装各依赖的最新版。只在每周定时和手动触发时运行，用来提前发现上游的不兼容改动；

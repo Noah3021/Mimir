@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import BaseTool, StructuredTool, tool
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from ..config import ToolsConfig
@@ -494,7 +494,7 @@ def build_filesystem_tools(
         show_hidden: Annotated[bool, Field(description="是否显示以 . 开头的隐藏文件")] = False,
         depth: Annotated[int, Field(description="列出的层数：1 只列本层；2-3 时以缩进树的形式同时列出子目录的内容（最大 3）")] = 1,  # noqa: E501
         respect_gitignore: Annotated[bool, Field(description="是否遵守 .gitignore：被忽略的目录只显示一行、不展开（只在 git 仓库里生效）")] = True,  # noqa: E501
-    ) -> str:
+    ) -> str | ToolResult:
         """列出目录下的文件和子目录（含大小、修改时间）。需要了解多层结构时设置 depth，按文件名找文件请用 glob。"""
         d = resolve(path)
         if not d.is_dir():
@@ -551,7 +551,7 @@ def build_filesystem_tools(
         path: Annotated[str, Field(description="文件路径（始终相对工作区根目录，不受 run_shell 的 cd 影响）")],
         start_line: Annotated[int, Field(description="起始行号（从 1 开始）")] = 1,
         max_lines: Annotated[int, Field(description="最多读取的行数")] = read_max_lines,
-    ) -> str:
+    ) -> str | ToolResult:
         """读取文本文件内容，输出带行号。大文件请配合 start_line 分段读取。修改已有文件前必须先读取。"""
         p = resolve(path)
         if p.is_dir():
@@ -604,7 +604,7 @@ def build_filesystem_tools(
         return render(n)
 
     # ---------- write_file ----------
-    def _write_file_impl(path: str, content: str, append: bool) -> str:
+    def _write_file_impl(path: str, content: str, append: bool) -> str | ToolResult:
         p = resolve(path, write=True)
         if p.is_dir():
             return fail(f"目标是目录，无法写入：{path}")
@@ -660,7 +660,7 @@ def build_filesystem_tools(
         path: Annotated[str, Field(description="文件路径（始终相对工作区根目录，不受 run_shell 的 cd 影响），不存在的父目录会自动创建")],  # noqa: E501
         content: Annotated[str, Field(description="要写入的完整内容")],
         append: Annotated[bool, Field(description="True 追加到末尾；False 覆盖整个文件")] = False,
-    ) -> str:
+    ) -> str | ToolResult:
         """创建文件或写入内容（默认覆盖）。修改已有文件的局部内容请优先使用 edit_file 或 multi_edit。
         覆盖已有文件前必须先用 read_file 读取过，且文件此后未被外部修改。"""  # noqa: E501
         return _write_file_impl(path, content, append)
@@ -704,7 +704,7 @@ def build_filesystem_tools(
         return _unified_diff(path, old_text, content)
 
     # ---------- edit_file / multi_edit ----------
-    def _multi_edit_impl(p: Path, rel_str: str, edits: list[_Edit], label: str) -> str:
+    def _multi_edit_impl(p: Path, rel_str: str, edits: list[_Edit], label: str) -> str | ToolResult:
         if not p.is_file():
             return fail(f"文件不存在：{rel_str}")
         err = check_writable(p)
@@ -740,7 +740,7 @@ def build_filesystem_tools(
         old_text: Annotated[str, Field(description="要被替换的原文本，必须与文件内容完全一致（含缩进）")],
         new_text: Annotated[str, Field(description="替换后的新文本")],
         replace_all: Annotated[bool, Field(description="是否替换所有匹配；False 时要求原文本唯一")] = False,
-    ) -> str:
+    ) -> str | ToolResult:
         """精确替换文件中的一段文本。使用前请先 read_file 确认原文。一次调用改同一文件的多处不连续内容请用 multi_edit。"""  # noqa: E501
         p = resolve(path, write=True)
         return _multi_edit_impl(p, rel(p), [_Edit(old_text, new_text, replace_all)], "已修改")
@@ -753,7 +753,7 @@ def build_filesystem_tools(
             Field(description="按顺序的多处替换（最多 50 项）。"
                               "第 k 项的 old_text 在前 k-1 项改完之后的文本里匹配，而不是原文件"),
         ],
-    ) -> str:
+    ) -> str | ToolResult:
         """对同一个文件按顺序做多处替换，原子提交：任一项失败则整体不写入，文件保持不变。"""
         if not edits:
             return fail("edits 不能为空")
@@ -803,7 +803,8 @@ def build_filesystem_tools(
     # 路径超出工作目录、文件过大或是二进制属于可预期的失败（需求文档第 3.3 节）：转成“错误：……”的
     # ToolResult 返回给模型，而不是抛异常。在 StructuredTool.func 上包一层，不影响工具的参数 schema。
     for t in tools:
-        t.func = _expected_failures_as_result(t.func)
+        if isinstance(t, StructuredTool) and t.func is not None:
+            t.func = _expected_failures_as_result(t.func)
 
     set_meta(list_directory, read_only=True)
     set_meta(read_file, read_only=True)

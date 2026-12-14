@@ -316,6 +316,12 @@ cd Mimir
 pip install -e . -r requirements-dev.txt   # 可编辑安装，改代码后直接生效
 mimir                                      # 或：python main.py / python -m mimir
 python -m pytest                           # 测试（全部离线，不需要 API Key）
+python -m ruff check .                     # 代码风格与 import 排序检查
+python -m mypy mimir                       # 静态类型检查
+python -m evals.run --offline              # 离线评测集冒烟验证（7 个任务夹具）
+python -m evals.run --model <profile> --format markdown --output eval.md  # 真实模型跑分与报告
+python -m evals.run --model <profile> --compare base.json                 # 对比基线报告
+python -m pytest evals/                    # 以 pytest 方式运行离线评测集
 ```
 
 从源码运行和安装后运行读取的是同一份 `~/.mimir/` 配置。想让开发环境和日常使用分开，可以设置 `MIMIR_HOME` 指向另一个目录。
@@ -330,6 +336,7 @@ Mimir/
 ├── packaging/win_entry.py   # PyInstaller 单文件打包的入口脚本
 ├── .env.example             # 手动配置 API Key 的示例
 ├── requirements*.txt / constraints.txt
+├── evals/                   # 任务级评测集（离线冒烟 + 真实模型跑分与 JSON/Markdown 对比报告）
 └── mimir/
     ├── __init__.py          # 包信息（版本号）
     ├── __main__.py          # 支持 python -m mimir

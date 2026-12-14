@@ -83,25 +83,25 @@ def _run(title: str, labels: list[str], *, multi: bool, checked: set[int], start
     kb = KeyBindings()
 
     @kb.add("up", eager=True)
-    def _(event):
+    def _move_up(event):
         state["idx"] = (state["idx"] - 1) % len(labels)
 
     @kb.add("down", eager=True)
-    def _(event):
+    def _move_down(event):
         state["idx"] = (state["idx"] + 1) % len(labels)
 
     if multi:
         @kb.add("space", eager=True)
-        def _(event):
+        def _toggle_space(event):
             checked.symmetric_difference_update({state["idx"]})
 
     @kb.add("enter", eager=True)
-    def _(event):
+    def _confirm(event):
         event.app.exit(result=True)
 
     @kb.add("c-c", eager=True)
     @kb.add("escape", eager=True)
-    def _(event):
+    def _cancel(event):
         state["cancelled"] = True
         event.app.exit(result=False)
 

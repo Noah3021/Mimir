@@ -5,12 +5,14 @@ import ctypes
 import logging
 import os
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 from .base import SandboxBackend, WrappedCommand
 from .policy import SandboxPolicy
@@ -72,7 +74,7 @@ class _ProcessInformation(ctypes.Structure):
 
 
 def _windows_api():
-    if os.name != "nt":
+    if sys.platform != "win32":
         raise OSError("受限令牌仅适用于 Windows")
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     security = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -106,11 +108,15 @@ def _windows_api():
 
 def _check(result: int) -> None:
     if not result:
+        if sys.platform != "win32":
+            raise OSError("受限令牌仅适用于 Windows")
         raise ctypes.WinError(ctypes.get_last_error())
 
 
 def _check_error_code(code: int) -> None:
     if code:
+        if sys.platform != "win32":
+            raise OSError("受限令牌仅适用于 Windows")
         raise ctypes.WinError(code)
 
 
@@ -250,7 +256,12 @@ def _launch_restricted(
 class _RestrictedPopen(subprocess.Popen[bytes]):
     """沿用 Popen 的管道管理、等待和退出码处理，用受限令牌创建进程。"""
 
+    _job: int
+    _command: WrappedCommand
+
     def __init__(self, command: WrappedCommand, job: int, merge_stderr: bool):
+        if sys.platform != "win32":
+            raise OSError("受限令牌仅适用于 Windows")
         self._job = job
         self._command = command
         super().__init__(
@@ -266,8 +277,8 @@ class _RestrictedPopen(subprocess.Popen[bytes]):
         try:
             info = _launch_restricted(args, cwd, env, creationflags, (p2cread, c2pwrite, errwrite), self._job)
         finally:
-            self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
-        self._handle = subprocess.Handle(info.hProcess)
+            cast(Any, self)._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
+        self._handle = cast(Any, subprocess).Handle(info.hProcess)
         self.pid = info.dwProcessId
         self._child_created = True
 

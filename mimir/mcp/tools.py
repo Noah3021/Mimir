@@ -148,7 +148,7 @@ def _json_schema_to_type(
     if "enum" in schema and isinstance(schema["enum"], list) and schema["enum"]:
         vals = schema["enum"]
         if all(isinstance(v, (str, int, float, bool)) or v is None for v in vals):
-            return Literal[tuple(vals)]  # type: ignore[valid-type]
+            return Literal[tuple(vals)]
         return Any
 
     for comb in ("anyOf", "oneOf"):

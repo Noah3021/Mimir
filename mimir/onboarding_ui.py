@@ -259,7 +259,7 @@ class OnboardingUI:
 
     def _conversation_height(self) -> int:
         width = self.app.output.get_size().columns
-        text = "".join(text for _style, text in self._conversation())
+        text = "".join(frag[1] for frag in self._conversation())
         return sum(max(1, (get_cwidth(line) + width - 1) // width) for line in text.split("\n"))
 
     def _model_lines(self) -> list[tuple[int, str]]:
@@ -339,7 +339,7 @@ class OnboardingUI:
             hint = "等待模型服务响应"
         else:
             hint = "↑↓ 选择 · Enter 继续" if self.step != "confirm" else "Enter 保存"
-        out = [("class:dim", f"{stage} · {hint}\nEsc 返回 · Ctrl+C 取消")]
+        out: StyleAndTextTuples = [("class:dim", f"{stage} · {hint}\nEsc 返回 · Ctrl+C 取消")]
         if self.error:
             out += [("class:error", " · " + self.error)]
         elif self.busy:

@@ -44,7 +44,7 @@ _MODE_LABELS: dict[ExecutionMode, str] = {
 
 def normalize_mode(mode: str) -> ExecutionMode:
     if mode in MODE_CYCLE:
-        return mode  # type: ignore[return-value]
+        return mode
     raise ValueError(f"未知运行模式：{mode!r}（可选：default / accept-edits / plan / auto）")
 
 
@@ -84,7 +84,7 @@ def mode_reminder_of(message: BaseMessage) -> ModeReminderKind | None:
         return None
     val = (message.additional_kwargs or {}).get(MODE_REMINDER_KEY)
     if val in ("enter_plan", "exit_plan"):
-        return val  # type: ignore[return-value]
+        return val
     return None
 
 

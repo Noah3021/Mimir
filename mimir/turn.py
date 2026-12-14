@@ -13,7 +13,7 @@ import logging
 import signal
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,7 +22,14 @@ from langgraph.types import Command
 
 from .graph import extract_chunk
 from .permissions import PermissionEngine
-from .plan import MODE_CYCLE, PLAN_EDIT_TOOLS, ModeReminderKind, plan_mode_reminder_for_turn, with_mode_reminder
+from .plan import (
+    MODE_CYCLE,
+    PLAN_EDIT_TOOLS,
+    ExecutionMode,
+    ModeReminderKind,
+    plan_mode_reminder_for_turn,
+    with_mode_reminder,
+)
 from .usage import Usage
 
 logger = logging.getLogger("mimir")
@@ -54,7 +61,7 @@ class TextDelta:
 @dataclass
 class ToolCall:
     """模型发起的一次工具调用（LangChain 的 tool_call 字典：name / args / id）。"""
-    call: dict
+    call: Mapping[str, Any]
 
 
 @dataclass
@@ -310,7 +317,8 @@ class TurnRunner:
         pending_plan_id: str | None = None
         interrupted, error = False, None
         try:
-            current_mode = getattr(rt, "mode", "default")
+            raw_mode = getattr(rt, "mode", "default")
+            current_mode: ExecutionMode = raw_mode if raw_mode in MODE_CYCLE else "default"
             prev_mode = rt.last_session_mode() if hasattr(rt, "last_session_mode") else "default"
             mode_reminder = plan_mode_reminder_for_turn(current_mode, prev_mode)
             config = rt.run_config()
@@ -345,7 +353,11 @@ class TurnRunner:
                 value = interrupts[0].value or {}
                 if value.get("type") == "question":
                     pending_question_id = str(value.get("id") or "")
-                    answer = self.ask_question(value) if self.allow_questions else None
+                    answer = (
+                        self.ask_question(value)
+                        if self.allow_questions and self.ask_question is not None
+                        else None
+                    )
                     if answer is None:
                         self.cancel()
                         raise TurnCancelled
@@ -467,7 +479,8 @@ class TurnRunner:
         bridge = TurnBridge(self, always_allow)
         if ctx is not None:
             ctx.turn_bridge = bridge
-        interrupted, error = False, None
+        interrupted = False
+        error: Exception | None = None
         recorded = False
         try:
             try:
@@ -575,7 +588,7 @@ class TurnRunner:
             if rewind_notice:
                 message = with_rewind_reminder(message, rewind_notice)  # type: ignore[assignment]
         snapshot = self.rt.take_todo_snapshot()
-        return with_todo_reminder(message, "snapshot", snapshot) if snapshot else message  # type: ignore[return-value]
+        return with_todo_reminder(message, "snapshot", snapshot) if snapshot else message
 
     def _stream(self, payload: Any, config: dict) -> None:
         modes = ["messages", "updates", "custom"] if self.streaming else ["updates", "custom"]

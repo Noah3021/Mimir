@@ -17,14 +17,15 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
+import functools
 import io
 import logging
 import queue
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
-from typing import Any, NamedTuple
+from collections.abc import Awaitable, Callable
+from typing import IO, Any, Literal, NamedTuple, cast
 
 from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.buffer import Buffer
@@ -262,7 +263,7 @@ class _TuiConsole(Console):
 
     def __init__(self, ui: FixedInputUI, **kw: Any):
         self._ui = ui  # 先设置：Console.__init__ 里可能就会读 size
-        super().__init__(file=_AppWriter(ui), **kw)
+        super().__init__(file=cast(IO[str], _AppWriter(ui)), **kw)
 
     @property
     def size(self) -> ConsoleDimensions:
@@ -273,7 +274,7 @@ class _TuiConsole(Console):
     def size(self, new_size: tuple[int, int]) -> None:  # 尺寸始终跟随终端
         pass
 
-    def input(self, prompt: Any = "", **kw: Any) -> str:  # type: ignore[override]
+    def input(self, prompt: Any = "", **kw: Any) -> str:
         real = self._ui.real_console
         return self._ui.run_in_terminal_sync(lambda: real.input(prompt, **kw))
 
@@ -326,7 +327,11 @@ class FixedInputUI:
         self._input = input
         self._output = output
         cs = self.real_console.color_system
-        self.color_system = "truecolor" if cs == "windows" else cs  # 输出经 prompt_toolkit 走 VT 序列
+        self.color_system: Literal["auto", "standard", "256", "truecolor", "windows"] | None = (
+            "truecolor" if cs == "windows" else cast(
+                Literal["auto", "standard", "256", "truecolor", "windows"] | None, cs,
+            )
+        )  # 输出经 prompt_toolkit 走 VT 序列
         self.loop: asyncio.AbstractEventLoop | None = None
         self._started = threading.Event()
         self._ctx: contextvars.Context | None = None
@@ -662,9 +667,10 @@ class FixedInputUI:
 
         threading.Thread(target=read, name="mimir-subagent-view", daemon=True).start()
 
-    def _track(self, task: asyncio.Future) -> None:
-        self._prints.add(task)
-        task.add_done_callback(self._prints.discard)
+    def _track(self, task: Awaitable[Any]) -> None:
+        fut = asyncio.ensure_future(task)
+        self._prints.add(fut)
+        fut.add_done_callback(self._prints.discard)
 
     def _render_ansi(self, renderable: Any, width: int) -> str:
         c = Console(file=io.StringIO(), force_terminal=True, color_system=self.color_system,
@@ -895,9 +901,13 @@ class FixedInputUI:
         if visible < len(items):
             visible = min(visible, height - 1)
         symbols = {"pending": "☐", "in_progress": "◐", "completed": "☑"}
-        lines = [[("class:choice-selected" if item["status"] == "in_progress" else "class:dim",
-                   self._one_line(f"  {symbols[item['status']]} {item['content']}", width))]
-                 for item in items[:visible]]
+        lines: list[StyleAndTextTuples] = [
+            [(
+                "class:choice-selected" if item["status"] == "in_progress" else "class:dim",
+                self._one_line(f"  {symbols[item['status']]} {item['content']}", width),
+            )]
+            for item in items[:visible]
+        ]
         if visible < len(items):
             lines.append([("class:dim", self._one_line(f"  …还有 {len(items) - visible} 项 · /todos 查看", width))])
         return lines
@@ -973,7 +983,7 @@ class FixedInputUI:
             return [[("class:choice-selected", self._one_line(
                 f"{title} · {question.selected + 1}. {options[question.selected]['label']}", width,
             ))]]
-        compact = [[("class:choice-selected", self._one_line(title, width))]]
+        compact: list[StyleAndTextTuples] = [[("class:choice-selected", self._one_line(title, width))]]
         count = min(len(options), height - 1 if height == 2 else height - 2)
         start = min(max(0, question.selected - count // 2), len(options) - count)
         compact.extend(option_line(index, compact=True) for index in range(start, start + count))
@@ -1157,7 +1167,8 @@ class FixedInputUI:
                             ("home", -1000000), ("end", 1000000)):
             @kb.add(key, filter=browsing, eager=True)
             def _(event, amount=amount):
-                self.agent_browser.move(amount)
+                if self.agent_browser is not None:
+                    self.agent_browser.move(amount)
 
         @kb.add("enter", eager=True)
         def _(event):
@@ -1260,7 +1271,7 @@ class FixedInputUI:
             kb.add(key, filter=reviewing_loop & empty, eager=True)(lambda event, idx=idx: self.choose_loop(idx))
 
         questioning = Condition(lambda: self.question is not None)
-        selecting = questioning & empty & Condition(lambda: not self.question.other_input)
+        selecting = questioning & empty & Condition(lambda: self.question is not None and not self.question.other_input)
 
         @kb.add("up", filter=questioning, eager=True)
         def _(event):
@@ -1275,10 +1286,16 @@ class FixedInputUI:
                 lambda event, index=index: self.choose_question(index),
             )
 
-        @kb.add(" ", filter=questioning & empty & Condition(lambda: self.question.value.get("multi_select", False)),
-                eager=True)
+        @kb.add(
+            " ",
+            filter=questioning & empty & Condition(
+                lambda: self.question is not None and bool(self.question.value.get("multi_select", False)),
+            ),
+            eager=True,
+        )
         def _(event):
-            self.choose_question(self.question.selected)
+            if self.question is not None:
+                self.choose_question(self.question.selected)
 
         kb.add("tab", filter=~questioning & ~reviewing_plan & ~reviewing_loop)(generate_completions)
 
@@ -1711,7 +1728,7 @@ class FixedInputUI:
                     self._outstanding -= 1
                     self._cv.notify_all()
                 continue
-            self.call(lambda item=item: self._begin(item))
+            self.call(functools.partial(self._begin, item))
             try:
                 if item.startswith("/"):
                     if self.cli.is_turn_command(item):
@@ -1724,7 +1741,7 @@ class FixedInputUI:
                 logger.exception("处理输入失败：%s", item)
                 self.cli.console.print(f"[red]出错：{type(e).__name__}: {e}[/]", markup=True)
             state = self._footer_state()
-            self.call(lambda state=state: self._end(state))
+            self.call(functools.partial(self._end, state))
             with self._cv:
                 self._outstanding -= 1
                 self._cv.notify_all()

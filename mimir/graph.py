@@ -33,19 +33,16 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
-try:
-    from langgraph.config import get_stream_writer
-except ImportError:  # 旧版 langgraph
-    get_stream_writer = None
-
 from .approval import ApprovalPolicy, requests_unsandboxed, unsandboxed_approved
 from .commands import strip_command_metadata
 from .config import ContextConfig
 from .context import ContextPlan, estimate_message_tokens, estimate_text_tokens, history_budget, plan_context
 from .plan import (
+    MODE_CYCLE,
     PLAN_ALLOWED_TOOLS,
     PLAN_BLOCKED_MESSAGE,
     PLAN_EDIT_TOOLS,
+    ExecutionMode,
     SubmitPlanArgs,
     inject_mode_reminders,
     normalize_plan_decision,
@@ -55,6 +52,12 @@ from .snapshots import inject_rewind_reminders
 from .summary import build_summary_request, split_chunks, summary_block, todo_summary_block
 from .todo import inject_todo_reminders, with_todo_reminder
 from .tool_clearing import clear_boundary, clear_old_tool_outputs
+
+get_stream_writer: Callable[[], Callable[[Any], None]] | None
+try:
+    from langgraph.config import get_stream_writer
+except ImportError:  # 旧版 langgraph
+    get_stream_writer = None
 
 logger = logging.getLogger(__name__)
 
@@ -433,7 +436,7 @@ def _adapt_for_profile(messages: Sequence[BaseMessage], profile: str) -> list[Ba
     return result
 
 
-def context_state(state: dict) -> tuple[str, int, int]:
+def context_state(state: Mapping[str, Any]) -> tuple[str, int, int]:
     """读取压缩状态 (summary, summary_cut, clear_before)；旧会话没有这些字段时取默认值。"""
     return (state.get("summary") or "", int(state.get("summary_cut") or 0), int(state.get("clear_before") or 0))
 
@@ -590,7 +593,7 @@ def build_agent_graph(
             logger.exception("生成对话摘要失败")
             note = f"（另有 {n} 条更早的消息因摘要生成失败而被省略。）"
             new_summary, ok, error = f"{summary}\n\n{note}".strip(), False, f"{type(e).__name__}: {e}"
-        msgs = list(state["messages"])
+        msgs: list[BaseMessage] = list(state["messages"])
         if todos:
             msgs[-1] = with_todo_reminder(msgs[-1], "snapshot", todos)
             update["messages"] = [msgs[-1]]
@@ -609,7 +612,7 @@ def build_agent_graph(
         if cancel_event.is_set():
             return {}
         summary, cut, cb = context_state(state)
-        msgs = state["messages"]
+        msgs: Sequence[BaseMessage] = state["messages"]
         if cb:
             msgs = clear_old_tool_outputs(msgs, cb, min_chars=ctx.clear_min_chars)
         history = _adapt_for_profile(list(msgs)[cut:], profile)
@@ -797,7 +800,7 @@ def build_agent_graph(
                 if key and key != tc["name"]:
                     approval_key = key
 
-            eval_mode = current_mode if current_mode in ("default", "accept-edits", "plan", "auto") else "default"
+            eval_mode: ExecutionMode = current_mode if current_mode in MODE_CYCLE else "default"
             perm = approval.evaluate(
                 tc["name"],
                 tc.get("args") or {},

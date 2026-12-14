@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal, TypeVar
 
 from langchain_core.messages import BaseMessage, HumanMessage
+
+_M = TypeVar("_M", bound=BaseMessage)
 
 TODO_REMINDER_KEY = "mimir_todo_reminder"
 
 
-def with_todo_reminder(message: BaseMessage, kind: Literal["snapshot", "nudge"], todos: Sequence[dict]) -> BaseMessage:
+def with_todo_reminder(message: _M, kind: Literal["snapshot", "nudge"], todos: Sequence[dict]) -> _M:
     """在消息副本上记录当时的清单，保留消息 ID 与其他元数据。"""
     reminder = {"kind": kind, "todos": [dict(item) for item in todos]}
     return message.model_copy(update={"additional_kwargs": {**message.additional_kwargs, TODO_REMINDER_KEY: reminder}})
@@ -42,7 +44,7 @@ def inject_todo_reminders(history: Sequence[BaseMessage]) -> list[BaseMessage]:
             text = render_reminder(reminder)
             before = isinstance(message, HumanMessage)
             if isinstance(message.content, str):
-                content = f"{text}\n\n{message.content}" if before else f"{message.content}\n\n{text}"
+                content: Any = f"{text}\n\n{message.content}" if before else f"{message.content}\n\n{text}"
             else:
                 block = {"type": "text", "text": text}
                 content = [block, *message.content] if before else [*message.content, block]

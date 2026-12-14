@@ -60,7 +60,7 @@ BUILTIN_COMMANDS: frozenset[str] = frozenset({
 _COMMAND_SOURCE_LABELS: dict[str, str] = {
     "user": "用户 (.mimir/commands)",
     "project": "项目 (.mimir/commands)",
-    **SKILL_SOURCE_LABELS,
+    **{str(k): v for k, v in SKILL_SOURCE_LABELS.items()},
 }
 
 
