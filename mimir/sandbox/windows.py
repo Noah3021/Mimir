@@ -22,6 +22,7 @@ _TOKEN_DUPLICATE = 0x0002
 _TOKEN_QUERY = 0x0008
 _TOKEN_ADJUST_DEFAULT = 0x0080
 _DISABLE_MAX_PRIVILEGE = 0x0001
+_LUA_TOKEN = 0x0004
 _WIN_BUILTIN_ADMINISTRATORS_SID = 26
 _SECURITY_MAX_SID_SIZE = 68
 _TOKEN_INTEGRITY_LEVEL = 25
@@ -110,7 +111,8 @@ def _restricted_token(kernel, security) -> Iterator[wintypes.HANDLE]:
         _check(security.CreateWellKnownSid(_WIN_BUILTIN_ADMINISTRATORS_SID, None, admin, ctypes.byref(size)))
         disabled = _SidAndAttributes(ctypes.addressof(admin), 0)
         _check(security.CreateRestrictedToken(
-            source, _DISABLE_MAX_PRIVILEGE, 1, ctypes.byref(disabled), 0, None, 0, None, ctypes.byref(token),
+            source, _DISABLE_MAX_PRIVILEGE | _LUA_TOKEN, 1, ctypes.byref(disabled), 0, None, 0, None,
+            ctypes.byref(token),
         ))
     finally:
         kernel.CloseHandle(source)

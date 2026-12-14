@@ -197,7 +197,7 @@ def test_windows_restricts_admin_and_caps_integrity(monkeypatch, initial):
     available, message = detect_sandbox_backend("win32").available()
     assert available and "尚无文件系统和网络硬隔离" in message
     assert security.CreateWellKnownSid.call_args.args[0] == 26
-    assert security.CreateRestrictedToken.call_args.args[1:3] == (1, 1)
+    assert security.CreateRestrictedToken.call_args.args[1:3] == (5, 1)
     assert level.value == min(initial, 0x2000)
     assert security.SetTokenInformation.called == (initial > 0x2000)
     assert kernel.CloseHandle.call_count == 2
@@ -259,7 +259,8 @@ token = wintypes.HANDLE()
 filtered, size = wintypes.DWORD(), wintypes.DWORD()
 assert security.OpenProcessToken(wintypes.HANDLE(-1), 8, ctypes.byref(token))
 assert security.GetTokenInformation(token, 21, ctypes.byref(filtered), 4, ctypes.byref(size))
-assert filtered.value and os.path.isdir(os.environ['TEMP'])
+assert filtered.value, f'TokenHasRestrictions={filtered.value}'
+assert os.path.isdir(os.environ['TEMP']), f'TEMP={os.environ[\"TEMP\"]!r}'
 print(sys.argv[1], flush=True)
 print('stderr', file=sys.stderr)
 sys.exit(7)

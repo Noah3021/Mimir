@@ -801,7 +801,7 @@ class BackgroundTasks:
         sandbox: ShellSandbox | None = None,
     ) -> BackgroundTaskInfo:
         """创建进程并登记任务，立即返回快照。"""
-        proc = log = task = job_handle = wrapped = None
+        proc = log = task = job_handle = wrapped = ready = None
         try:
             with self._lock:
                 if self._closed:
@@ -818,19 +818,47 @@ class BackgroundTasks:
                     prefix=f"{sanitize_filename_part(call_id)}-{task_id}-", suffix=".log",
                 )
                 wrapped = sandbox.wrap(argv, cwd, env) if sandbox else WrappedCommand(argv, cwd, env)
-                proc, job_handle = wrapped.spawn(merge_stderr=True)
+                started = threading.Event()
+                ready = threading.Event()
+                spawned: list[tuple[subprocess.Popen[bytes], int | None]] = []
+                spawn_error: list[BaseException] = []
+                task_box: list[_BackgroundTask] = []
+
+                def worker() -> None:
+                    # 在采集线程内启动子进程：Linux bubblewrap --die-with-parent 依赖
+                    # PR_SET_PDEATHSIG，绑定的是创建进程的线程而非主进程。
+                    try:
+                        spawned.append(wrapped.spawn(merge_stderr=True))
+                    except BaseException as exc:
+                        spawn_error.append(exc)
+                        started.set()
+                        return
+                    started.set()
+                    ready.wait()
+                    if not task_box:
+                        return
+                    self._collect(task_box[0], wrapped, sandbox)
+
+                thread = threading.Thread(target=worker, daemon=True, name=f"mimir-{task_id}")
+                thread.start()
+                started.wait()
+                if spawn_error:
+                    thread.join(timeout=1)
+                    raise spawn_error[0]
+                proc, job_handle = spawned[0]
                 task = _BackgroundTask(
                     task_id=task_id, command=command, description=description, cwd=cwd,
                     session_id=session_id, call_id=call_id, started_at=time.time(),
                     log_path=Path(log.name), process=proc, log=log, job_handle=job_handle,
-                )
-                task.thread = threading.Thread(
-                    target=self._collect, args=(task, wrapped, sandbox), daemon=True, name=f"mimir-{task_id}",
+                    thread=thread,
                 )
                 self._tasks[task_id] = task
                 self._active.add(task_id)
-                task.thread.start()
+                task_box.append(task)
+                ready.set()
         except BaseException:
+            if ready is not None:
+                ready.set()
             if proc is not None:
                 if job_handle is not None:
                     _terminate_windows_job(job_handle)
