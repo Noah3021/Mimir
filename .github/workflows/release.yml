@@ -144,6 +144,12 @@ jobs:
           if (-not $mcpLine -or -not $mcpLine.Contains("未配置")) {
             throw "doctor 的 MCP 检查行缺失或异常：$mcpLine"
           }
+          $sandboxLine = ($doc -split "`n" | Where-Object { $_ -match "✓\s+Sandbox\b" } | Select-Object -First 1)
+          if (-not $sandboxLine -or -not $sandboxLine.Contains("workspace-write") -or
+              -not $sandboxLine.Contains("Windows Restricted Token") -or -not $sandboxLine.Contains("Job Object") -or
+              -not $sandboxLine.Contains("尚无文件系统和网络硬隔离")) {
+            throw "doctor 的 Windows Sandbox 检查行缺失或异常：$sandboxLine"
+          }
           # 注意：pwsh 的 run 步骤默认用脚本最后一条命令的退出码作为整个 step 的退出码，
           # 所以必须显式 exit 0，否则 doctor 的非零退出码会被当成 step 失败。
           exit 0

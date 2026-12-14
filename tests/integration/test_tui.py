@@ -383,6 +383,7 @@ def test_shift_tab_toggles_approval(cli):
         assert wait_for(lambda: ui.footer_state.approval_enabled is False)
         assert "审批：关闭" in plain(ui._footer_fragments())
         assert "免审批" in ui.hint
+        assert "沙箱外执行仍需单次确认" in ui.hint and "拒绝规则仍生效" in ui.hint
         assert approval.enabled is False
         assert "write_file" in approval.session_allowed  # 关闭时不动“始终允许”
 
@@ -907,8 +908,8 @@ def test_footer_shows_shell_cwd_and_resets_on_new_session(cli, model, workspace)
     assert "Shell:" not in seen["after_new"]
 
 
-def test_background_count_updates_while_idle_and_survives_new_session(cli, model, tmp_path):
-    gate = tmp_path / "finish-background"
+def test_background_count_updates_while_idle_and_survives_new_session(cli, model, workspace):
+    gate = workspace / "finish-background"
     script = (
         "import pathlib, time\n"
         "print('ready', flush=True)\n"
@@ -1259,8 +1260,8 @@ def test_long_web_url_approval_and_call_wrap_without_breaking_input(cli, model, 
 
 
 @pytest.mark.parametrize("interrupt", [False, True], ids=["continue-and-question", "interrupt-shell"])
-def test_live_shell_with_todos_queue_and_narrow_question(cli, model, tmp_path, interrupt):
-    gate = tmp_path / "finish-shell"
+def test_live_shell_with_todos_queue_and_narrow_question(cli, model, workspace, interrupt):
+    gate = workspace / "finish-shell"
     script = (
         "import pathlib, time\n"
         "print('LIVE_SHELL', flush=True)\n"

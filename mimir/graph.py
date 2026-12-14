@@ -38,7 +38,7 @@ try:
 except ImportError:  # 旧版 langgraph
     get_stream_writer = None
 
-from .approval import ApprovalPolicy
+from .approval import ApprovalPolicy, requests_unsandboxed, unsandboxed_approved
 from .commands import strip_command_metadata
 from .config import ContextConfig
 from .context import ContextPlan, estimate_message_tokens, estimate_text_tokens, history_budget, plan_context
@@ -287,15 +287,15 @@ def _to_text(output: Any) -> tuple[str, bool]:
 def _execute_tool_call(
     call: dict,
     tools_by_name: dict[str, BaseTool],
-    decision: tuple[bool, str],
+    decision: tuple[bool, str] | None,
     max_output_chars: int,
 ) -> tuple[ToolMessage, dict | None]:
     """执行一次调用，返回工具消息与成功时的状态更新，状态由调用方统一合并。"""
     from .tools._common import ToolResult, current_tool_call_id, truncate_output
 
     name, call_id = call["name"], call["id"]
-    approved, feedback = decision
-    if not approved:
+    if decision is not None and not decision[0]:
+        feedback = decision[1]
         content = "用户拒绝执行此操作。"
         content += f"用户反馈：{feedback}" if feedback else "请询问用户下一步怎么做，不要重复尝试相同操作。"
         return ToolMessage(content, tool_call_id=call_id, name=name, status="error"), None
@@ -305,6 +305,7 @@ def _execute_tool_call(
 
     state_update = None
     token = current_tool_call_id.set(call_id)
+    approval_token = unsandboxed_approved.set(decision is not None and requests_unsandboxed(name, call["args"]))
     try:
         result = tool.invoke(call["args"])
         output, is_error = _to_text(result)
@@ -317,6 +318,7 @@ def _execute_tool_call(
         logger.exception("工具 %s 执行失败", name)
         output, status = f"工具执行出错：{type(e).__name__}: {e}", "error"
     finally:
+        unsandboxed_approved.reset(approval_token)
         current_tool_call_id.reset(token)
     output = truncate_output(output, max_output_chars)
     return ToolMessage(output, tool_call_id=call_id, name=name, status=status), state_update
@@ -824,6 +826,8 @@ def build_agent_graph(
                 }
                 if approval_key:
                     approval_payload["approval_key"] = approval_key
+                if requests_unsandboxed(name, tc["args"]):
+                    approval_payload["unsandboxed"] = True
                 suggested = approval.suggest_rule(tc["name"], tc.get("args") or {}, approval_key=approval_key)
                 if suggested:
                     approval_payload["suggested_rule"] = suggested
@@ -849,7 +853,7 @@ def build_agent_graph(
             if cancel_event.is_set():
                 return _cancelled_tool_result(call)
             return _execute_tool_call(
-                call, tools_by_name, decisions.get(call["id"], (True, "")), max_tool_output_chars,
+                call, tools_by_name, decisions.get(call["id"]), max_tool_output_chars,
             )
 
         with ThreadPoolExecutor(max_workers=8, thread_name_prefix="mimir-tool") as executor:

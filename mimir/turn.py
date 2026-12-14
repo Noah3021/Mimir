@@ -215,12 +215,15 @@ class TurnBridge:
         with self._approval_lock:
             if self._runner.cancelled:
                 return {"approved": False}, False
+            once = value.get("unsandboxed", False)
             allow_key = str(value.get("approval_key") or value.get("tool") or "")
-            if self._subagent_auto_allowed(value, allow_key):
+            if not once and self._subagent_auto_allowed(value, allow_key):
                 return {"approved": True}, False
             decision, always = self._runner.ask(value)
             if self._runner.cancelled:
                 return {"approved": False}, False
+            if once:
+                return decision, False
             if always and allow_key:
                 self._always_allow.add(allow_key)
                 self._subagent_allowed.add(allow_key)

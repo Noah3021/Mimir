@@ -60,6 +60,8 @@ from .plan import (
     plan_result_text,
 )
 from .providers import protocol_label
+from .sandbox import SANDBOX_MODES, normalize_sandbox_mode
+from .sandbox.status import UNSANDBOXED_WARNING, render_sandbox_status, sandbox_status
 from .select import (
     Cancelled,
     ModelChoiceGroup,
@@ -107,6 +109,7 @@ COMMANDS = [
     ("/mcp [status|tools|reconnect]", "查看 MCP 服务与工具，或重新连接 MCP 服务"),
     ("/plan [on|off|<任务>]", "进入/退出计划模式（只读），或直接以计划模式发起任务"),
     ("/permissions [reload]", "查看生效权限规则与来源，或重新加载三层 settings.yaml"),
+    ("/sandbox [模式]", "查看 Shell 沙箱状态，或切换当前会话的隔离模式"),
     ("/approve on|off", "开启/关闭危险操作确认"),
     ("/config", "查看当前配置"),
     ("/clear", "清屏"),
@@ -385,6 +388,7 @@ class AgentCLI:
                 words.append(f"/mcp tools {st.name}")
                 words.append(f"/mcp reconnect {st.name}")
         words += [f"/think {lv}" for lv in REASONING_LEVELS]
+        words += [f"/sandbox {mode}" for mode in SANDBOX_MODES]
         commands = getattr(self.rt, "commands", None)
         if commands is not None:
             words += commands.slash_names()
@@ -478,10 +482,22 @@ class AgentCLI:
         return self.console.input("[bold cyan]› [/]")
 
     # ---------- 主循环 ----------
+    def _show_sandbox_startup(self, *, single_prompt: bool = False) -> None:
+        if not any(tool.name == "run_shell" for tool in self.rt.tools):
+            return
+        ctx = self.rt.tool_ctx
+        if single_prompt:
+            status, detail, _ = sandbox_status(ctx.sandbox_policy, ctx.sandbox_backend)
+            if status in ("!", "✗"):
+                print(f"Shell 沙箱 · {detail}", file=sys.stderr)
+        else:
+            self.console.print(render_sandbox_status(ctx, enabled=True, brief=True))
+
     def banner(self, hint: str | None = None) -> None:
         c = self.console
         if self.onboarding_complete:
             self.onboarding_complete = False
+            self._show_sandbox_startup()
             return
         c.print()
         c.print(banner_renderable(
@@ -501,6 +517,7 @@ class AgentCLI:
                 "建议安装 Git for Windows：winget install Git.Git",
                 style="yellow",
             ))
+        self._show_sandbox_startup()
         c.print()
 
     def loop(self) -> None:
@@ -749,6 +766,9 @@ class AgentCLI:
         subagent = value.get("subagent")
         source = f" [子智能体: {subagent['agent']} · {subagent['description']}]" if subagent else ""
         body: Any = self._format_args(tool, value.get("args") or {})
+        if value.get("unsandboxed"):
+            return Panel(Group(Text(UNSANDBOXED_WARNING, style="bold red"), body),
+                         title=f"[bold red]需要确认{escape(source)}：{escape(display_tool)}[/]", border_style="red")
         matched_rule = str(value.get("matched_rule") or "").strip()
         if matched_rule:
             matched_source = str(value.get("matched_source") or "").strip()
@@ -761,9 +781,12 @@ class AgentCLI:
         self.printer.end()
         self.console.print(self.approval_panel(value))
         allow_key = str(value.get("approval_key") or value.get("tool") or "该工具")
+        once = value.get("unsandboxed", False)
+        if once and not sys.stdin.isatty():
+            return {"approved": False, "feedback": "沙箱外执行需要在交互终端中确认。"}, False
         suggested = str(value.get("suggested_rule") or "").strip()
         project_part = f"  p=本项目始终允许 {escape(suggested)}" if suggested else ""
-        hint = (
+        hint = "是否允许本次沙箱外执行？ y=允许一次  n=拒绝  其他内容=拒绝并反馈给助手 › " if once else (
             f"[yellow]是否允许？[/] y=允许  n=拒绝  "
             f"a=本次运行始终允许 {escape(allow_key)}{project_part}  其他内容=拒绝并反馈给助手 › "
         )
@@ -774,9 +797,9 @@ class AgentCLI:
                 continue
             if low in ("y", "yes", "是", "允许"):
                 return {"approved": True}, False
-            if low in ("a", "always"):
+            if not once and low in ("a", "always"):
                 return {"approved": True}, True
-            if suggested and low in ("p", "project"):
+            if not once and suggested and low in ("p", "project"):
                 return {"approved": True, "project_rule": suggested}, False
             if low in ("n", "no", "否", "拒绝"):
                 return {"approved": False}, False
@@ -916,6 +939,7 @@ class AgentCLI:
             "/mcp": self.cmd_mcp,
             "/plan": self.cmd_plan,
             "/permissions": self.cmd_permissions,
+            "/sandbox": self.cmd_sandbox,
             "/approve": self.cmd_approve,
             "/config": self.cmd_config,
             "/clear": self.cmd_clear,
@@ -1611,6 +1635,20 @@ class AgentCLI:
         self.printer.mode_changed(target)
         return target
 
+    def cmd_sandbox(self, arg: str) -> None:
+        ctx = self.rt.tool_ctx
+        enabled = any(tool.name == "run_shell" for tool in self.rt.tools)
+        if arg and enabled:
+            if self._runner is not None:
+                self.console.print("[yellow]请等当前轮次结束后再切换沙箱模式[/]")
+                return
+            try:
+                ctx.sandbox_mode = normalize_sandbox_mode(arg.lower())
+            except ValueError:
+                self.console.print(Text(f"用法：/sandbox [{' | '.join(SANDBOX_MODES)}]", style="yellow"))
+                return
+        self.console.print(render_sandbox_status(ctx, enabled=enabled))
+
     def cmd_permissions(self, arg: str) -> None:
         raw = arg.strip().lower()
         if not raw:
@@ -1684,7 +1722,7 @@ class AgentCLI:
             self.console.print("[green]已开启危险操作确认[/]")
         elif a in ("off", "关"):
             self.set_approval(False)
-            self.console.print("[yellow]已关闭危险操作确认，写文件和执行命令将不再询问，请谨慎！[/]")
+            self.console.print("[yellow]已关闭危险操作确认。拒绝规则仍生效，沙箱外执行仍需单次确认。[/]")
         else:
             state = "开启" if self.rt.approval.enabled else "关闭"
             extra = "（当前处于计划模式）" if self.rt.mode == "plan" else ""
@@ -1840,7 +1878,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     g.add_argument("-r", "--resume", metavar="ID", help="恢复指定会话（ID 或 ID 前缀）")
     g.add_argument("--continue", dest="cont", action="store_true", help="继续最近一次会话")
     p.add_argument("-p", "--prompt", help="单次提问，回答后退出")
-    p.add_argument("--yolo", action="store_true", help="跳过所有危险操作确认（慎用）")
+    p.add_argument("--yolo", action="store_true", help="跳过常规审批，沙箱外执行仍需单次确认（慎用）")
     p.add_argument("-V", "--version", action=_VersionAction)
     return p.parse_args(argv)
 
@@ -1928,6 +1966,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 console.print("[yellow]未找到唯一匹配的会话，已开始新会话[/]")
         if args.prompt:
+            cli._show_sandbox_startup(single_prompt=True)
             cli.run_turn(args.prompt)
         else:
             if args.resume or args.cont:

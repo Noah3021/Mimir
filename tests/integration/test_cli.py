@@ -18,6 +18,7 @@ from mimir.agent import AgentRuntime
 from mimir.approval import ApprovalPolicy
 from mimir.cli import AgentCLI, main
 from mimir.config import ConfigError, load_settings
+from mimir.sandbox import LinuxSandboxBackend
 from tests.fakes import ScriptedChatModel, tool_call
 from tests.unit.test_shell_process import _wait_for_file, _wait_pid_dead
 from tests.unit.test_tools_shell import _py_exec
@@ -806,6 +807,21 @@ def test_line_question_supports_multi_select_and_other(app, monkeypatch):
 def test_main_single_prompt(config_file, workspace, capsys):
     assert main(["-c", str(config_file), "-w", str(workspace), "-p", "你好"]) == 0
     assert "来自 m1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("executable", [None, "/usr/bin/bwrap"])
+def test_single_prompt_sandbox_warnings_go_to_stderr(config_file, workspace, monkeypatch, capsys, executable):
+    backend = LinuxSandboxBackend()
+    backend.executable = executable
+    monkeypatch.setattr("mimir.sandbox.status.detect_sandbox_backend", lambda: backend)
+
+    assert main(["-c", str(config_file), "-w", str(workspace), "-p", "你好"]) == 0
+    captured = capsys.readouterr()
+    assert "来自 m1" in captured.out and "Shell 沙箱" not in captured.out
+    if executable is None:
+        assert "未检测到 bubblewrap" in captured.err and "已降级" in captured.err
+    else:
+        assert "Shell 沙箱" not in captured.err
 
 
 def _configure_question(model):

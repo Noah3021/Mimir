@@ -520,6 +520,7 @@ class SubagentRunner:
 
         with run_lock:
             sub_ctx.snapshot_recorder = self.rt.tool_ctx.snapshot_recorder
+            sub_ctx.sandbox_mode = self.rt.tool_ctx.sandbox_mode
             bridge = self.rt.tool_ctx.turn_bridge
             sub_engine = (
                 bridge.subagent_permission_engine

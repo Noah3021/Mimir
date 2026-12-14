@@ -1,6 +1,8 @@
 """公共 fixture。所有测试离线运行：不访问网络，不读取真实的 .env。"""
 from __future__ import annotations
 
+import os
+
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -9,6 +11,29 @@ from mimir.config import ToolsConfig
 from mimir.graph import build_agent_graph
 
 SYSTEM_PROMPT = "你是测试助手。"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _windows_basetemp_acl(tmp_path_factory):
+    """Windows 提权环境下 Python 3.12+ 的 os.mkdir(0o700) 会关闭 DACL 继承并仅授权
+    SYSTEM / Administrators / OWNER RIGHTS（Owner 为 Administrators）。PowerShell 7 启动时
+    会沿父目录规范化路径，需对 pytest-of-* 与 basetemp 一并授予当前用户权限。"""
+    if os.name == "nt":
+        from mimir.sandbox.windows import grant_current_user_directory_access
+
+        basetemp = tmp_path_factory.getbasetemp()
+        if basetemp.parent.name.startswith("pytest-of-"):
+            grant_current_user_directory_access(basetemp.parent)
+        grant_current_user_directory_access(basetemp)
+
+
+@pytest.fixture(autouse=True)
+def _windows_tmp_acl(tmp_path):
+    """pytest 创建每个用例的 tmp_path 时也会传 0o700（关闭继承），需显式授予当前用户可继承权限。"""
+    if os.name == "nt":
+        from mimir.sandbox.windows import grant_current_user_directory_access
+
+        grant_current_user_directory_access(tmp_path)
 
 
 @pytest.fixture(autouse=True)

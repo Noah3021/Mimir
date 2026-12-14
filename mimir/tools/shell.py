@@ -19,6 +19,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -27,8 +28,17 @@ from typing import Annotated, BinaryIO, Literal, TextIO
 from langchain_core.tools import BaseTool, tool
 from pydantic import Field
 
+from ..approval import unsandboxed_approved
 from ..config import ToolsConfig
 from ..permissions import PermissionEngine, build_builtin_deny_rules
+from ..sandbox import (
+    LinuxSandboxBackend,
+    SandboxBackend,
+    SandboxPolicy,
+    WindowsSandboxBackend,
+    WrappedCommand,
+    detect_sandbox_backend,
+)
 from ._common import (
     ToolResult,
     current_tool_call_id,
@@ -667,12 +677,6 @@ def spawn_managed_process(
         raise
 
 
-def _spawn_background_process(
-    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str],
-) -> tuple[subprocess.Popen[bytes], int | None]:
-    return spawn_managed_process(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, merge_stderr=True)
-
-
 def _terminate_windows_job(handle: int) -> None:
     kernel32 = _windows_job_api()
     if not kernel32.TerminateJobObject(handle, 1):
@@ -707,6 +711,34 @@ def terminate_managed_process(proc: subprocess.Popen[bytes], job_handle: int | N
 
 
 @dataclass(frozen=True)
+class ShellSandbox:
+    """命令启动时的沙箱策略，后台任务结束时仍按这份策略诊断。"""
+
+    backend: SandboxBackend
+    workspace: Path
+    policy: SandboxPolicy
+
+    def wrap(self, argv: Sequence[str], cwd: Path, env: Mapping[str, str]) -> WrappedCommand:
+        return self.backend.wrap_command(argv, cwd=cwd, workspace=self.workspace, env=env, policy=self.policy)
+
+    def failure_hint(self, exit_code: int | None, stderr: str) -> str:
+        if not exit_code:
+            return ""
+        denial = self.backend.diagnose_failure(exit_code, stderr)
+        if denial is None or (denial.kind == "network" and self.policy.network):
+            return ""
+        if isinstance(self.backend, WindowsSandboxBackend):
+            restriction = "Windows 受限令牌与代理清理"
+        else:
+            restriction = "允许联网" if self.policy.network else "断网"
+        return (
+            f"[沙箱提示] 该命令可能因当前沙箱策略（{self.policy.mode} / {restriction}）被拦截。"
+            f"检测到 {denial.reason}。若确需访问工作区外路径或网络，可说明原因后以 "
+            "unsandboxed=true 重新调用 run_shell 请求用户授权。\n"
+        )
+
+
+@dataclass(frozen=True)
 class BackgroundTaskInfo:
     """后台任务的只读快照，供工具和界面查询。"""
 
@@ -723,6 +755,7 @@ class BackgroundTaskInfo:
     returncode: int | None
     stop_reason: str
     error: str
+    sandbox_hint: str = ""
 
 
 @dataclass
@@ -746,6 +779,7 @@ class _BackgroundTask:
     returncode: int | None = None
     stop_reason: str = ""
     error: str = ""
+    sandbox_hint: str = ""
     thread: threading.Thread | None = None
     finished: threading.Event = field(default_factory=threading.Event)
 
@@ -764,9 +798,10 @@ class BackgroundTasks:
     def start(
         self, argv: Sequence[str], *, command: str, cwd: Path, env: Mapping[str, str],
         session_id: str, call_id: str, output_dir: Path, description: str = "",
+        sandbox: ShellSandbox | None = None,
     ) -> BackgroundTaskInfo:
         """创建进程并登记任务，立即返回快照。"""
-        proc = log = task = job_handle = None
+        proc = log = task = job_handle = wrapped = ready = None
         try:
             with self._lock:
                 if self._closed:
@@ -782,17 +817,48 @@ class BackgroundTasks:
                     mode="w", encoding="utf-8", newline="", delete=False, dir=directory,
                     prefix=f"{sanitize_filename_part(call_id)}-{task_id}-", suffix=".log",
                 )
-                proc, job_handle = _spawn_background_process(argv, cwd=cwd, env=env)
+                wrapped = sandbox.wrap(argv, cwd, env) if sandbox else WrappedCommand(argv, cwd, env)
+                started = threading.Event()
+                ready = threading.Event()
+                spawned: list[tuple[subprocess.Popen[bytes], int | None]] = []
+                spawn_error: list[BaseException] = []
+                task_box: list[_BackgroundTask] = []
+
+                def worker() -> None:
+                    # 在采集线程内启动子进程：Linux bubblewrap --die-with-parent 依赖
+                    # PR_SET_PDEATHSIG，绑定的是创建进程的线程而非主进程。
+                    try:
+                        spawned.append(wrapped.spawn(merge_stderr=True))
+                    except BaseException as exc:
+                        spawn_error.append(exc)
+                        started.set()
+                        return
+                    started.set()
+                    ready.wait()
+                    if not task_box:
+                        return
+                    self._collect(task_box[0], wrapped, sandbox)
+
+                thread = threading.Thread(target=worker, daemon=True, name=f"mimir-{task_id}")
+                thread.start()
+                started.wait()
+                if spawn_error:
+                    thread.join(timeout=1)
+                    raise spawn_error[0]
+                proc, job_handle = spawned[0]
                 task = _BackgroundTask(
                     task_id=task_id, command=command, description=description, cwd=cwd,
                     session_id=session_id, call_id=call_id, started_at=time.time(),
                     log_path=Path(log.name), process=proc, log=log, job_handle=job_handle,
+                    thread=thread,
                 )
-                task.thread = threading.Thread(target=self._collect, args=(task,), daemon=True, name=f"mimir-{task_id}")
                 self._tasks[task_id] = task
                 self._active.add(task_id)
-                task.thread.start()
+                task_box.append(task)
+                ready.set()
         except BaseException:
+            if ready is not None:
+                ready.set()
             if proc is not None:
                 if job_handle is not None:
                     _terminate_windows_job(job_handle)
@@ -808,6 +874,8 @@ class BackgroundTasks:
                     proc.stdout.close()
             if job_handle is not None:
                 _close_windows_job(job_handle)
+            if wrapped is not None:
+                wrapped.close()
             if log is not None:
                 log.close()
                 Path(log.name).unlink(missing_ok=True)
@@ -838,7 +906,7 @@ class BackgroundTasks:
             if kept:
                 task.chunks.appendleft(kept)
 
-    def _collect(self, task: _BackgroundTask) -> None:
+    def _collect(self, task: _BackgroundTask, wrapped: WrappedCommand, sandbox: ShellSandbox | None) -> None:
         cleaner = _AnsiStripper()
 
         def receive(raw: bytes, text: str) -> None:
@@ -852,6 +920,9 @@ class BackgroundTasks:
         try:
             _read_process_output(task.process.stdout, receive)
             task.process.wait()
+            if sandbox and task.process.returncode and not task.stop_reason:
+                output = b"".join(task.chunks).decode("utf-8", errors="replace")
+                task.sandbox_hint = sandbox.failure_hint(task.process.returncode, output)
         except Exception as exc:
             with task.lock:
                 task.error = f"采集后台输出失败：{exc}"
@@ -867,6 +938,7 @@ class BackgroundTasks:
                 if task.job_handle is not None:
                     _close_windows_job(task.job_handle)
                     task.job_handle = None
+                wrapped.close()
                 task.returncode = task.process.returncode
                 self._active.discard(task.task_id)
                 task.finished.set()
@@ -885,7 +957,7 @@ class BackgroundTasks:
             cwd=task.cwd, session_id=task.session_id, call_id=task.call_id,
             started_at=task.started_at, log_path=task.log_path, pid=task.process.pid,
             running=not task.finished.is_set(), returncode=task.returncode,
-            stop_reason=task.stop_reason, error=task.error,
+            stop_reason=task.stop_reason, error=task.error, sandbox_hint=task.sandbox_hint,
         )
 
     def _info(self, task: _BackgroundTask) -> BackgroundTaskInfo:
@@ -979,14 +1051,15 @@ def format_background_output(
         parts.append(f"错误：{info.error}")
     parts.append(text or "（暂无新增输出）")
     note = f"\n完整输出已保存到 {info.log_path.as_posix()}"
-    limit = max(0, int(limit))
-    if len(note) >= limit:
-        content = truncate_output(note, limit)
+    hint = info.sandbox_hint if not info.running and not info.stop_reason else ""
+    remaining = max(0, limit - len(hint))
+    if len(note) >= remaining:
+        content = truncate_output(note, remaining)
     else:
-        budget = limit - len(note)
+        budget = remaining - len(note)
         content = truncate_output("\n".join(parts), budget, keep="head_tail")[:budget] + note
     failed = bool(info.error or (not info.running and info.returncode and not info.stop_reason))
-    return ToolResult(content, is_error=failed)
+    return ToolResult((hint + content)[:limit], is_error=failed)
 
 
 @dataclass
@@ -1057,11 +1130,23 @@ def run_process(
     cancel_event: threading.Event | None = None,
     on_output: Callable[[str], None] | None = None,
     max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
+    sandbox: ShellSandbox | None = None,
 ) -> ProcessResult:
     """启动独立进程组执行 argv，双线程读 stdout/stderr 防死锁，支持超时、取消中断与实时输出合并。"""
     started = time.monotonic()
-    proc = _spawn_process(argv, cwd=cwd, env=env)
+    wrapped = sandbox.wrap(argv, cwd, env) if sandbox else WrappedCommand(argv, cwd, env)
+    with closing(wrapped):
+        proc, job_handle = wrapped.spawn()
+        return _collect_foreground(
+            proc, job_handle, started=started, timeout=timeout, cancel_event=cancel_event,
+            on_output=on_output, max_capture_bytes=max_capture_bytes,
+        )
 
+
+def _collect_foreground(
+    proc: subprocess.Popen[bytes], job_handle: int | None, *, started: float, timeout: float,
+    cancel_event: threading.Event | None, on_output: Callable[[str], None] | None, max_capture_bytes: int,
+) -> ProcessResult:
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     truncated_flag = [False]
@@ -1121,14 +1206,12 @@ def run_process(
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
-                kill_process_tree(proc)
                 break
             if proc.poll() is not None:
                 break
             now = time.monotonic()
             if now >= deadline:
                 timed_out = True
-                kill_process_tree(proc)
                 break
             flush_emit(force=False)
             step = min(0.05, max(0.005, deadline - now))
@@ -1140,10 +1223,11 @@ def run_process(
                     break
                 except subprocess.TimeoutExpired:
                     pass
-    except KeyboardInterrupt:
-        kill_process_tree(proc)
-        raise
     finally:
+        if proc.poll() is None:
+            terminate_managed_process(proc, job_handle)
+        elif job_handle is not None:
+            _close_windows_job(job_handle)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         for s in (proc.stdout, proc.stderr):
@@ -1152,11 +1236,6 @@ def run_process(
                     s.close()
                 except (OSError, ValueError):
                     pass
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
 
     flush_emit(force=True)
     return ProcessResult(
@@ -1273,31 +1352,52 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
         timeout: Annotated[int, Field(description="超时时间（秒）")] = cfg.shell_timeout,
         description: Annotated[str, Field(description="一句话说明这条命令要做什么（显示给用户）")] = "",
         run_in_background: Annotated[bool, Field(description="是否后台运行：立即返回任务 ID，用 shell_output 查看输出、kill_shell 结束；timeout 只用于前台")] = False,  # noqa: E501
-    ) -> str:
+        unsandboxed: Annotated[bool, Field(
+            strict=True, description="请求用户单次授权在沙箱外执行，需在 description 中说明原因",
+        )] = False,
+    ) -> str | ToolResult:
         """执行非交互式 shell 命令。前台等待结束并返回退出码、耗时和输出；开发服务器等常驻命令请设置 run_in_background=true，任务在 Mimir 退出时结束。"""  # noqa: E501
         if ctx.is_subagent and run_in_background:
             return ToolResult("错误：子智能体不支持后台运行命令（run_in_background=true），"
                               "请改为前台执行或交由主智能体启动。", is_error=True)
-        _ = description  # 供调用行和审批面板展示给用户，不影响命令执行
-        deny_engine = ctx.permission_engine if ctx.permission_engine is not None else fallback_deny_engine
-        denied = deny_engine.check_shell_deny(command)
+        engine = ctx.permission_engine if ctx.permission_engine is not None else fallback_deny_engine
+        denied = engine.check_shell_deny(command)
         if denied is not None:
             return fail(f"命令{denied.reason}，已拒绝执行。请换一种不包含受禁写法的方案，或请用户手动执行。")
+        if unsandboxed and not unsandboxed_approved.get():
+            return fail("沙箱外执行需要用户单次授权，未执行命令。")
+        if run_in_background and ctx.cancel_event.is_set():
+            return fail("操作已被用户中断，未启动后台任务")
+        if run_in_background and cfg.shell_output_dir is None:
+            return fail("后台任务需要日志目录，请配置 tools.shell.output_dir")
+
+        cwd, pre_notice = session.current_cwd()
+        policy = ctx.sandbox_policy
+        sandbox = None
+        if not unsandboxed and policy.mode != "danger-full-access":
+            if ctx.sandbox_backend is None:
+                try:
+                    ctx.sandbox_backend = detect_sandbox_backend(env_passthrough=cfg.shell_env_passthrough)
+                except RuntimeError as exc:
+                    return fail(str(exc))
+            backend = ctx.sandbox_backend
+            if isinstance(backend, LinuxSandboxBackend) and not backend.executable:
+                warning = backend.available()[1]
+                logger.warning(warning)
+                pre_notice = f"{pre_notice}；{warning}" if pre_notice else warning
+            else:
+                sandbox = ShellSandbox(backend, cfg.workspace, policy)
+
         if ctx.snapshot_recorder is not None:
             ctx.snapshot_recorder.mark_shell_used()
-        cwd, pre_notice = session.current_cwd()
         call_id = current_tool_call_id.get() or f"call-{uuid.uuid4().hex[:8]}"
         if run_in_background:
-            if ctx.cancel_event.is_set():
-                return fail("操作已被用户中断，未启动后台任务")
-            if cfg.shell_output_dir is None:
-                return fail("后台任务需要日志目录，请配置 tools.shell.output_dir")
             try:
                 info = background.start(
                     spec.build_argv(command, track_cwd=False), command=command, cwd=cwd,
                     env=build_child_env(passthrough=cfg.shell_env_passthrough),
                     session_id=ctx.session_id, call_id=call_id, output_dir=cfg.shell_output_dir,
-                    description=description,
+                    description=description, sandbox=sandbox,
                 )
             except (OSError, ValueError, RuntimeError) as exc:
                 return fail(str(exc))
@@ -1308,7 +1408,7 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
             return text
 
         timeout = max(1, min(int(timeout), 600))
-        track_cwd = spec.kind != "cmd"
+        track_cwd = spec.kind != "cmd" and not (sandbox and policy.mode == "read-only")
         cwd_file: Path | None = None
         if track_cwd:
             fd, raw_path = tempfile.mkstemp(prefix="mimir-cwd-", suffix=".txt")
@@ -1332,9 +1432,12 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
                 timeout=timeout,
                 cancel_event=ctx.cancel_event,
                 on_output=on_output,
+                sandbox=sandbox,
             )
             if track_cwd and not res.timed_out and not res.cancelled and cwd_file is not None:
                 post_notice = session.update_from_file(cwd_file)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return fail(f"Shell 执行失败：{exc}")
         finally:
             if cwd_file is not None:
                 try:
@@ -1395,7 +1498,11 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
             parts.append("（注意：单流输出超过 10 MB 采集上限，超出部分已丢弃）")
         for n in notices:
             parts.append(f"提示：{n}")
-        return truncate_output("\n".join(parts), limit, keep="head_tail", spill_to=spill_path)
+        hint = sandbox.failure_hint(res.returncode, err) if sandbox else ""
+        content = truncate_output("\n".join(parts), max(0, limit - len(hint)), keep="head_tail", spill_to=spill_path)
+        if hint:
+            return ToolResult((hint + content)[:limit], is_error=True)
+        return content
 
     @tool
     def shell_output(
@@ -1419,7 +1526,7 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
             return fail(str(exc))
 
     cd_rule = (
-        "工作目录（cd）会在多次 run_shell 调用间保持，但不能离开工作区；"
+        "工作目录（cd）会在多次 run_shell 调用间保持（只读沙箱除外），但不能离开工作区；"
         "不保持环境变量、函数和别名。文件与搜索工具的相对路径始终相对工作区根目录，不受此影响。"
         if spec.kind != "cmd"
         else "不保持工作目录，也不保持环境变量、函数和别名。"

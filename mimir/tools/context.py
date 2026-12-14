@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from ..sandbox import SandboxMode, SandboxPolicy
 from .file_tracker import FileTracker
 
 if TYPE_CHECKING:
     from ..permissions import PermissionEngine
+    from ..sandbox import SandboxBackend
     from ..snapshots import TurnSnapshotRecorder
     from ..turn import TurnBridge
     from .shell import BackgroundTasks, ShellSession, ShellSpec
@@ -66,6 +68,8 @@ class ToolContext:
     # Shell 会话状态（工作目录保持）与检测到的 ShellSpec
     shell: ShellSession | None = None
     shell_spec: ShellSpec | None = None
+    sandbox_backend: SandboxBackend | None = None
+    sandbox_mode: SandboxMode | None = None
     # 后台任务属于整个运行时，切换会话时保留
     background: BackgroundTasks | None = None
     # 网页缓存属于整个运行时，/new 和 /resume 不清空
@@ -75,9 +79,16 @@ class ToolContext:
     # 权限规则引擎：由 AgentRuntime 挂载，供 run_shell 等工具作为纵深防御兜底检查
     permission_engine: PermissionEngine | None = None
 
+    @property
+    def sandbox_policy(self) -> SandboxPolicy:
+        """会话只覆盖模式，网络和目录范围始终取自当前配置快照。"""
+        policy = self.permission_engine.sandbox_policy if self.permission_engine is not None else SandboxPolicy()
+        return replace(policy, mode=self.sandbox_mode) if self.sandbox_mode is not None else policy
+
     def reset_session(self) -> None:
         """/new、/resume 时调用：清空和具体会话绑定的状态。恢复会话后磁盘内容可能早已变化。"""
         self.files.clear()
         self.snapshot_recorder = None
+        self.sandbox_mode = None
         if self.shell is not None:
             self.shell.reset()
