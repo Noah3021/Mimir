@@ -13,14 +13,15 @@ from mimir.graph import build_agent_graph
 SYSTEM_PROMPT = "你是测试助手。"
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _windows_tmp_acl(tmp_path_factory):
-    """Windows 提权环境下 pytest 用 0o700 创建临时目录时仅授权 SYSTEM / Administrators / OWNER RIGHTS；
-    受限令牌禁用 Administrators 后子进程无法访问工作区，需在会话根临时目录上授予当前用户可继承权限。"""
+@pytest.fixture(autouse=True)
+def _windows_tmp_acl(tmp_path):
+    """Windows 提权环境下 Python 3.12+ 的 os.mkdir(0o700) 会关闭 DACL 继承并仅授权
+    SYSTEM / Administrators / OWNER RIGHTS（Owner 为 Administrators）；pytest 创建每个
+    用例的 tmp_path 时都会传 0o700，导致受限令牌禁用 Administrators 后无法访问工作区。"""
     if os.name == "nt":
         from mimir.sandbox.windows import grant_current_user_directory_access
 
-        grant_current_user_directory_access(tmp_path_factory.getbasetemp())
+        grant_current_user_directory_access(tmp_path)
 
 
 @pytest.fixture(autouse=True)
