@@ -21,12 +21,26 @@ _TOKEN_ASSIGN_PRIMARY = 0x0001
 _TOKEN_DUPLICATE = 0x0002
 _TOKEN_QUERY = 0x0008
 _TOKEN_ADJUST_DEFAULT = 0x0080
+_WRITE_DAC = 0x00040000
 _DISABLE_MAX_PRIVILEGE = 0x0001
 _LUA_TOKEN = 0x0004
+_WIN_LOCAL_SYSTEM_SID = 22
 _WIN_BUILTIN_ADMINISTRATORS_SID = 26
 _SECURITY_MAX_SID_SIZE = 68
+_TOKEN_USER = 1
+_TOKEN_OWNER = 4
+_TOKEN_DEFAULT_DACL = 6
 _TOKEN_INTEGRITY_LEVEL = 25
 _MEDIUM_RID = 0x2000
+_ACL_REVISION = 2
+_ACL_BUFFER_SIZE = 256
+_GENERIC_ALL = 0x10000000
+_FILE_ALL_ACCESS = 0x001F01FF
+_OBJECT_AND_CONTAINER_INHERIT = 0x0003
+_SE_FILE_OBJECT = 1
+_SE_KERNEL_OBJECT = 6
+_DACL_SECURITY_INFORMATION = 0x00000004
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 _STARTF_USESTDHANDLES = 0x0100
 _CREATE_UNICODE_ENVIRONMENT = 0x0400
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
@@ -77,6 +91,12 @@ def _windows_api():
     security.GetSidSubAuthority.argtypes = (ptr, dword)
     security.GetSidSubAuthority.restype = ctypes.POINTER(dword)
     security.SetTokenInformation.argtypes = (handle, dword, ptr, dword)
+    security.InitializeAcl.argtypes = (ptr, dword, dword)
+    security.AddAccessAllowedAceEx.argtypes = (ptr, dword, dword, dword, ptr)
+    security.SetSecurityInfo.argtypes = (handle, dword, dword, ptr, ptr, ptr, ptr)
+    security.SetSecurityInfo.restype = dword
+    security.SetNamedSecurityInfoW.argtypes = (wintypes.LPWSTR, dword, dword, ptr, ptr, ptr, ptr)
+    security.SetNamedSecurityInfoW.restype = dword
     security.CreateProcessAsUserW.argtypes = (
         handle, wintypes.LPCWSTR, wintypes.LPWSTR, ptr, ptr, wintypes.BOOL, dword, ptr, wintypes.LPCWSTR,
         ctypes.POINTER(_StartupInfoEx), ctypes.POINTER(_ProcessInformation),
@@ -87,6 +107,80 @@ def _windows_api():
 def _check(result: int) -> None:
     if not result:
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _check_error_code(code: int) -> None:
+    if code:
+        raise ctypes.WinError(code)
+
+
+def _well_known_sid(security, sid_type: int):
+    sid = ctypes.create_string_buffer(_SECURITY_MAX_SID_SIZE)
+    size = wintypes.DWORD(len(sid))
+    _check(security.CreateWellKnownSid(sid_type, None, sid, ctypes.byref(size)))
+    return sid
+
+
+def _build_acl(security, sids: Sequence[int], *, access_mask: int, ace_flags: int = 0):
+    acl = ctypes.create_string_buffer(_ACL_BUFFER_SIZE)
+    _check(security.InitializeAcl(acl, len(acl), _ACL_REVISION))
+    for sid in sids:
+        _check(security.AddAccessAllowedAceEx(acl, _ACL_REVISION, ace_flags, access_mask, sid))
+    return acl
+
+
+def _token_user_sid(security, token: wintypes.HANDLE):
+    user = ctypes.create_string_buffer(ctypes.sizeof(_SidAndAttributes) + _SECURITY_MAX_SID_SIZE)
+    size = wintypes.DWORD()
+    _check(security.GetTokenInformation(token, _TOKEN_USER, user, len(user), ctypes.byref(size)))
+    return user, _SidAndAttributes.from_buffer(user).Sid
+
+
+def _configure_token_security(security, token: wintypes.HANDLE, admin_sid) -> None:
+    """在提权管理员环境下同步修正 Owner、DefaultDacl 与令牌自身 DACL，
+    避免禁用 Administrators 后子进程无法访问自身句柄或管道。"""
+    user_buf, user_sid = _token_user_sid(security, token)
+    system_sid = _well_known_sid(security, _WIN_LOCAL_SYSTEM_SID)
+    owner = wintypes.LPVOID(user_sid)
+    _check(security.SetTokenInformation(token, _TOKEN_OWNER, ctypes.byref(owner), ctypes.sizeof(owner)))
+    acl = _build_acl(
+        security,
+        (user_sid, ctypes.addressof(system_sid), ctypes.addressof(admin_sid)),
+        access_mask=_GENERIC_ALL,
+    )
+    dacl = wintypes.LPVOID(ctypes.addressof(acl))
+    _check(security.SetTokenInformation(token, _TOKEN_DEFAULT_DACL, ctypes.byref(dacl), ctypes.sizeof(dacl)))
+    _check_error_code(security.SetSecurityInfo(
+        token, _SE_KERNEL_OBJECT, _DACL_SECURITY_INFORMATION, None, None, acl, None,
+    ))
+    del user_buf
+
+
+def grant_current_user_directory_access(path: str | Path) -> None:
+    """将目录保护型 DACL 显式授予当前用户、SYSTEM 与 Administrators（可继承），
+    解决提权进程下 Python 0o700 仅授予 OWNER RIGHTS（Administrators）导致受限令牌无法访问的问题。"""
+    kernel, security = _windows_api()
+    source = wintypes.HANDLE()
+    _check(security.OpenProcessToken(wintypes.HANDLE(-1), _TOKEN_QUERY, ctypes.byref(source)))
+    try:
+        user_buf, user_sid = _token_user_sid(security, source)
+        system_sid = _well_known_sid(security, _WIN_LOCAL_SYSTEM_SID)
+        admin_sid = _well_known_sid(security, _WIN_BUILTIN_ADMINISTRATORS_SID)
+        acl = _build_acl(
+            security,
+            (user_sid, ctypes.addressof(system_sid), ctypes.addressof(admin_sid)),
+            access_mask=_FILE_ALL_ACCESS,
+            ace_flags=_OBJECT_AND_CONTAINER_INHERIT,
+        )
+        _check_error_code(security.SetNamedSecurityInfoW(
+            str(path),
+            _SE_FILE_OBJECT,
+            _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+            None, None, acl, None,
+        ))
+        del user_buf
+    finally:
+        kernel.CloseHandle(source)
 
 
 def _limit_integrity(security, token: wintypes.HANDLE) -> None:
@@ -103,12 +197,10 @@ def _limit_integrity(security, token: wintypes.HANDLE) -> None:
 def _restricted_token(kernel, security) -> Iterator[wintypes.HANDLE]:
     source = wintypes.HANDLE()
     token = wintypes.HANDLE()
-    access = _TOKEN_ASSIGN_PRIMARY | _TOKEN_DUPLICATE | _TOKEN_QUERY | _TOKEN_ADJUST_DEFAULT
+    access = _TOKEN_ASSIGN_PRIMARY | _TOKEN_DUPLICATE | _TOKEN_QUERY | _TOKEN_ADJUST_DEFAULT | _WRITE_DAC
     _check(security.OpenProcessToken(wintypes.HANDLE(-1), access, ctypes.byref(source)))
     try:
-        admin = ctypes.create_string_buffer(_SECURITY_MAX_SID_SIZE)
-        size = wintypes.DWORD(len(admin))
-        _check(security.CreateWellKnownSid(_WIN_BUILTIN_ADMINISTRATORS_SID, None, admin, ctypes.byref(size)))
+        admin = _well_known_sid(security, _WIN_BUILTIN_ADMINISTRATORS_SID)
         disabled = _SidAndAttributes(ctypes.addressof(admin), 0)
         _check(security.CreateRestrictedToken(
             source, _DISABLE_MAX_PRIVILEGE | _LUA_TOKEN, 1, ctypes.byref(disabled), 0, None, 0, None,
@@ -117,6 +209,7 @@ def _restricted_token(kernel, security) -> Iterator[wintypes.HANDLE]:
     finally:
         kernel.CloseHandle(source)
     try:
+        _configure_token_security(security, token, admin)
         _limit_integrity(security, token)
         yield token
     finally:
@@ -218,5 +311,11 @@ class WindowsSandboxBackend(SandboxBackend):
         removed = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "TEMP", "TMP", "TMPDIR"}
         child_env = {key: value for key, value in command.env.items() if key.upper() not in removed}
         temporary = tempfile.TemporaryDirectory(prefix="mimir-shell-")
+        if os.name == "nt":
+            try:
+                grant_current_user_directory_access(temporary.name)
+            except BaseException:
+                temporary.cleanup()
+                raise
         child_env.update(TEMP=temporary.name, TMP=temporary.name, TMPDIR=temporary.name)
         return _RestrictedCommand(command.argv, command.cwd, child_env, temporary)

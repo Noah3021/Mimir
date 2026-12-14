@@ -1,6 +1,8 @@
 """公共 fixture。所有测试离线运行：不访问网络，不读取真实的 .env。"""
 from __future__ import annotations
 
+import os
+
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -9,6 +11,16 @@ from mimir.config import ToolsConfig
 from mimir.graph import build_agent_graph
 
 SYSTEM_PROMPT = "你是测试助手。"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _windows_tmp_acl(tmp_path_factory):
+    """Windows 提权环境下 pytest 用 0o700 创建临时目录时仅授权 SYSTEM / Administrators / OWNER RIGHTS；
+    受限令牌禁用 Administrators 后子进程无法访问工作区，需在会话根临时目录上授予当前用户可继承权限。"""
+    if os.name == "nt":
+        from mimir.sandbox.windows import grant_current_user_directory_access
+
+        grant_current_user_directory_access(tmp_path_factory.getbasetemp())
 
 
 @pytest.fixture(autouse=True)

@@ -191,20 +191,26 @@ def test_windows_token_unavailable(monkeypatch):
 @pytest.mark.parametrize("initial", [0x1000, 0x2000, 0x3000])
 def test_windows_restricts_admin_and_caps_integrity(monkeypatch, initial):
     kernel, security = Mock(), Mock()
+    security.SetSecurityInfo.return_value = 0
     monkeypatch.setattr(windows, "_windows_api", lambda: (kernel, security))
     level = wintypes.DWORD(initial)
     security.GetSidSubAuthority.return_value = ctypes.pointer(level)
     available, message = detect_sandbox_backend("win32").available()
     assert available and "尚无文件系统和网络硬隔离" in message
-    assert security.CreateWellKnownSid.call_args.args[0] == 26
+    sid_types = [call.args[0] for call in security.CreateWellKnownSid.call_args_list]
+    assert sid_types == [26, 22]
     assert security.CreateRestrictedToken.call_args.args[1:3] == (5, 1)
     assert level.value == min(initial, 0x2000)
-    assert security.SetTokenInformation.called == (initial > 0x2000)
+    token_classes = [call.args[1] for call in security.SetTokenInformation.call_args_list]
+    expected_classes = [4, 6, 25] if initial > 0x2000 else [4, 6]
+    assert token_classes == expected_classes
+    security.SetSecurityInfo.assert_called_once()
     assert kernel.CloseHandle.call_count == 2
 
 
 def test_windows_launch_passes_job_and_only_standard_handles(monkeypatch):
     kernel, security = Mock(), Mock()
+    security.SetSecurityInfo.return_value = 0
     monkeypatch.setattr(windows, "_windows_api", lambda: (kernel, security))
     security.GetSidSubAuthority.return_value = ctypes.pointer(wintypes.DWORD(0x2000))
 
