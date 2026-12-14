@@ -46,7 +46,7 @@ class SessionStore:
         self.lock = threading.RLock()
         self.checkpointer = SqliteSaver(self.conn)
         # delete() 持锁调用 checkpointer；它的游标也取同一把锁，因此必须可重入。
-        self.checkpointer.lock = self.lock
+        self.checkpointer.lock = self.lock  # type: ignore[assignment]
         with self.lock:
             self.checkpointer.setup()
             self.conn.execute(
@@ -118,15 +118,6 @@ class SessionStore:
                 (thread_id, title, model, now, now),
             )
             self.conn.commit()
-
-    def list(self, limit: int = 20) -> list[SessionInfo]:
-        with self.lock:
-            rows = self.conn.execute(
-                "SELECT thread_id, title, model, created_at, updated_at FROM agent_sessions "
-                "ORDER BY updated_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        return [SessionInfo(*r) for r in rows]
 
     def find(self, key: str) -> list[SessionInfo]:
         """按 ID 或 ID 前缀查找。"""
@@ -398,6 +389,15 @@ class SessionStore:
             self.conn.execute("DELETE FROM subagent_runs WHERE parent_thread_id = ?", (thread_id,))
             self.conn.execute("DELETE FROM agent_sessions WHERE thread_id = ?", (thread_id,))
             self.conn.commit()
+
+    def list(self, limit: int = 20) -> list[SessionInfo]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT thread_id, title, model, created_at, updated_at FROM agent_sessions "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [SessionInfo(*r) for r in rows]
 
     def close(self) -> None:
         try:

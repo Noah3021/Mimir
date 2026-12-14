@@ -5,7 +5,7 @@ import argparse
 import json
 import logging
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -156,7 +156,7 @@ class bullet:  # noqa: N801 —— 用起来像函数：bullet(Markdown(...))
 _BRIEF_KEYS = ("command", "path", "pattern", "query", "url", "expression")
 
 
-def tool_call_text(tc: dict) -> Text:
+def tool_call_text(tc: Mapping[str, Any]) -> Text:
     """一次工具调用：● run_shell(git status)  查看仓库状态"""
     args = tc.get("args") or {}
     brief = None
@@ -254,7 +254,8 @@ class StreamPrinter:
                              transient=True, vertical_overflow="crop")
             self.live.start()
         self.buf += s
-        self.live.update(_Tail(self._render()))
+        if self.live is not None:
+            self.live.update(_Tail(self._render()))
 
     def tool_output(self, call_id: str, text: str) -> None:
         """逐行输入退回模式下不展示工具实时输出（TUI 的 DynamicPrinter 会覆盖此方法）。"""
@@ -313,7 +314,7 @@ class AgentCLI:
         self.rt = runtime
         self.console = console
         self.settings: Settings = runtime.settings
-        self.printer = StreamPrinter(console, self.settings.cli.show_reasoning)
+        self.printer: Any = StreamPrinter(console, self.settings.cli.show_reasoning)
         self.listing: list = []  # 最近一次 /sessions 的结果，用于按序号恢复
         self._status = ""  # 输入框下方的状态栏，每次等待输入前刷新
         self._runner: TurnRunner | None = None  # 正在执行的一轮对话
@@ -1131,7 +1132,7 @@ class AgentCLI:
                 return
             allow_conflicts = True
         try:
-            cp, _, result = self.rt.undo_last_file_turn(allow_conflicts=allow_conflicts)
+            cp, _plan, result = self.rt.undo_last_file_turn(allow_conflicts=allow_conflicts)
         except SnapshotError as e:
             self.console.print(Text(str(e), style="red"))
             return
@@ -1929,7 +1930,9 @@ def main(argv: list[str] | None = None) -> int:
     if sys.platform == "win32":
         for stream in (sys.stdout, sys.stderr):
             try:
-                stream.reconfigure(encoding="utf-8")
+                reconfigure = getattr(stream, "reconfigure", None)
+                if callable(reconfigure):
+                    reconfigure(encoding="utf-8")
             except Exception:
                 pass
     argv = sys.argv[1:] if argv is None else list(argv)

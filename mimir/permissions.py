@@ -344,7 +344,7 @@ def load_permissions_settings(
         if raw_mode is not None and str(raw_mode).strip() != "":
             mode_str = str(raw_mode).strip()
             if mode_str in PERMISSION_MODES:
-                default_mode = mode_str  # type: ignore[assignment]
+                default_mode = mode_str
             else:
                 msg = (
                     f"权限配置 {path} 中 permissions.default_mode={mode_str!r} 无效"
@@ -353,7 +353,8 @@ def load_permissions_settings(
                 logger.warning(msg)
                 warnings.append(msg)
 
-        for decision in ("allow", "ask", "deny"):
+        decisions: tuple[Decision, ...] = ("allow", "ask", "deny")
+        for decision in decisions:
             entries = perm_section.get(decision)
             if entries is None:
                 continue

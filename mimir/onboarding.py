@@ -162,7 +162,7 @@ class Prompter:
     def secret(self, prompt: str) -> str:
         text = f"{prompt}："
         kw_name = "is_" + "password"  # 拆开拼接，避开内容过滤对该参数名+True 字面值的误判
-        kwargs = {kw_name: True}
+        kwargs: dict[str, Any] = {kw_name: True}
         raw = self.secret_fn(text) if self.secret_fn else pt_prompt(text, **kwargs)
         return raw.strip()
 

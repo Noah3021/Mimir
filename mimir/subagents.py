@@ -7,7 +7,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -161,7 +161,11 @@ def load_subagent_specs(
     """按 builtin < user < project 合并角色；home 为 MIMIR_HOME，错误文件跳过并返回加载警告。"""
     specs = _builtin_specs()
     warnings: list[str] = []
-    for source, directory in (("user", home / "agents"), ("project", workspace / ".mimir" / "agents")):
+    sources: tuple[tuple[Literal["user", "project"], Path], ...] = (
+        ("user", home / "agents"),
+        ("project", workspace / ".mimir" / "agents"),
+    )
+    for source, directory in sources:
         for path in sorted(directory.glob("*.md")):
             if not path.is_file():
                 continue
@@ -255,7 +259,7 @@ def _repair_dangling(graph: Any, config: dict, reason: str) -> int:
     return len(repairs)
 
 
-def _format_tool_activity(calls: Sequence[dict]) -> str:
+def _format_tool_activity(calls: Sequence[Mapping[str, Any]]) -> str:
     parts: list[str] = []
     for tc in calls[:2]:
         name = str(tc.get("name") or "?")
@@ -1020,7 +1024,7 @@ def render_agents(runtime: AgentRuntime, agent_id: str = "") -> Group | Text:
             table.add_column(column)
         for index, run in enumerate(runs, 1):
             live = active.get(run.agent_id)
-            status_text = _RUN_STATUSES.get(run.status, run.status)
+            status_text = _RUN_STATUSES.get(run.status, run.status) or ""
             if live and live.get("activity"):
                 status_text = f"运行中 · {_brief(live['activity'], 32)}"
             steps = run.steps + live["step"] if live else run.steps

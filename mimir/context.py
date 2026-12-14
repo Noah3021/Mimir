@@ -83,8 +83,10 @@ def plan_context(
     n = len(messages)
     cut = max(0, min(cut, n))
     full = [cost(m) for m in messages]
-    clearing = cleared_cost is not None and clear_boundary is not None
-    cleared = [cleared_cost(m) for m in messages] if clearing else full
+    if cleared_cost is not None and clear_boundary is not None:
+        cleared = [cleared_cost(m) for m in messages]
+    else:
+        cleared = full
 
     pf, pc = [0] * (n + 1), [0] * (n + 1)  # 前缀和：原始 / 清理后
     for i in range(n):
@@ -101,7 +103,7 @@ def plan_context(
     if tokens <= high:
         return ContextPlan(cut=cut, clear_before=cb, tokens=tokens, total_tokens=pf[n], before=before)
 
-    if clearing:
+    if cleared_cost is not None and clear_boundary is not None:
         cb = max(cb, clear_boundary(n))
         tokens = summary_tokens + total(cut, cb)
 

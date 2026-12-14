@@ -36,11 +36,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Literal
 
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import BaseTool, StructuredTool, tool
 from pydantic import Field
 
 from ..config import ToolsConfig
-from ._common import fail, set_meta, truncate_output
+from ._common import ToolResult, fail, set_meta, truncate_output
 from .context import ToolContext
 from .filesystem import (
     MAX_FILE_BYTES,
@@ -954,12 +954,20 @@ def grep_rg(rg_path: Path, root: Path, target: Path, opts: GrepOptions, *,
         return outcome
     err: list[bytes] = []
 
+    stdout = proc.stdout
+    stderr = proc.stderr
+
     def read_out() -> None:
-        for raw in proc.stdout:
-            parser.feed(raw)
+        if stdout is not None:
+            for raw in stdout:
+                parser.feed(raw)
+
+    def read_err() -> None:
+        if stderr is not None:
+            err.append(stderr.read())
 
     readers = [threading.Thread(target=read_out, daemon=True),
-               threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)]
+               threading.Thread(target=read_err, daemon=True)]
     for t in readers:
         t.start()
     try:
@@ -1114,7 +1122,7 @@ def build_search_tools(
         context: Annotated[int, Field(description="content 模式下命中行前后各带几行上下文（最多 10）")] = 0,
         multiline: Annotated[bool, Field(description="允许跨行匹配（此时 . 也匹配换行，pattern 里可以写 \\n）")] = False,  # noqa: E501
         max_results: Annotated[int, Field(description="最多返回多少个文件（files_with_matches / count）或命中行（content）")] = DEFAULT_MAX_RESULTS,  # noqa: E501
-    ) -> str:
+    ) -> str | ToolResult:
         """按正则表达式搜索文件内容，跳过 .git 目录、二进制文件和超过 5 MB 的文件，通常也会跳过被 .gitignore 忽略的文件。content 模式的输出格式为 `路径:行号: 内容`，上下文行为 `路径-行号- 内容`。正则只用 ripgrep 和 Python re 都支持的写法（不要用前后查找、反向引用）。按文件名查找请用 glob。"""  # noqa: E501
         if not pattern:
             return fail("pattern 不能为空")
@@ -1172,7 +1180,8 @@ def build_search_tools(
     #   - 用 filesystem._expected_failures_as_result 包一层 func（PathOutsideWorkspace 转成“错误：”）；
     #   - set_meta(tool, read_only=True)。
     for t in tools:
-        t.func = _expected_failures_as_result(t.func)
+        if isinstance(t, StructuredTool) and t.func is not None:
+            t.func = _expected_failures_as_result(t.func)
     set_meta(grep, read_only=True)
     # glob 在 _build_glob_tool 里已经包好、标好元数据
     return [_build_glob_tool(cfg, ctx, extra_read_dirs), *tools]
@@ -1197,7 +1206,7 @@ def _build_glob_tool(cfg: ToolsConfig, ctx: ToolContext | None, extra_read_dirs:
         pattern: Annotated[str, Field(description="glob 模式，相对 path 匹配，如 **/*.py、mimir/**/test_*.py、*.{yaml,yml}；*.py 只匹配 path 这一层，递归请用 **/*.py")],  # noqa: E501
         path: Annotated[str, Field(description="在哪个目录下查找（始终相对工作区根目录，不受 run_shell 的 cd 影响），默认为根目录")] = ".",  # noqa: E501
         max_results: Annotated[int, Field(description="最多返回多少个结果")] = DEFAULT_MAX_RESULTS,
-    ) -> str:
+    ) -> str | ToolResult:
         """按文件名模式查找文件，结果按修改时间从新到旧排列，每行一个相对路径。遵守 .gitignore，跳过 .git/。按内容搜索请用 grep。"""  # noqa: E501
         # Windows 上模型可能写反斜杠路径；glob 里反斜杠不是转义符（见 glob_match），统一换成 /
         pat = pattern.strip().replace("\\", "/")
@@ -1223,6 +1232,7 @@ def _build_glob_tool(cfg: ToolsConfig, ctx: ToolContext | None, extra_read_dirs:
             lines.append(f"...（共 {len(keyed)} 个结果，只显示最近修改的 {max_n} 个，请缩小 pattern 或 path）")
         return truncate_output("\n".join(lines), limit, keep="head")
 
-    glob.func = _expected_failures_as_result(glob.func)
+    if isinstance(glob, StructuredTool) and glob.func is not None:
+        glob.func = _expected_failures_as_result(glob.func)
     set_meta(glob, read_only=True)
     return glob

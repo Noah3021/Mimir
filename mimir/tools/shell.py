@@ -23,7 +23,7 @@ from contextlib import closing
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, BinaryIO, Literal, TextIO
+from typing import IO, Annotated, Any, Literal, cast
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import Field
@@ -432,7 +432,7 @@ class _StreamDecoder:
     """增量解码子进程输出，UTF-8 失败时沿用本地编码回退。"""
 
     def __init__(self):
-        self._decoder = codecs.getincrementaldecoder("utf-8")()
+        self._decoder: codecs.IncrementalDecoder = codecs.getincrementaldecoder("utf-8")()
 
     def decode(self, data: bytes, *, final: bool = False) -> str:
         pending = self._decoder.getstate()[0]
@@ -485,7 +485,7 @@ class _AnsiStripper:
         return "".join(out)
 
 
-def _read_process_output(stream: BinaryIO, receive: Callable[[bytes, str], None]) -> None:
+def _read_process_output(stream: IO[bytes], receive: Callable[[bytes, str], None]) -> None:
     """读取二进制管道，把原始字节和增量解码后的文本交给采集方。"""
     decoder = _StreamDecoder()
     read_fn = getattr(stream, "read1", stream.read)
@@ -507,8 +507,8 @@ def _spawn_process(
     suspended: bool = False, stdin: int = subprocess.DEVNULL,
 ) -> subprocess.Popen[bytes]:
     """按统一进程组规则启动命令，后台任务可合并标准输出和标准错误。"""
-    popen_kw: dict = {}
-    if os.name == "nt":
+    popen_kw: dict[str, Any] = {}
+    if sys.platform == "win32":
         flags = subprocess.CREATE_NEW_PROCESS_GROUP
         if suspended:
             flags |= 0x00000004  # CREATE_SUSPENDED
@@ -522,6 +522,8 @@ def _spawn_process(
 
 
 def _windows_job_api():
+    if sys.platform != "win32":
+        raise OSError("Windows Job Object 仅适用于 Windows")
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
     kernel32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -538,6 +540,8 @@ def _windows_job_api():
 
 def _create_windows_job() -> int:
     """创建关闭时终止所有后代进程的 Windows Job Object。"""
+    if sys.platform != "win32":
+        raise OSError("Windows Job Object 仅适用于 Windows")
     class BasicLimitInformation(ctypes.Structure):
         _fields_ = [
             ("PerProcessUserTimeLimit", ctypes.c_longlong),
@@ -582,6 +586,8 @@ def _create_windows_job() -> int:
 
 def _resume_suspended_process(pid: int) -> None:
     """恢复刚创建且已加入 Job Object 的进程主线程。"""
+    if sys.platform != "win32":
+        raise OSError("Windows Job Object 仅适用于 Windows")
     class ThreadEntry32(ctypes.Structure):
         _fields_ = [
             ("dwSize", wintypes.DWORD),
@@ -645,7 +651,7 @@ def spawn_managed_process(
     if stdin != subprocess.DEVNULL:
         spawn_kw["stdin"] = stdin
 
-    if os.name != "nt":
+    if sys.platform != "win32":
         return _spawn_process(argv, **spawn_kw), None
 
     job = _create_windows_job()
@@ -653,7 +659,7 @@ def spawn_managed_process(
     try:
         proc = _spawn_process(argv, suspended=True, **spawn_kw)
         kernel32 = _windows_job_api()
-        if not kernel32.AssignProcessToJobObject(job, int(proc._handle)):
+        if not kernel32.AssignProcessToJobObject(job, int(cast(Any, proc)._handle)):
             raise ctypes.WinError(ctypes.get_last_error())
         _resume_suspended_process(proc.pid)
         return proc, job
@@ -678,6 +684,8 @@ def spawn_managed_process(
 
 
 def _terminate_windows_job(handle: int) -> None:
+    if sys.platform != "win32":
+        raise OSError("Windows Job Object 仅适用于 Windows")
     kernel32 = _windows_job_api()
     if not kernel32.TerminateJobObject(handle, 1):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -769,7 +777,7 @@ class _BackgroundTask:
     started_at: float
     log_path: Path
     process: subprocess.Popen[bytes]
-    log: TextIO
+    log: Any
     job_handle: int | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     chunks: deque[bytes] = field(default_factory=deque)
@@ -917,8 +925,10 @@ class BackgroundTasks:
                     task.log.write(plain)
                     task.log.flush()
 
+        stdout = task.process.stdout
         try:
-            _read_process_output(task.process.stdout, receive)
+            if stdout is not None:
+                _read_process_output(stdout, receive)
             task.process.wait()
             if sandbox and task.process.returncode and not task.stop_reason:
                 output = b"".join(task.chunks).decode("utf-8", errors="replace")
@@ -929,7 +939,8 @@ class BackgroundTasks:
             kill_process_tree(task.process)
         finally:
             try:
-                task.process.stdout.close()
+                if stdout is not None:
+                    stdout.close()
                 task.log.close()
             except OSError as exc:
                 with task.lock:
@@ -1017,7 +1028,8 @@ class BackgroundTasks:
             if not job_terminated:
                 kill_process_tree(task.process)
         if running:
-            task.thread.join(timeout=5)
+            if task.thread is not None:
+                task.thread.join(timeout=5)
             if not task.finished.is_set():
                 raise RuntimeError(f"后台任务 {task_id} 的输出线程尚未结束")
         return self.read(task_id)
@@ -1076,7 +1088,7 @@ class ProcessResult:
 
 def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
     """结束子进程及其派生的整棵进程树。"""
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
@@ -1392,6 +1404,8 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
             ctx.snapshot_recorder.mark_shell_used()
         call_id = current_tool_call_id.get() or f"call-{uuid.uuid4().hex[:8]}"
         if run_in_background:
+            if background is None or cfg.shell_output_dir is None:
+                return fail("后台任务管理器未初始化")
             try:
                 info = background.start(
                     spec.build_argv(command, track_cwd=False), command=command, cwd=cwd,
@@ -1508,20 +1522,26 @@ def build_shell_tools(cfg: ToolsConfig, ctx: ToolContext | None = None) -> list[
     def shell_output(
         task_id: Annotated[str, Field(description="后台任务 ID，例如 bg-1")],
         filter: Annotated[str, Field(description="可选正则，只返回新增输出中匹配的行；无匹配也消耗本次新增输出")] = "",  # noqa: E501
-    ) -> str:
+    ) -> str | ToolResult:
         """读取后台任务上次读取之后的新增输出，以及运行状态和退出码。任务完成不主动通知，请按需调用。"""  # noqa: E501
+        if background is None:
+            return fail("后台任务管理器未初始化")
         try:
-            return format_background_output(*background.read(task_id, filter), limit)
+            info, text, omitted = background.read(task_id, filter)
+            return format_background_output(info, text, omitted, limit)
         except (OSError, ValueError, RuntimeError) as exc:
             return fail(str(exc))
 
     @tool
     def kill_shell(
         task_id: Annotated[str, Field(description="要结束的后台任务 ID，例如 bg-1")],
-    ) -> str:
+    ) -> str | ToolResult:
         """结束本次 Mimir 运行期间启动的后台任务进程树，返回最终状态和最后输出；已结束的任务可重复查询。"""  # noqa: E501
+        if background is None:
+            return fail("后台任务管理器未初始化")
         try:
-            return format_background_output(*background.stop(task_id), limit)
+            info, text, omitted = background.stop(task_id)
+            return format_background_output(info, text, omitted, limit)
         except (OSError, ValueError, RuntimeError) as exc:
             return fail(str(exc))
 

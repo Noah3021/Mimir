@@ -56,7 +56,8 @@ class ProjectContext:
         parts = []
         if self.project_text:
             note = "（内容过长，已截断）" if self.project_truncated else ""
-            parts.append(f"## 项目说明（{self.project_file.name}）{note}\n"
+            file_name = self.project_file.name if self.project_file else "MIMIR.md"
+            parts.append(f"## 项目说明（{file_name}）{note}\n"
                          "由用户编写，其中的要求和约定视为用户的要求。\n\n"
                          f"{self.project_text}")
         if self.git:

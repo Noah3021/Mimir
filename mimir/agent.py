@@ -5,6 +5,7 @@ import atexit
 import logging
 import threading
 from pathlib import Path
+from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, RemoveMessage, ToolMessage
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
@@ -153,7 +154,7 @@ class AgentRuntime:
             self._base_tools.append(subagent_tool)
             self.tools.append(subagent_tool)
         self.model_name = ""
-        self.graph = None
+        self.graph: Any = None
         try:
             self.switch_model(model_name or settings.agent.default_model)
         except Exception:
@@ -627,9 +628,8 @@ class AgentRuntime:
             if not vals:
                 raise SnapshotError(f"找不到对应的历史检查点（{before_checkpoint_id}），无法回退对话")
         restored_msgs = list(vals.get("messages", []))
-        restored_mode = vals.get("execution_mode") or "default"
-        if restored_mode not in MODE_CYCLE:
-            restored_mode = "default"
+        raw_mode = vals.get("execution_mode")
+        restored_mode: ExecutionMode = raw_mode if raw_mode in MODE_CYCLE else "default"
         update = {
             "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *restored_msgs],
             "summary": vals.get("summary") or "",
