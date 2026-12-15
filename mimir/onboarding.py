@@ -687,15 +687,18 @@ def check_search(cfg: ToolsConfig, *, offline: bool = False,
     hint = "设置 tools.web.search.provider: tavily 和 tools.web.search.api_key（可引用 .env 中的 TAVILY_API_KEY）"
     if cfg.web_search_provider == "none":
         return "·", f"未开启，{hint}", 0
-    if not cfg.web_search_api_key:
+    proxy = cfg.web_search_provider == "proxy"
+    if proxy and not cfg.web_search_endpoint:
+        return "!", "搜索代理未配置 endpoint，请设置 tools.web.search.endpoint", 0
+    if not proxy and not cfg.web_search_api_key:
         return "!", f"Tavily 未配置 API Key，请{hint}", 0
     if offline:
-        return "✓", "Tavily · 已配置（未测试连接）", 0
+        return "✓", ("搜索代理" if proxy else "Tavily") + " · 已配置（未测试连接）", 0
     try:
         results = searcher("Mimir", cfg=cfg)
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-        return "✗", search_error_message(e).removeprefix("错误："), 1
-    return "✓", f"Tavily · 搜索测试通过，返回 {len(results)} 条结果", 0
+        return "✗", search_error_message(e, cfg.web_search_provider).removeprefix("错误："), 1
+    return "✓", f"{'搜索代理' if proxy else 'Tavily'} · 搜索测试通过，返回 {len(results)} 条结果", 0
 
 
 def _command_exists(command: str) -> bool:

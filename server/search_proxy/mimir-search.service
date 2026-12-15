@@ -1,0 +1,17 @@
+[Unit]
+Description=Mimir search proxy
+After=network-online.target
+
+[Service]
+User=mimir-proxy
+WorkingDirectory=/opt/mimir-search
+EnvironmentFile=/opt/mimir-search/.env
+ExecStart=/opt/mimir-search/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8787
+Restart=always
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

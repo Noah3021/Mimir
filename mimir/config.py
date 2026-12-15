@@ -188,6 +188,7 @@ class ToolsConfig:
     web_blocked_domains: list[str] = field(default_factory=list)
     web_search_provider: str = "none"
     web_search_api_key: str = field(default="", repr=False)
+    web_search_endpoint: str = ""
 
 
 @dataclass
@@ -352,11 +353,19 @@ def _parse_web(raw: Any) -> dict[str, Any]:
         blocked_domains.append(domain.strip().lower())
 
     provider = search.get("provider", "none")
-    if not isinstance(provider, str) or provider.strip().lower() not in ("none", "tavily"):
-        raise ConfigError("tools.web.search.provider 只能为 none / tavily")
+    if not isinstance(provider, str) or provider.strip().lower() not in ("none", "tavily", "proxy"):
+        raise ConfigError("tools.web.search.provider 只能为 none / tavily / proxy")
     api_key = search.get("api_key", "")
     if not isinstance(api_key, str):
         raise ConfigError("tools.web.search.api_key 必须是字符串")
+    endpoint = search.get("endpoint", "")
+    if not isinstance(endpoint, str):
+        raise ConfigError("tools.web.search.endpoint 必须是字符串")
+    endpoint = endpoint.strip()
+    if endpoint and not endpoint.lower().startswith("https://"):
+        raise ConfigError("tools.web.search.endpoint 必须以 https:// 开头")
+    if provider.strip().lower() == "proxy" and not endpoint:
+        raise ConfigError("tools.web.search.provider 为 proxy 时必须设置 endpoint")
 
     return {
         "web_enabled": enabled,
@@ -364,6 +373,7 @@ def _parse_web(raw: Any) -> dict[str, Any]:
         "web_blocked_domains": blocked_domains,
         "web_search_provider": provider.strip().lower(),
         "web_search_api_key": api_key.strip(),
+        "web_search_endpoint": endpoint,
     }
 
 

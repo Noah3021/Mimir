@@ -154,7 +154,7 @@ API Key 依次从当前目录的 `.env`、`~/.mimir/.env` 读取，系统环境�
 
 可以让助手“读取这个文档页面并说明如何使用”，或“搜索这个报错并给出来源链接”。`web_fetch` 读取网页，`web_search` 通过 Tavily 搜索。网页和搜索结果都以外部数据提供给模型。
 
-从 GitHub Releases 下载的 wheel、源码包和 Windows exe 预置 Tavily 搜索配置，用户无需单独注册搜索账号。搜索请求由本机直接发送到 Tavily。使用自己的搜索 Key 时，在 `.env` 中设置 `MIMIR_SEARCH_API_KEY`，即可覆盖发行包的默认值。
+从 GitHub Releases 下载的 wheel、源码包和 Windows exe 默认使用维护者部署的搜索代理（`provider: proxy`），用户无需注册搜索账号，安装包里也不含任何搜索 Key。搜索请求发到代理，由代理持有 Tavily Key 转发。使用自己的 Key 时，在 `.env` 中设置 `MIMIR_SEARCH_API_KEY`，并在用户配置中把 `provider` 设为 `tavily`；使用自己的代理时设置 `MIMIR_SEARCH_ENDPOINT`（以及可选的访问令牌 `MIMIR_SEARCH_API_KEY`）。
 
 通过 Git 仓库安装或从源码运行时，在 `.env` 中设置 `TAVILY_API_KEY`，再把以下内容合并到用户配置中：
 
@@ -177,7 +177,7 @@ tools:
 
 运行 `mimir doctor` 可检查搜索是否开启、Key 是否已配置，并用关键词 `Mimir` 实际搜索一次，显示返回条数或失败原因。`mimir doctor --offline` 跳过模型和搜索连接测试，仍检查配置、HTTPS 证书和本地工具。
 
-共享 Key 会随发行包交付，可以从安装包中提取；使用默认 Key 的所有用户共同消耗维护者的 Tavily 额度。
+代理按客户端 IP 限流（默认每分钟 20 次），但所有使用默认代理的用户仍共同消耗维护者的 Tavily 额度。代理的部署见 [server/search_proxy](server/search_proxy)。
 
 ## 上下文管理
 
@@ -407,9 +407,9 @@ max_steps: 25
 
 ## 发布配置
 
-在 GitHub 仓库的 `Settings → Secrets and variables → Actions` 中，添加名为 `MIMIR_SEARCH_API_KEY` 的 Repository secret，值为维护者提供的 Tavily API Key。
+在 GitHub 仓库的 `Settings → Secrets and variables → Actions → Variables` 中，添加名为 `MIMIR_SEARCH_ENDPOINT` 的 Repository variable，值为搜索代理地址（`https://` 开头）。Tavily Key 只配置在代理服务器上。
 
-Release 工作流在构建 wheel、源码包和 Windows exe 前运行 `packaging/prepare_search.py`，将搜索配置写入构建目录中的默认配置。该脚本启用 Tavily，并保留用户通过环境变量覆盖 Key 的能力。缺少此 Secret 时，发布任务会报错并停止。
+Release 工作流在构建 wheel、源码包和 Windows exe 前运行 `packaging/prepare_search.py`，将搜索代理地址写入构建目录中的默认配置。该脚本启用 proxy，并保留用户通过环境变量覆盖的能力。缺少此 Variable 或地址不是 https 时，发布任务会报错并停止。
 
 ## 许可证
 

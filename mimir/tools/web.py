@@ -467,12 +467,21 @@ def search_web(
     cfg: ToolsConfig,
     client: httpx.Client | None = None,
 ) -> list[dict[str, str]]:
-    """调用 Tavily，返回标题、地址和摘要；客户端由创建方管理。"""
+    """调用 Tavily 或自建搜索代理，返回标题、地址和摘要；客户端由创建方管理。
+
+    proxy 模式下 Tavily Key 只保存在服务端，本机仅发送查询，api_key（如有）只是代理的访问令牌。
+    """
     context = httpx.Client() if client is None else nullcontext(client)
+    if cfg.web_search_provider == "proxy":
+        url = cfg.web_search_endpoint
+        headers = {"Authorization": f"Bearer {cfg.web_search_api_key}"} if cfg.web_search_api_key else {}
+    else:
+        url = "https://api.tavily.com/search"
+        headers = {"Authorization": f"Bearer {cfg.web_search_api_key}"}
     with context as http:
         response = http.post(
-            "https://api.tavily.com/search",
-            headers={"Authorization": f"Bearer {cfg.web_search_api_key}"},
+            url,
+            headers=headers,
             json={"query": query, "max_results": max_results, "search_depth": "basic", "auto_parameters": False,
                   "include_answer": False, "include_raw_content": False},
             timeout=20, follow_redirects=False,
@@ -482,20 +491,28 @@ def search_web(
                 for item in response.json()["results"][:max_results]]
 
 
-def search_error_message(error: Exception) -> str:
+def search_error_message(error: Exception, provider: str = "tavily") -> str:
     """搜索工具和 doctor 共用的错误提示，不包含服务端正文或密钥。"""
+    name = "搜索代理" if provider == "proxy" else "Tavily 搜索"
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
         if status in {401, 403}:
-            return f"Tavily 搜索鉴权失败（HTTP {status}），请检查 tools.web.search.api_key"
+            return f"{name}鉴权失败（HTTP {status}），请检查 tools.web.search.api_key"
         if status in {432, 433}:
-            return f"Tavily 搜索额度已达上限（HTTP {status}），请在 Tavily 控制台检查套餐或付费额度"
+            return f"{name}额度已达上限（HTTP {status}），请在 Tavily 控制台检查套餐或付费额度"
         if status == 429:
-            return "Tavily 搜索请求过于频繁（HTTP 429），请稍后重试"
-        return f"Tavily 搜索失败（HTTP {status}），请检查搜索服务后重试"
+            return f"{name}请求过于频繁（HTTP 429），请稍后重试"
+        return f"{name}失败（HTTP {status}），请检查搜索服务后重试"
     if isinstance(error, httpx.RequestError):
         return _request_failure("", error).message
-    return "Tavily 搜索响应格式无效，请检查搜索服务配置后重试"
+    return f"{name}响应格式无效，请检查搜索服务配置后重试"
+
+
+def search_configured(cfg: ToolsConfig) -> bool:
+    """tavily 需要 Key；proxy 只需要代理地址（令牌可选）。"""
+    if cfg.web_search_provider == "tavily":
+        return bool(cfg.web_search_api_key)
+    return cfg.web_search_provider == "proxy" and bool(cfg.web_search_endpoint)
 
 
 def build_web_tools(
@@ -544,7 +561,7 @@ def build_web_tools(
         return _format_web_content(entry.body, entry.source, limit)
 
     set_meta(web_fetch, read_only=True, approval_default=False)
-    if cfg.web_search_provider != "tavily" or not cfg.web_search_api_key:
+    if not search_configured(cfg):
         return [web_fetch]
 
     class WebSearchArgs(BaseModel):
@@ -560,10 +577,10 @@ def build_web_tools(
         try:
             results = search_web(query, max_results, cfg=cfg, client=client)
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-            return fail(search_error_message(e))
+            return fail(search_error_message(e, cfg.web_search_provider))
         body = "\n\n".join(f'{i}. {item["title"]} — {item["url"]}\n{item["snippet"][:300]}'
                            for i, item in enumerate(results, 1)) or "没有找到相关结果"
-        result = _format_web_content(body, f"tavily 搜索：{query}", cfg.max_output_chars)
+        result = _format_web_content(body, f"{cfg.web_search_provider} 搜索：{query}", cfg.max_output_chars)
         if result.is_error:
             return fail("输出预算不足以容纳搜索来源、闭合标签和截断提示，请增大 tools.max_output_chars 或缩短 query")
         return result
